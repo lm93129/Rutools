@@ -1,11 +1,11 @@
 //! 悬浮搜索条（Palette）：查询栏、上下文条、文件筛选控件、结果列表与动作执行。
 
-use cpui::{Color, DragOut, Key, Shortcut, Ui};
+use cpui::{Align, CursorIcon, DragOut, Key, Shortcut, Side, Ui};
 
 use super::{
-    FILE_FILTER_LABELS, PALETTE_COMPACT_H, PALETTE_EXPANDED_H, PALETTE_TOP, PALETTE_W, State, View,
-    calc_paper_plugin_index, file_kind_at, hint, hit_file_path, hit_row, logo_marks,
-    palette_window, place_window_at,
+    FILE_FILTER_LABELS, OPTION_ROW_GAP, PALETTE_COMPACT_H, PALETTE_EXPANDED_H, PALETTE_TOP,
+    PALETTE_W, State, View, apply_option_row_bg, calc_paper_plugin_index, file_kind_at, hint,
+    hit_file_path, hit_row, logo_marks, palette_window, place_window_at,
 };
 use crate::platform;
 use crate::plugins::PLUGINS;
@@ -13,6 +13,67 @@ use crate::search::launcher::{ActionKind, Hit};
 use crate::search::{self, filequery, finder, launcher};
 use crate::store;
 use crate::theme::{Tokens, font_px};
+
+struct PaletteHeaderOutcome {
+    enter_workbench: bool,
+    capture_text: bool,
+}
+
+/// 悬浮条顶部搜索栏：点击左侧品牌标进入工作台，拖拽空白区移动窗口（不响应双击放大）。
+fn palette_header_ui(
+    ui: &mut Ui<'_>,
+    query: &mut String,
+    reset: bool,
+    tokens: &Tokens,
+) -> PaletteHeaderOutcome {
+    let ((child_pressed, open_workbench, capture_text), bar_resp) = ui
+        .row()
+        .w_fill()
+        .items_center()
+        .gap(8)
+        .px(8)
+        .py(8)
+        .children_with_response(|ui| {
+            let (_, logo_btn) = ui
+                .row()
+                .size(28, 28)
+                .rounded(tokens.radius_sm)
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(tokens.hover))
+                .children_with_response(|ui| {
+                    logo_marks(ui, 6.0, tokens.primary);
+                });
+            if logo_btn.hovered() {
+                ui.set_cursor(CursorIcon::Pointer);
+            }
+            ui.tooltip_with(&logo_btn, "进入工作台")
+                .side(Side::Right)
+                .align(Align::Center);
+            let input = ui
+                .text_input(query)
+                .placeholder(
+                    "搜索文件、书签、应用、设置与插件 · > @ # ~文件 ?内容 = · 本地搜索 / find",
+                )
+                .w_fill()
+                .autofocus();
+            let resp = input.response();
+            if reset {
+                ui.focus(&resp);
+            }
+            let capture_btn = ui.button("取选中").ghost().small().response();
+            let child_pressed = logo_btn.pressed() || resp.pressed() || capture_btn.pressed();
+            (child_pressed, logo_btn.clicked(), capture_btn.clicked())
+        });
+    // 悬浮条固定尺寸，不能通过 Container::drag_window() 触发系统的双击最大化。
+    if bar_resp.pressed() && !child_pressed {
+        ui.drag_window();
+    }
+    PaletteHeaderOutcome {
+        enter_workbench: open_workbench,
+        capture_text,
+    }
+}
 
 impl State {
     pub(super) fn file_controls_ui(&mut self, ui: &mut Ui<'_>, t: &Tokens) {
@@ -287,7 +348,6 @@ impl State {
         }
         let tokens = self.tokens();
         let muted = tokens.muted;
-        let clear = Color::hex(0xFFFFFF).alpha(0.0);
 
         let reset = std::mem::take(&mut self.palette_reset);
         if reset {
@@ -503,33 +563,15 @@ impl State {
         } else {
             tokens.line
         };
+        let mut enter_workbench = false;
         panel
             .rounded(tokens.radius)
             .bg(tokens.card)
             .border(1.0, border)
             .children(|ui| {
-                ui.row()
-                    .w_fill()
-                    .items_center()
-                    .gap(10)
-                    .px(10)
-                    .py(8)
-                    .drag_window()
-                    .children(|ui| {
-                        logo_marks(ui, 6.0, tokens.primary);
-                        let input = ui
-                            .text_input(&mut self.query)
-                            .placeholder("搜索应用、设置、书签、插件与文件 · > @ # ~文件 ?内容 = · 本地搜索 / find")
-                            .w_fill()
-                            .autofocus();
-                        let resp = input.response();
-                        if reset {
-                            ui.focus(&resp);
-                        }
-                        if ui.button("取选中").ghost().small().clicked() {
-                            capture_text = true;
-                        }
-                    });
+                let header = palette_header_ui(ui, &mut self.query, reset, &tokens);
+                enter_workbench = header.enter_workbench;
+                capture_text = header.capture_text;
                 if empty {
                     return;
                 }
@@ -547,28 +589,30 @@ impl State {
                         .map(launcher::actions)
                         .unwrap_or_default();
                     ui.scroll().w_fill().h_fill().px(6).py(6).children(|ui| {
-                        ui.column().w_fill().gap(1).children(|ui| {
+                        ui.column().w_fill().gap(OPTION_ROW_GAP).children(|ui| {
                             ui.text("选择动作 · Enter 执行 · Esc 返回")
                                 .text_size(font_px(9.0))
                                 .text_color(muted)
                                 .my(3.0);
                             for (index, action) in actions.iter().enumerate() {
                                 let active = index == self.action_index;
-                                let (_, row) = ui
-                                    .row()
-                                    .w_fill()
-                                    .items_center()
-                                    .gap(8)
-                                    .px(10)
-                                    .py(7)
-                                    .rounded(tokens.radius_md)
-                                    .bg(if active { tokens.selected } else { clear })
-                                    .hover(|s| s.bg(tokens.glass_strong))
-                                    .children_with_response(|ui| {
-                                        ui.text(action.label)
-                                            .text_size(font_px(11.0))
-                                            .text_color(if active { tokens.text } else { muted });
-                                    });
+                                let (_, row) = apply_option_row_bg(
+                                    ui.row()
+                                        .w_fill()
+                                        .items_center()
+                                        .gap(8)
+                                        .px(10)
+                                        .py(7)
+                                        .rounded(tokens.radius_md),
+                                    active,
+                                    false,
+                                    &tokens,
+                                )
+                                .children_with_response(|ui| {
+                                    ui.text(action.label)
+                                        .text_size(font_px(11.0))
+                                        .text_color(if active { tokens.text } else { muted });
+                                });
                                 if row.clicked() {
                                     self.action_index = index;
                                     if let Some(hit) = hits.get(self.selected).cloned() {
@@ -586,7 +630,8 @@ impl State {
                         .items_center()
                         .gap(4)
                         .children(|ui| {
-                            let empty_title = if parsed.mode == search::Mode::Files && file_pending {
+                            let empty_title = if parsed.mode == search::Mode::Files && file_pending
+                            {
                                 "正在搜索文件…"
                             } else {
                                 "没有找到匹配的结果"
@@ -616,7 +661,7 @@ impl State {
                         });
                 } else {
                     ui.scroll().w_fill().h_fill().px(6).py(6).children(|ui| {
-                        ui.column().w_fill().gap(1).children(|ui| {
+                        ui.column().w_fill().gap(OPTION_ROW_GAP).children(|ui| {
                             let mut last_group: Option<launcher::Group> = None;
                             for (pos, hit) in hits.iter().enumerate() {
                                 if last_group != Some(hit.group) {
@@ -636,13 +681,12 @@ impl State {
                                     .is_some_and(|path| self.file_selection.contains(path));
                                 let row = hit_row(ui, hit, active, selected_multi, &tokens, thumb);
                                 if let Some(path) = hit_file_path(hit) {
-                                    let paths: Vec<std::path::PathBuf> = if selected_multi
-                                        && !self.file_selection.is_empty()
-                                    {
-                                        self.file_selection.iter().cloned().collect()
-                                    } else {
-                                        vec![path.clone()]
-                                    };
+                                    let paths: Vec<std::path::PathBuf> =
+                                        if selected_multi && !self.file_selection.is_empty() {
+                                            self.file_selection.iter().cloned().collect()
+                                        } else {
+                                            vec![path.clone()]
+                                        };
                                     let _ = ui.drag_out(&row, || DragOut::files(paths));
                                 }
                                 if row.clicked() {
@@ -710,6 +754,10 @@ impl State {
                     });
             });
 
+        if enter_workbench {
+            self.enter_workbench(ui);
+            return;
+        }
         if capture_text {
             match platform::capture_selected_text() {
                 Some(text) => {
@@ -743,5 +791,130 @@ impl State {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use cpui::{App, Context, FrameOutput, Offscreen, Ui};
+
+    use super::{PALETTE_COMPACT_H, PALETTE_W, palette_header_ui};
+    use crate::theme::{DEFAULT_THEME, at};
+
+    struct PaletteHeaderHarness {
+        query: String,
+        entered_workbench: usize,
+    }
+
+    impl App for PaletteHeaderHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let tokens = at(DEFAULT_THEME).tokens;
+            ui.column()
+                .w_fill()
+                .p(6)
+                .gap(0)
+                .rounded(tokens.radius)
+                .bg(tokens.card)
+                .children(|ui| {
+                    let outcome = palette_header_ui(ui, &mut self.query, false, &tokens);
+                    if outcome.enter_workbench {
+                        self.entered_workbench += 1;
+                    }
+                });
+        }
+    }
+
+    fn step(
+        ctx: &mut Context,
+        target: &mut Offscreen,
+        app: &mut PaletteHeaderHarness,
+        now: Instant,
+    ) -> FrameOutput {
+        ctx.input.time = Some(now);
+        ctx.frame(target, app)
+    }
+
+    fn click_at(
+        ctx: &mut Context,
+        target: &mut Offscreen,
+        app: &mut PaletteHeaderHarness,
+        pos: (f32, f32),
+        now: Instant,
+    ) -> FrameOutput {
+        ctx.input.pointer = Some(pos);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        let _ = step(ctx, target, app, now);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        step(ctx, target, app, now + Duration::from_millis(16))
+    }
+
+    #[test]
+    fn clicking_logo_enters_workbench_and_double_click_never_maximizes() {
+        let tokens = at(DEFAULT_THEME).tokens;
+        let mut target = Offscreen::new(PALETTE_W, PALETTE_COMPACT_H, 1.0).unwrap();
+        let mut ctx = Context::new(tokens.cpui());
+        let mut app = PaletteHeaderHarness {
+            query: String::new(),
+            entered_workbench: 0,
+        };
+        let t0 = Instant::now();
+        let _ = step(&mut ctx, &mut target, &mut app, t0);
+
+        // 点击左侧品牌图标按钮进入工作台。
+        let t1 = t0 + Duration::from_millis(50);
+        let click_out = click_at(&mut ctx, &mut target, &mut app, (26.0, 30.0), t1);
+        assert_eq!(app.entered_workbench, 1);
+        assert!(!click_out.title_bar_double_click);
+        assert_eq!(click_out.window_maximized, None);
+
+        // 双击悬浮条空白边栏绝不触发放大。
+        let t2 = t1 + Duration::from_millis(600);
+        let _ = click_at(&mut ctx, &mut target, &mut app, (100.0, 10.0), t2);
+        let t3 = t2 + Duration::from_millis(80);
+        let dbl_out = click_at(&mut ctx, &mut target, &mut app, (100.0, 10.0), t3);
+        assert!(!dbl_out.title_bar_double_click);
+        assert_eq!(dbl_out.window_maximized, None);
+
+        // 拖拽悬浮条顶部空白区可以移动窗口。
+        let t4 = t3 + Duration::from_millis(100);
+        ctx.input.pointer = Some((100.0, 10.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        let _ = step(&mut ctx, &mut target, &mut app, t4);
+        ctx.input.pointer = Some((120.0, 10.0));
+        let drag_out = step(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            t4 + Duration::from_millis(16),
+        );
+        assert!(drag_out.drag_window);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        let _ = step(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            t4 + Duration::from_millis(32),
+        );
+
+        // 在输入框内拖动划选文字不应误触发窗口拖动。
+        let t5 = t4 + Duration::from_millis(100);
+        ctx.input.pointer = Some((200.0, 30.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        let _ = step(&mut ctx, &mut target, &mut app, t5);
+        ctx.input.pointer = Some((260.0, 30.0));
+        let input_drag = step(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            t5 + Duration::from_millis(16),
+        );
+        assert!(!input_drag.drag_window);
     }
 }

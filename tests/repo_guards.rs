@@ -35,6 +35,14 @@ fn check_lines(rel: &str, body: &str) {
             "{rel}:{} 请使用 ui.vertical_separator()，不要手画 1px 矩形充当竖向分隔线",
             idx + 1
         );
+        for (pos, _) in code.match_indices(".drag_window()") {
+            let before = &code[..pos];
+            assert!(
+                before.ends_with("ui"),
+                "{rel}:{} 禁止调用 Container::drag_window()（会触发 Win32 SW_MAXIMIZE 导致透明窗白屏或浮窗误放大），请改用 children_with_response + ui.drag_window()",
+                idx + 1
+            );
+        }
     }
 }
 

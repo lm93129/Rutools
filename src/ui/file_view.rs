@@ -4,13 +4,34 @@ use cpui::{DragOut, Key, Shortcut, Ui};
 
 use super::preview;
 use super::{
-    FILE_FILTER_LABELS, PREVIEW_SIZE, State, View, current_monitor, file_kind_at, hit_file_path,
-    hit_row, palette_window, window_shell,
+    FILE_FILTER_LABELS, OPTION_ROW_GAP, PREVIEW_SIZE, State, View, current_monitor, file_kind_at,
+    hit_file_path, hit_row, palette_window, window_shell,
 };
 use crate::platform;
 use crate::search::launcher;
 use crate::search::launcher::{ActionKind, Hit};
 use crate::theme::{Tokens, font_px};
+
+/// 预览浮窗顶栏：仅支持空白处拖动，不响应双击最大化以免透明分层窗触发 `SW_MAXIMIZE`。
+fn preview_header_ui(ui: &mut Ui<'_>, t: &Tokens) -> bool {
+    let ((close_pressed, close_clicked), bar_resp) = ui
+        .row()
+        .w_fill()
+        .items_center()
+        .gap(10)
+        .children_with_response(|ui| {
+            ui.text("文件预览")
+                .text_size(font_px(10.0))
+                .text_color(t.muted);
+            ui.spacer();
+            let close_btn = ui.button("关闭 Esc").ghost().small().response();
+            (close_btn.pressed(), close_btn.clicked())
+        });
+    if bar_resp.pressed() && !close_pressed {
+        ui.drag_window();
+    }
+    close_clicked
+}
 
 impl State {
     pub(super) fn cycle_file_kind(&mut self, backwards: bool) {
@@ -273,7 +294,7 @@ impl State {
         } else {
             ui.row().w_fill().h_fill().gap(10).children(|ui| {
                 ui.scroll().w(400).h_fill().children(|ui| {
-                    ui.column().w_fill().gap(1).children(|ui| {
+                    ui.column().w_fill().gap(OPTION_ROW_GAP).children(|ui| {
                         for (index, hit) in hits.iter().enumerate() {
                             let active = index == self.file_view_selected;
                             let selected_multi = hit_file_path(hit)
@@ -428,20 +449,9 @@ impl State {
         let preview = self.preview.as_ref();
         window_shell(ui, &t, false).children(|ui| {
             ui.column().w_fill().h_fill().p(14).gap(8).children(|ui| {
-                ui.row()
-                    .w_fill()
-                    .items_center()
-                    .gap(10)
-                    .drag_window()
-                    .children(|ui| {
-                        ui.text("文件预览")
-                            .text_size(font_px(10.0))
-                            .text_color(t.muted);
-                        ui.spacer();
-                        if ui.button("关闭 Esc").ghost().small().clicked() {
-                            close = true;
-                        }
-                    });
+                if preview_header_ui(ui, &t) {
+                    close = true;
+                }
                 match preview {
                     Some(state) => {
                         ui.text(state.title.as_str())
@@ -508,5 +518,76 @@ impl State {
             self.close_preview = true;
             ui.waker().wake();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use cpui::{App, Context, FrameOutput, Offscreen, Ui};
+
+    use super::preview_header_ui;
+    use crate::theme::{DEFAULT_THEME, at};
+
+    struct PreviewHeaderHarness;
+
+    impl App for PreviewHeaderHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let tokens = at(DEFAULT_THEME).tokens;
+            let _ = preview_header_ui(ui, &tokens);
+        }
+    }
+
+    fn step(
+        ctx: &mut Context,
+        target: &mut Offscreen,
+        app: &mut PreviewHeaderHarness,
+        now: Instant,
+    ) -> FrameOutput {
+        ctx.input.time = Some(now);
+        ctx.frame(target, app)
+    }
+
+    #[test]
+    fn preview_header_drags_without_double_click_maximize() {
+        let tokens = at(DEFAULT_THEME).tokens;
+        let mut target = Offscreen::new(600.0, 200.0, 1.0).unwrap();
+        let mut ctx = Context::new(tokens.cpui());
+        let mut app = PreviewHeaderHarness;
+        let t0 = Instant::now();
+        let _ = step(&mut ctx, &mut target, &mut app, t0);
+
+        for dt in [50, 120] {
+            let at = t0 + Duration::from_millis(dt);
+            ctx.input.pointer = Some((40.0, 12.0));
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            let _ = step(&mut ctx, &mut target, &mut app, at);
+            ctx.input.released = true;
+            ctx.input.down = false;
+            let out = step(
+                &mut ctx,
+                &mut target,
+                &mut app,
+                at + Duration::from_millis(16),
+            );
+            assert!(!out.title_bar_double_click);
+            assert_eq!(out.window_maximized, None);
+        }
+
+        let t_drag = t0 + Duration::from_millis(400);
+        ctx.input.pointer = Some((40.0, 12.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        let _ = step(&mut ctx, &mut target, &mut app, t_drag);
+        ctx.input.pointer = Some((60.0, 12.0));
+        let drag_out = step(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            t_drag + Duration::from_millis(16),
+        );
+        assert!(drag_out.drag_window);
     }
 }

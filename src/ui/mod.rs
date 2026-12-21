@@ -12,8 +12,8 @@ mod workbench;
 use std::sync::Arc;
 
 use cpui::{
-    App, AppControl, Bitmap, Color, ColorStop, CursorIcon, GradientShape, IconName, Key, KeyCode,
-    Options, Rect, Response, Shortcut, Side, Sizing, Ui, Window,
+    App, AppControl, Bitmap, Color, ColorStop, Container, CursorIcon, GradientShape, IconName, Key,
+    KeyCode, Options, Rect, Response, Shortcut, Side, Sizing, Ui, Window,
 };
 use cpui_desktop::{
     Acquired, Error as DesktopError, Event as DesktopEvent, GlobalShortcuts, SingleInstance, Tray,
@@ -344,6 +344,31 @@ struct State {
     pending_calc_seed: Option<String>,
 }
 
+/// 搜索结果与动作列表选项之间的纵向间距（逻辑像素），避免相邻行视觉粘连。
+pub(super) const OPTION_ROW_GAP: f32 = 3.0;
+
+/// 选项行悬停底色：使用前景色极低透明度叠加，避免全透明黑与白卡片插值闪烁灰块，也与 `t.selected` 区分开。
+fn option_hover_bg(t: &Tokens) -> Color {
+    t.text.alpha(0.06)
+}
+
+/// 为结果行或动作行应用选中/悬停背景：未选中态不设全透明底色，防止 `Color::mix` 过渡发灰。
+pub(super) fn apply_option_row_bg<'u, 'a>(
+    row: Container<'u, 'a>,
+    active: bool,
+    selected_multi: bool,
+    t: &Tokens,
+) -> Container<'u, 'a> {
+    if active {
+        row.bg(t.selected)
+    } else if selected_multi {
+        row.bg(t.selected.alpha(t.selected.a * 0.75))
+            .hover(|s| s.bg(t.selected))
+    } else {
+        row.hover(|s| s.bg(option_hover_bg(t)))
+    }
+}
+
 /// 一条统一搜索结果：图标 + 标题/副标题 + 来源标签。
 fn hit_row(
     ui: &mut Ui<'_>,
@@ -353,24 +378,19 @@ fn hit_row(
     t: &Tokens,
     thumb: Option<&Bitmap>,
 ) -> Response {
-    let clear = Color::hex(0x000000).alpha(0.0);
-    let (_, resp) = ui
-        .row()
-        .w_fill()
-        .items_center()
-        .gap(10)
-        .px(10)
-        .py(6)
-        .rounded(t.radius_md)
-        .bg(if active {
-            t.selected
-        } else if selected_multi {
-            t.glass_strong
-        } else {
-            clear
-        })
-        .hover(|s| s.bg(t.glass_strong))
-        .children_with_response(|ui| {
+    let row = apply_option_row_bg(
+        ui.row()
+            .w_fill()
+            .items_center()
+            .gap(10)
+            .px(10)
+            .py(6)
+            .rounded(t.radius_md),
+        active,
+        selected_multi,
+        t,
+    );
+    let (_, resp) = row.children_with_response(|ui| {
             if let Some(bitmap) = thumb {
                 ui.image(bitmap).size(28, 28);
             } else {
@@ -432,10 +452,14 @@ impl State {
     /// 呼出主工作台：同时关闭悬浮条，确保屏幕上只保留一个窗口。
     /// 从隐藏恢复时标记重新居中，已经可见的窗口不动，免得把用户自己拖到的位置拽回来。
     fn show_main(&mut self, app: &mut AppControl<'_>) {
+        let from_palette = self.palette_visible;
         self.dismiss_palette_window(app);
         if !self.main_visible {
-            self.remember_focus();
-            self.refresh_context(app.waker());
+            // 从悬浮条切入工作台时保留唤起前的焦点窗口与上下文，避免把即将关闭的悬浮条记入 focus_return。
+            if !from_palette {
+                self.remember_focus();
+                self.refresh_context(app.waker());
+            }
             self.main_visible = true;
             self.place_main = true;
         }
@@ -535,6 +559,13 @@ impl State {
     /// 从主窗界面里打开悬浮条：交给 `update` 统一隐藏主窗并按需创建浮窗。
     fn open_palette(&mut self, ui: &mut Ui<'_>) {
         self.want_palette = true;
+        ui.waker().wake();
+    }
+
+    /// 从悬浮条切回主工作台：交给 `update` 统一关闭悬浮条并展示工作台。
+    pub(super) fn enter_workbench(&mut self, ui: &mut Ui<'_>) {
+        self.want_main = true;
+        self.want_palette = false;
         ui.waker().wake();
     }
 
@@ -959,7 +990,7 @@ impl State {
 }
 
 /// 顶栏侧边栏展开/收起按钮：图标随状态切换，点击不抢占正文输入框焦点。
-fn sidebar_toggle(ui: &mut Ui<'_>, t: &Tokens, open: bool) -> bool {
+fn sidebar_toggle(ui: &mut Ui<'_>, t: &Tokens, open: bool) -> Response {
     let icon = if open {
         IconName::Sidebar
     } else {
@@ -997,11 +1028,16 @@ fn sidebar_toggle(ui: &mut Ui<'_>, t: &Tokens, open: bool) -> bool {
         },
     )
     .side(Side::Bottom);
-    resp.clicked()
+    resp
 }
 
-/// 自绘的窗口按钮：最小化 / 最大化(还原) / 关闭；返回是否点击了最大化/还原按钮。
-fn window_controls(ui: &mut Ui<'_>, t: &Tokens, maximized: bool) -> bool {
+pub(super) struct WindowControlsState {
+    pub(super) toggle_maximize: bool,
+    pub(super) pressed: bool,
+}
+
+/// 自绘的窗口按钮：最小化 / 最大化(还原) / 关闭。
+fn window_controls(ui: &mut Ui<'_>, t: &Tokens, maximized: bool) -> WindowControlsState {
     let ink = t.text;
     let hover_bg = t.text.alpha(0.07);
 
@@ -1063,7 +1099,10 @@ fn window_controls(ui: &mut Ui<'_>, t: &Tokens, maximized: bool) -> bool {
     if close_btn.clicked() {
         ui.request_close();
     }
-    toggle_max
+    WindowControlsState {
+        toggle_maximize: toggle_max,
+        pressed: min_btn.pressed() || max_btn.pressed() || close_btn.pressed(),
+    }
 }
 
 // ── 窗口摆位 ───────────────────────────────────────────────────────────────
@@ -1781,10 +1820,213 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
+    use cpui::{App, Context, FrameOutput, Offscreen, Rect, Ui};
+
     use super::{
-        DesktopError, Key, NAV, Shortcut, SidebarState, View, calc_paper_plugin_index,
-        is_alt_space, summon_register_error,
+        DesktopError, Key, NAV, OPTION_ROW_GAP, Shortcut, SidebarState, View,
+        calc_paper_plugin_index, hit_row, is_alt_space, summon_register_error,
     };
+    use crate::search::launcher::{Group, Hit, Target};
+    use crate::theme::{DEFAULT_THEME, THEMES, at};
+
+    struct HitListHarness {
+        theme: usize,
+        hits: Vec<Hit>,
+        active: usize,
+        rects: Vec<Rect>,
+        hovered: Vec<bool>,
+    }
+
+    impl HitListHarness {
+        fn new(theme: usize) -> Self {
+            let hits = (0..3)
+                .map(|i| Hit {
+                    id: format!("clip:{i}"),
+                    group: Group::Clip,
+                    glyph: "文".to_string(),
+                    icon: None,
+                    title: format!("clip-item-{i}"),
+                    subtitle: "剪贴板 · 文本".to_string(),
+                    tag: None,
+                    target: Target::Clip(i as u64),
+                })
+                .collect();
+            Self {
+                theme,
+                hits,
+                active: 0,
+                rects: Vec::new(),
+                hovered: Vec::new(),
+            }
+        }
+    }
+
+    impl App for HitListHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let tokens = at(self.theme).tokens;
+            self.rects.clear();
+            self.hovered.clear();
+            ui.column()
+                .fill()
+                .p(8)
+                .bg(tokens.card)
+                .children(|ui| {
+                    ui.column().w_fill().gap(OPTION_ROW_GAP).children(|ui| {
+                        for (pos, hit) in self.hits.iter().enumerate() {
+                            let resp = hit_row(ui, hit, pos == self.active, false, &tokens, None);
+                            self.rects.push(resp.rect());
+                            self.hovered.push(resp.hovered());
+                        }
+                    });
+                });
+        }
+    }
+
+    fn step_hit_list(
+        ctx: &mut Context,
+        target: &mut Offscreen,
+        app: &mut HitListHarness,
+        now: Instant,
+    ) -> FrameOutput {
+        ctx.input.time = Some(now);
+        ctx.frame(target, app)
+    }
+
+    fn rgb_at(target: &Offscreen, x: f32, y: f32) -> (u8, u8, u8) {
+        let snap = target.snapshot();
+        let px = (x.round() as u32).min(snap.width.saturating_sub(1));
+        let py = (y.round() as u32).min(snap.height.saturating_sub(1));
+        let argb = snap.pixels[(py * snap.width + px) as usize];
+        (
+            ((argb >> 16) & 0xff) as u8,
+            ((argb >> 8) & 0xff) as u8,
+            (argb & 0xff) as u8,
+        )
+    }
+
+    #[test]
+    fn hit_rows_separate_by_gap_and_gap_hovers_neither() {
+        let tokens = at(DEFAULT_THEME).tokens;
+        let mut target = Offscreen::new(420.0, 220.0, 1.0).unwrap();
+        let mut ctx = Context::new(tokens.cpui());
+        let mut app = HitListHarness::new(DEFAULT_THEME);
+        let t0 = Instant::now();
+        let _ = step_hit_list(&mut ctx, &mut target, &mut app, t0);
+
+        assert_eq!(app.rects.len(), 3);
+        let gap01 = app.rects[1].y - app.rects[0].bottom();
+        let gap12 = app.rects[2].y - app.rects[1].bottom();
+        assert!(
+            gap01 >= OPTION_ROW_GAP - 0.1 && gap12 >= OPTION_ROW_GAP - 0.1,
+            "相邻选项之间应保持至少 {OPTION_ROW_GAP}px 间距，实际为 gap01={gap01}, gap12={gap12}"
+        );
+
+        let mid_x = app.rects[1].x + app.rects[1].w * 0.5;
+        let gap_y = (app.rects[1].bottom() + app.rects[2].y) * 0.5;
+        ctx.input.pointer = Some((mid_x, gap_y));
+        let _ = step_hit_list(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            t0 + Duration::from_millis(16),
+        );
+        assert_eq!(
+            app.hovered,
+            vec![false, false, false],
+            "指针停在两行间隙中时不应同时或误命中任何选项"
+        );
+
+        ctx.input.pointer = Some((mid_x, app.rects[1].y + app.rects[1].h * 0.5));
+        let _ = step_hit_list(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            t0 + Duration::from_millis(32),
+        );
+        assert_eq!(app.hovered, vec![false, true, false]);
+
+        ctx.input.pointer = Some((mid_x, app.rects[2].y + app.rects[2].h * 0.5));
+        let _ = step_hit_list(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            t0 + Duration::from_millis(48),
+        );
+        assert_eq!(app.hovered, vec![false, false, true]);
+    }
+
+    #[test]
+    fn hit_row_hover_never_flashes_dark_gray_and_preserves_active() {
+        for (theme_idx, pack) in THEMES.iter().enumerate() {
+            let tokens = pack.tokens;
+            let mut target = Offscreen::new(420.0, 220.0, 1.0).unwrap();
+            let mut ctx = Context::new(tokens.cpui());
+            let mut app = HitListHarness::new(theme_idx);
+            let mut now = Instant::now();
+            let _ = step_hit_list(&mut ctx, &mut target, &mut app, now);
+
+            let sample_pos = |rect: Rect| (rect.x + rect.w - 60.0, rect.y + 4.0);
+            let base_active = rgb_at(&target, sample_pos(app.rects[0]).0, sample_pos(app.rects[0]).1);
+            let base_card = rgb_at(&target, sample_pos(app.rects[1]).0, sample_pos(app.rects[1]).1);
+
+            // 悬停到第 1 项并完成过渡：亮色主题不得经黑色插值发灰，且悬停态必须与背景可区分。
+            let p1 = sample_pos(app.rects[1]);
+            ctx.input.pointer = Some((p1.0, p1.1 + 10.0));
+            for _ in 0..12 {
+                now += Duration::from_millis(16);
+                let _ = step_hit_list(&mut ctx, &mut target, &mut app, now);
+                if !tokens.dark {
+                    let c1 = rgb_at(&target, p1.0, p1.1);
+                    assert!(
+                        c1.0 >= 230 && c1.1 >= 230 && c1.2 >= 230,
+                        "{} 悬停过渡期出现异常灰黑底色: {:?}",
+                        pack.id,
+                        c1
+                    );
+                }
+            }
+            let hovered_1 = rgb_at(&target, p1.0, p1.1);
+            assert_ne!(
+                hovered_1, base_card,
+                "{} 悬停稳定后不应与卡片底色完全相同而消失",
+                pack.id
+            );
+
+            // 快速从第 1 项移动到第 2 项：交界过渡期间两项都不得闪烁深灰块。
+            let p2 = sample_pos(app.rects[2]);
+            ctx.input.pointer = Some((p2.0, p2.1 + 10.0));
+            for _ in 0..12 {
+                now += Duration::from_millis(16);
+                let _ = step_hit_list(&mut ctx, &mut target, &mut app, now);
+                if !tokens.dark {
+                    let c1 = rgb_at(&target, p1.0, p1.1);
+                    let c2 = rgb_at(&target, p2.0, p2.1);
+                    assert!(
+                        c1.0 >= 230 && c1.1 >= 230 && c1.2 >= 230
+                            && c2.0 >= 230 && c2.1 >= 230 && c2.2 >= 230,
+                        "{} 跨行移动过渡期间出现异常灰黑底色: row1={c1:?}, row2={c2:?}",
+                        pack.id
+                    );
+                }
+            }
+
+            // 悬停到当前已选中项（第 0 项）时应保留选中高亮，不能被覆写为白色或普通悬停色。
+            let p0 = sample_pos(app.rects[0]);
+            ctx.input.pointer = Some((p0.0, p0.1 + 10.0));
+            for _ in 0..12 {
+                now += Duration::from_millis(16);
+                let _ = step_hit_list(&mut ctx, &mut target, &mut app, now);
+            }
+            let active_hovered = rgb_at(&target, p0.0, p0.1);
+            assert_eq!(
+                active_hovered, base_active,
+                "{} 悬停已选中行时应保持 selected 高亮色",
+                pack.id
+            );
+        }
+    }
 
     #[test]
     fn nav_shows_only_plugin_categories() {

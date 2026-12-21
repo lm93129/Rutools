@@ -33,7 +33,7 @@ impl Mode {
     /// 结果区标题，也用于空结果时的提示。
     pub fn hint(self) -> &'static str {
         match self {
-            Mode::All => "应用、设置、书签、命令、文件与剪贴板",
+            Mode::All => "文件、书签、应用、设置、剪贴板与命令",
             Mode::Commands => "内置命令与工具",
             Mode::Windows => "打开的窗口",
             Mode::Clipboard => "剪贴板历史",

@@ -73,7 +73,7 @@ impl SearchOptions {
     }
 }
 
-/// 结果分组，顺序即展示顺序。
+/// 结果分组；展示顺序由 [`Group::rank`] 决定。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group {
     App,
@@ -105,13 +105,13 @@ impl Group {
     fn rank(self) -> u8 {
         match self {
             Group::Calc => 0,
-            Group::App => 1,
-            Group::Setting => 2,
-            Group::Command => 3,
-            Group::Bookmark => 4,
+            Group::File => 1,
+            Group::Bookmark => 2,
+            Group::App => 3,
+            Group::Setting => 4,
             Group::Window => 5,
             Group::Clip => 6,
-            Group::File => 7,
+            Group::Command => 7,
         }
     }
 
@@ -738,12 +738,7 @@ impl Launcher {
             }
         }
 
-        scored_non_file.sort_by(|a, b| {
-            a.1.group
-                .rank()
-                .cmp(&b.1.group.rank())
-                .then_with(|| b.0.cmp(&a.0))
-        });
+        sort_scored_hits(&mut scored_non_file);
 
         InstantSearch {
             parsed,
@@ -758,7 +753,7 @@ impl Launcher {
         }
     }
 
-    /// 把瞬时结果与文件结果按统一分组和限额合成最终列表。
+    /// 把瞬时结果与文件结果按统一分组、[`Group::rank`] 顺序和限额合成最终列表。
     pub fn merge_with_files(
         instant: &InstantSearch,
         file_hits: &[(i32, Hit)],
@@ -777,39 +772,44 @@ impl Launcher {
                 .min(result_cap),
         );
         let mut per_group: [usize; Group::COUNT] = [0; Group::COUNT];
+        let is_all = instant.parsed.mode == Mode::All;
+        let mut push_hit = |hit: &Hit| -> bool {
+            if out.len() >= result_cap {
+                return false;
+            }
+            let slot = hit.group as usize;
+            if is_all && per_group[slot] >= hit.group.limit() {
+                return true;
+            }
+            per_group[slot] += 1;
+            out.push(hit.clone());
+            true
+        };
+
         for hit in &instant.calc_hits {
-            if out.len() >= result_cap {
+            if !push_hit(hit) {
                 break;
             }
-            let slot = hit.group as usize;
-            if instant.parsed.mode == Mode::All && per_group[slot] >= hit.group.limit() {
-                continue;
-            }
-            per_group[slot] += 1;
-            out.push(hit.clone());
         }
-        for (_, hit) in &instant.scored_non_file {
-            if out.len() >= result_cap {
+        // `scored_non_file` 已按 Group::rank 升序排列，把 `file_hits` 按 Group::File 的 rank 插回对应位置。
+        let file_rank = Group::File.rank();
+        let split = instant
+            .scored_non_file
+            .partition_point(|(_, hit)| hit.group.rank() < file_rank);
+        for (_, hit) in &instant.scored_non_file[..split] {
+            if !push_hit(hit) {
                 break;
             }
-            let slot = hit.group as usize;
-            if instant.parsed.mode == Mode::All && per_group[slot] >= hit.group.limit() {
-                continue;
-            }
-            per_group[slot] += 1;
-            out.push(hit.clone());
         }
-        // Group::File 的 rank 为 7（所有非文件分组之后），按传入顺序追加即可保持排序一致。
         for (_, hit) in file_hits {
-            if out.len() >= result_cap {
+            if !push_hit(hit) {
                 break;
             }
-            let slot = hit.group as usize;
-            if instant.parsed.mode == Mode::All && per_group[slot] >= hit.group.limit() {
-                continue;
+        }
+        for (_, hit) in &instant.scored_non_file[split..] {
+            if !push_hit(hit) {
+                break;
             }
-            per_group[slot] += 1;
-            out.push(hit.clone());
         }
         if let Some(hit) = &instant.translate_hit {
             out.push(hit.clone());
@@ -1206,6 +1206,15 @@ impl Launcher {
             (Target::Translate { .. }, _) => Err("由主界面打开翻译页".to_string()),
         }
     }
+}
+
+fn sort_scored_hits(hits: &mut [(i32, Hit)]) {
+    hits.sort_by(|a, b| {
+        a.1.group
+            .rank()
+            .cmp(&b.1.group.rank())
+            .then_with(|| b.0.cmp(&a.0))
+    });
 }
 
 const FILE_CANDIDATE_LIMIT: usize = 240;
@@ -2171,5 +2180,109 @@ mod tests {
         assert_eq!(eq_num.len(), 1);
         assert_eq!(eq_num[0].id, "calc");
         assert_eq!(eq_num[0].title, "123");
+    }
+
+    fn dummy_hit(id: &str, group: Group) -> Hit {
+        let target = match group {
+            Group::App => Target::App(id.to_string()),
+            Group::Setting => Target::Setting {
+                uri: "ms-settings:display",
+                title: id.to_string(),
+            },
+            Group::Command => Target::Plugin(0),
+            Group::Bookmark => Target::Bookmark {
+                url: format!("https://example.com/{id}"),
+                title: id.to_string(),
+            },
+            Group::Window => Target::Window {
+                hwnd: 1,
+                pid: 1,
+                title: id.to_string(),
+            },
+            Group::Clip => Target::Clip(1),
+            Group::File => Target::File {
+                path: PathBuf::from(format!("C:\\tmp\\{id}")),
+                is_dir: false,
+            },
+            Group::Calc => Target::Calc {
+                value: id.to_string(),
+            },
+        };
+        Hit {
+            id: id.to_string(),
+            group,
+            glyph: "测".to_string(),
+            icon: None,
+            title: id.to_string(),
+            subtitle: String::new(),
+            tag: None,
+            target,
+        }
+    }
+
+    #[test]
+    fn group_rank_prefers_files_bookmarks_apps_before_commands() {
+        assert!(Group::Calc.rank() < Group::File.rank());
+        assert!(Group::File.rank() < Group::Bookmark.rank());
+        assert!(Group::Bookmark.rank() < Group::App.rank());
+        assert!(Group::App.rank() < Group::Setting.rank());
+        assert!(Group::Setting.rank() < Group::Window.rank());
+        assert!(Group::Window.rank() < Group::Clip.rank());
+        assert!(Group::Clip.rank() < Group::Command.rank());
+    }
+
+    #[test]
+    fn merge_with_files_orders_files_bookmarks_apps_then_commands_last() {
+        let mut scored_non_file = vec![
+            (2000, dummy_hit("cmd-high", Group::Command)),
+            (900, dummy_hit("clip-1", Group::Clip)),
+            (950, dummy_hit("win-1", Group::Window)),
+            (1000, dummy_hit("set-1", Group::Setting)),
+            (1100, dummy_hit("app-1", Group::App)),
+            (800, dummy_hit("bm-1", Group::Bookmark)),
+        ];
+        sort_scored_hits(&mut scored_non_file);
+
+        let instant = InstantSearch {
+            parsed: Parsed {
+                mode: Mode::All,
+                text: "test".to_string(),
+            },
+            calc_hits: vec![dummy_hit("calc-1", Group::Calc)],
+            scored_non_file,
+            translate_hit: translate_hint_for("test"),
+            wants_files: true,
+            recent_files_mode: false,
+            file_kind: None,
+            file_sort: FileSort::Relevance,
+            file_limit: Group::File.limit(),
+        };
+        let file_hits = vec![
+            (600, dummy_hit("file-1", Group::File)),
+            (500, dummy_hit("file-2", Group::File)),
+            (400, dummy_hit("file-3", Group::File)),
+            (300, dummy_hit("file-4", Group::File)),
+            (200, dummy_hit("file-5", Group::File)),
+        ];
+
+        let merged = Launcher::merge_with_files(&instant, &file_hits, SearchOptions::PALETTE);
+        let ids: Vec<&str> = merged.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "calc-1",
+                "file-1",
+                "file-2",
+                "file-3",
+                "file-4",
+                "bm-1",
+                "app-1",
+                "set-1",
+                "win-1",
+                "clip-1",
+                "cmd-high",
+                "translate:hint",
+            ]
+        );
     }
 }

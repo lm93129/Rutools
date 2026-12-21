@@ -4,9 +4,9 @@ use cpui::{Bitmap, Color, CursorIcon, DragOut, Key, KeyCode, Mods, Response, Sho
 
 use super::items::{self, Item};
 use super::{
-    Capture, MAIN_TOP, NAV, State, View, about, file_kind_at, footer_row, hint, hit_file_path,
-    hit_row, item_icon, logo_marks, place_window, settings, sidebar_toggle, window_controls,
-    window_shell,
+    Capture, MAIN_TOP, NAV, OPTION_ROW_GAP, State, View, about, apply_option_row_bg, file_kind_at,
+    footer_row, hint, hit_file_path, hit_row, item_icon, logo_marks, place_window, settings,
+    sidebar_toggle, window_controls, window_shell,
 };
 use crate::platform;
 use crate::plugins::{PLUGINS, PluginKind};
@@ -14,6 +14,83 @@ use crate::search;
 use crate::search::launcher::{self, ActionKind, Hit};
 use crate::store;
 use crate::theme::{Tokens, font_px};
+
+struct TopbarOutcome {
+    submitted: bool,
+    toggle_sidebar: bool,
+    open_palette: bool,
+    toggle_maximize: bool,
+}
+
+/// 工作台顶栏：未最大化时空白区可拖动；双击顶栏空白/品牌标区走无边框工作区模拟最大化，
+/// 避免 `Container::drag_window` 触发 Win32 原生 `SW_MAXIMIZE` 导致透明分层窗口白屏。
+fn workbench_topbar_ui(
+    ui: &mut Ui<'_>,
+    search_text: &mut String,
+    sidebar_open: bool,
+    maximized: bool,
+    focus_search: Option<Shortcut>,
+    tokens: &Tokens,
+) -> TopbarOutcome {
+    let text = tokens.text;
+    let muted = tokens.muted;
+    let accent = tokens.accent;
+    let ((child_pressed, submitted, toggle_sidebar, open_palette, toggle_maximize), topbar_resp) =
+        ui.row()
+            .w_fill()
+            .items_center()
+            .gap(10)
+            .px(14)
+            .py(9)
+            .children_with_response(|ui| {
+                logo_marks(ui, 6.0, tokens.primary);
+                ui.text("RUTOOLS")
+                    .text_size(font_px(15.0))
+                    .font_bold()
+                    .letter_spacing(tokens.title_tracking())
+                    .text_color(text);
+                let sidebar_resp = sidebar_toggle(ui, tokens, sidebar_open);
+                let search = ui
+                    .text_input(search_text)
+                    .placeholder(
+                        "搜索文件、书签、应用与插件 · > @ # ~文件 ?内容 = · 本地搜索 / find",
+                    )
+                    .w_fill()
+                    .response();
+                if let Some(shortcut) = focus_search
+                    && ui.shortcut_pressed(shortcut)
+                {
+                    ui.focus(&search);
+                }
+                let (_, chip) = tokens
+                    .card(ui.row().items_center().gap(4).px(10).py(5), 12.0)
+                    .children_with_response(|ui| {
+                        ui.text("▭").text_size(font_px(10.0)).text_color(accent);
+                        ui.text("悬浮条").text_size(font_px(11.0)).text_color(muted);
+                    });
+                let controls = window_controls(ui, tokens, maximized);
+                let child_pressed = sidebar_resp.pressed()
+                    || search.pressed()
+                    || chip.pressed()
+                    || controls.pressed;
+                (
+                    child_pressed,
+                    search.submitted(),
+                    sidebar_resp.clicked(),
+                    chip.clicked(),
+                    controls.toggle_maximize,
+                )
+            });
+    if !maximized && topbar_resp.pressed() && !child_pressed {
+        ui.drag_window();
+    }
+    TopbarOutcome {
+        submitted,
+        toggle_sidebar,
+        open_palette,
+        toggle_maximize: toggle_maximize || topbar_resp.double_clicked(),
+    }
+}
 
 impl State {
     /// 录制快捷键覆盖层：只绘制它，不画主界面，避免输入被搜索框等控件吃掉。
@@ -222,55 +299,32 @@ impl State {
             ui.request_repaint();
         }
         let tokens = self.tokens();
-        let text = tokens.text;
         let muted = tokens.muted;
         let accent = tokens.accent;
 
         let maximized = self.main_maximized;
         let mut toggle_max = false;
         window_shell(ui, &tokens, maximized).children(|ui| {
-            // ── 顶栏：贴合窗口边缘，未最大化时整条可拖动 ──
-            let topbar = ui.row().w_fill().items_center().gap(10).px(14).py(9);
-            let topbar = if maximized {
-                topbar
-            } else {
-                topbar.drag_window()
-            };
-            let submitted = topbar.children(|ui| {
-                logo_marks(ui, 6.0, tokens.primary);
-                ui.text("RUTOOLS")
-                    .text_size(font_px(15.0))
-                    .font_bold()
-                    .letter_spacing(tokens.title_tracking())
-                    .text_color(text);
-                if sidebar_toggle(ui, &tokens, self.sidebar.open) {
-                    self.toggle_sidebar();
-                    ui.request_repaint();
-                }
-                let search = ui
-                    .text_input(&mut self.search)
-                    .placeholder("搜索应用、书签、插件与文件 · > @ # ~文件 ?内容 = · 本地搜索 / find")
-                    .w_fill()
-                    .response();
-                if let Some(shortcut) = focus_search
-                    && ui.shortcut_pressed(shortcut)
-                {
-                    ui.focus(&search);
-                }
-                let (_, chip) = tokens
-                    .card(ui.row().items_center().gap(4).px(10).py(5), 12.0)
-                    .children_with_response(|ui| {
-                        ui.text("▭").text_size(font_px(10.0)).text_color(accent);
-                        ui.text("悬浮条").text_size(font_px(11.0)).text_color(muted);
-                    });
-                if chip.clicked() {
-                    self.open_palette(ui);
-                }
-                if window_controls(ui, &tokens, maximized) {
-                    toggle_max = true;
-                }
-                search.submitted()
-            });
+            // ── 顶栏：贴合窗口边缘，未最大化时空白区可拖动，双击走安全模拟最大化 ──
+            let topbar = workbench_topbar_ui(
+                ui,
+                &mut self.search,
+                self.sidebar.open,
+                maximized,
+                focus_search,
+                &tokens,
+            );
+            if topbar.toggle_sidebar {
+                self.toggle_sidebar();
+                ui.request_repaint();
+            }
+            if topbar.open_palette {
+                self.open_palette(ui);
+            }
+            if topbar.toggle_maximize {
+                toggle_max = true;
+            }
+            let submitted = topbar.submitted;
             ui.separator();
 
             // ── 主体：侧栏 + 正文，细分隔线衔接 ──
@@ -1001,7 +1055,7 @@ impl State {
             .justify_between()
             .children(|ui| {
                 let heading = match parsed.mode {
-                    search::Mode::All => "应用、书签、插件、文件与剪贴板",
+                    search::Mode::All => "文件、书签、应用、剪贴板与插件",
                     search::Mode::Commands => "内置插件",
                     mode => mode.hint(),
                 };
@@ -1085,7 +1139,7 @@ impl State {
         } else {
             ui.row().w_fill().h_fill().gap(8).children(|ui| {
                 ui.scroll().w_fill().h_fill().children(|ui| {
-                    ui.column().w_fill().gap(1).children(|ui| {
+                    ui.column().w_fill().gap(OPTION_ROW_GAP).children(|ui| {
                         let mut last_group: Option<launcher::Group> = None;
                         for (index, hit) in hits.iter().enumerate() {
                             if last_group != Some(hit.group) {
@@ -1140,30 +1194,28 @@ impl State {
                         .get(self.selected)
                         .map(launcher::actions)
                         .unwrap_or_default();
-                    t.panel(ui.column().w(168).h_fill().p(6).gap(1), t.radius_md)
-                        .children(|ui| {
-                            ui.text("动作 · Tab 收起")
-                                .text_size(font_px(9.0))
-                                .text_color(t.muted)
-                                .my(3.0);
-                            for (index, action) in actions.iter().enumerate() {
-                                let active = index == self.action_index;
-                                let (_, resp) = ui
-                                    .row()
-                                    .w_fill()
-                                    .px(8)
-                                    .py(5)
-                                    .rounded(t.radius_md)
-                                    .bg(if active {
-                                        t.selected
-                                    } else {
-                                        Color::hex(0x000000).alpha(0.0)
-                                    })
-                                    .children_with_response(|ui| {
-                                        ui.text(action.label)
-                                            .text_size(font_px(10.0))
-                                            .text_color(if active { t.text } else { t.muted });
-                                    });
+                    t.panel(
+                        ui.column().w(168).h_fill().p(6).gap(OPTION_ROW_GAP),
+                        t.radius_md,
+                    )
+                    .children(|ui| {
+                        ui.text("动作 · Tab 收起")
+                            .text_size(font_px(9.0))
+                            .text_color(t.muted)
+                            .my(3.0);
+                        for (index, action) in actions.iter().enumerate() {
+                            let active = index == self.action_index;
+                            let (_, resp) = apply_option_row_bg(
+                                ui.row().w_fill().px(8).py(5).rounded(t.radius_md),
+                                active,
+                                false,
+                                t,
+                            )
+                            .children_with_response(|ui| {
+                                ui.text(action.label)
+                                    .text_size(font_px(10.0))
+                                    .text_color(if active { t.text } else { t.muted });
+                            });
                                 if resp.clicked() {
                                     self.action_index = index;
                                     action_click = Some(action.kind);
@@ -1327,4 +1379,141 @@ fn recommended() -> Vec<usize> {
         out.extend(0..PLUGINS.len().min(4));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use cpui::{App, Context, FrameOutput, Offscreen, Ui};
+
+    use super::super::MAIN_SIZE;
+    use super::workbench_topbar_ui;
+    use crate::theme::{DEFAULT_THEME, at};
+
+    struct TopbarHarness {
+        search: String,
+        sidebar_open: bool,
+        maximized: bool,
+        toggle_maximize_hits: usize,
+    }
+
+    impl App for TopbarHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let tokens = at(DEFAULT_THEME).tokens;
+            let outcome = workbench_topbar_ui(
+                ui,
+                &mut self.search,
+                self.sidebar_open,
+                self.maximized,
+                None,
+                &tokens,
+            );
+            if outcome.toggle_maximize {
+                self.toggle_maximize_hits += 1;
+                self.maximized = !self.maximized;
+            }
+        }
+    }
+
+    fn step(
+        ctx: &mut Context,
+        target: &mut Offscreen,
+        app: &mut TopbarHarness,
+        now: Instant,
+    ) -> FrameOutput {
+        ctx.input.time = Some(now);
+        ctx.frame(target, app)
+    }
+
+    fn click_at(
+        ctx: &mut Context,
+        target: &mut Offscreen,
+        app: &mut TopbarHarness,
+        pos: (f32, f32),
+        now: Instant,
+    ) -> FrameOutput {
+        ctx.input.pointer = Some(pos);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        let _ = step(ctx, target, app, now);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        step(ctx, target, app, now + Duration::from_millis(16))
+    }
+
+    #[test]
+    fn double_clicking_logo_area_uses_simulated_maximize_and_allows_drag() {
+        let tokens = at(DEFAULT_THEME).tokens;
+        let mut target = Offscreen::new(MAIN_SIZE.0, MAIN_SIZE.1, 1.0).unwrap();
+        let mut ctx = Context::new(tokens.cpui());
+        let mut app = TopbarHarness {
+            search: String::new(),
+            sidebar_open: true,
+            maximized: false,
+            toggle_maximize_hits: 0,
+        };
+        let t0 = Instant::now();
+        let _ = step(&mut ctx, &mut target, &mut app, t0);
+
+        // 双击左侧品牌图标/标题区，应走 toggle_maximize，绝不触发 CPUI 原生 title_bar_double_click。
+        let t1 = t0 + Duration::from_millis(50);
+        let out1 = click_at(&mut ctx, &mut target, &mut app, (22.0, 24.0), t1);
+        assert_eq!(app.toggle_maximize_hits, 0);
+        assert!(!out1.title_bar_double_click);
+
+        let t2 = t1 + Duration::from_millis(80);
+        let out2 = click_at(&mut ctx, &mut target, &mut app, (22.0, 24.0), t2);
+        assert_eq!(app.toggle_maximize_hits, 1);
+        assert!(app.maximized);
+        assert!(!out2.title_bar_double_click);
+        assert_eq!(out2.window_maximized, None);
+
+        // 最大化后再次双击品牌区应安全还原，且不可拖动。
+        let t3 = t2 + Duration::from_millis(600);
+        let _ = click_at(&mut ctx, &mut target, &mut app, (22.0, 24.0), t3);
+        let t4 = t3 + Duration::from_millis(80);
+        let out4 = click_at(&mut ctx, &mut target, &mut app, (22.0, 24.0), t4);
+        assert_eq!(app.toggle_maximize_hits, 2);
+        assert!(!app.maximized);
+        assert!(!out4.title_bar_double_click);
+
+        // 未最大化时在品牌区按下并拖动应触发窗口拖动。
+        let t5 = t4 + Duration::from_millis(600);
+        ctx.input.pointer = Some((22.0, 24.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        let _ = step(&mut ctx, &mut target, &mut app, t5);
+        ctx.input.pointer = Some((36.0, 24.0));
+        let drag_out = step(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            t5 + Duration::from_millis(16),
+        );
+        assert!(drag_out.drag_window);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        let _ = step(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            t5 + Duration::from_millis(32),
+        );
+
+        // 在顶栏搜索框内按住拖动划选文本，不应触发窗口拖动。
+        let t6 = t5 + Duration::from_millis(100);
+        ctx.input.pointer = Some((350.0, 24.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        let _ = step(&mut ctx, &mut target, &mut app, t6);
+        ctx.input.pointer = Some((410.0, 24.0));
+        let input_drag = step(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            t6 + Duration::from_millis(16),
+        );
+        assert!(!input_drag.drag_window);
+    }
 }
