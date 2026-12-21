@@ -1,0 +1,1745 @@
+//! 桌面 UI 根模块：共享应用状态、窗口与快捷键控制、主循环入口与公共绘制组件。
+
+pub mod about;
+mod file_view;
+pub mod items;
+mod palette;
+pub mod preview;
+mod quick_launch;
+pub mod settings;
+mod workbench;
+
+use cpui::{
+    App, AppControl, Bitmap, Color, ColorStop, CursorIcon, GradientShape, IconName, Key, KeyCode,
+    Options, Rect, Response, Shortcut, Side, Sizing, Ui, Window,
+};
+use cpui_desktop::{
+    Acquired, Event as DesktopEvent, GlobalShortcuts, SingleInstance, Tray, TrayEvent, TrayItem,
+    TrayMenu,
+};
+
+use crate::plugins::{
+    self, PLUGINS, math::calc::CalculatorState, media::color::ColorState, media::qr::QrState,
+    network::hosts::HostsState,
+};
+use crate::search::launcher::{Hit, Launcher};
+use crate::search::{finder, launcher};
+use crate::store::{self, Store};
+use crate::theme::{self, Tokens, font_px};
+use items::Item;
+
+/// 侧栏：图标、名称、对应分类。分类顺序与 plugins::CATEGORIES 保持一致。
+const NAV: [(&str, &str, Option<&str>); 12] = [
+    ("⌂", "主页", None),
+    ("▸", "快捷启动", None),
+    ("⌘", "加密安全", Some(plugins::category::CRYPTO)),
+    ("⇄", "格式转换", Some(plugins::category::CONVERTER)),
+    ("◫", "Web 开发", Some(plugins::category::WEB)),
+    ("▣", "图像媒体", Some(plugins::category::MEDIA)),
+    ("⚒", "开发工具", Some(plugins::category::DEV)),
+    ("◉", "网络工具", Some(plugins::category::NETWORK)),
+    ("∑", "数学计算", Some(plugins::category::MATH)),
+    ("◷", "测量计时", Some(plugins::category::MEASUREMENT)),
+    ("¶", "文本处理", Some(plugins::category::TEXT)),
+    ("◍", "数据校验", Some(plugins::category::DATA)),
+];
+
+const MAIN_SIZE: (f32, f32) = (900.0, 600.0);
+/// 主工作台在显示器可用区域里的落点：0.5 就是正中。
+const MAIN_TOP: f32 = 0.5;
+const PALETTE_W: f32 = 726.0;
+/// 空查询时收起为单行紧凑搜索条（面板内边距 12 + 行内边距 16 + 输入框高度）。
+const PALETTE_COMPACT_H: f32 = 64.0;
+const PALETTE_EXPANDED_H: f32 = 456.0;
+/// 悬浮条在显示器可用区域里的落点：按展开高度算顶部位置，输入展开时不跳动。
+const PALETTE_TOP: f32 = 0.40;
+const PREVIEW_SIZE: (u32, u32) = (820, 560);
+
+/// 文件类型筛选的显示顺序；下标 0 是「全部」，1.. 对应 FileKind::ALL。
+const FILE_FILTER_LABELS: [&str; 8] = [
+    "全部",
+    "文档",
+    "图片",
+    "视频",
+    "音频",
+    "压缩包",
+    "代码",
+    "文件夹",
+];
+
+fn file_kind_at(index: usize) -> Option<finder::FileKind> {
+    if index == 0 {
+        None
+    } else {
+        finder::FileKind::ALL.get(index - 1).copied()
+    }
+}
+
+fn palette_window() -> Window {
+    Window::named("palette")
+}
+
+fn palette_options(height: f32) -> Options {
+    theme::ui_font(
+        Options::new("rutools 悬浮条")
+            .size(PALETTE_W as u32, height as u32)
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .visible(true),
+    )
+}
+
+fn preview_window() -> Window {
+    Window::named("file-preview")
+}
+
+fn preview_options(position: (f32, f32)) -> Options {
+    theme::ui_font(
+        Options::new("rutools 文件预览")
+            .size(PREVIEW_SIZE.0, PREVIEW_SIZE.1)
+            .position(position.0, position.1)
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .visible(true),
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum View {
+    Home,
+    QuickLaunch,
+    Category(&'static str),
+    Plugin(usize),
+    FileSearch,
+    Settings,
+    About,
+}
+
+impl View {
+    fn is_plugin(self) -> bool {
+        matches!(self, View::Plugin(_))
+    }
+}
+
+/// 侧栏展开/收起状态。
+///
+/// 导航页（主页、快捷启动、分类、设置、关于等）默认展示，并记住用户的手动切换；
+/// 打开具体插件页时默认收起以拓展显示区域，在插件页内仍可手动展开或收起。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SidebarState {
+    /// 当前是否展示侧栏。
+    open: bool,
+    /// 非插件页的侧栏偏好状态（默认展开）。
+    nav_open: bool,
+}
+
+impl SidebarState {
+    fn new() -> Self {
+        Self {
+            open: true,
+            nav_open: true,
+        }
+    }
+
+    fn toggle(&mut self, view: View) {
+        self.open = !self.open;
+        if !view.is_plugin() {
+            self.nav_open = self.open;
+        }
+    }
+
+    fn on_view_change(&mut self, from: View, to: View) {
+        if to.is_plugin() {
+            self.open = false;
+        } else if from.is_plugin() {
+            if self.open {
+                self.nav_open = true;
+            } else {
+                self.open = self.nav_open;
+            }
+        }
+    }
+}
+
+/// 设置页正在录制的快捷键目标。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Capture {
+    Summon,
+    FocusSearch,
+    OpenSettings,
+    Palette,
+}
+
+impl Capture {
+    fn title(self) -> &'static str {
+        match self {
+            Capture::Summon => "全局唤醒快捷键",
+            Capture::FocusSearch => "聚焦搜索",
+            Capture::OpenSettings => "打开设置",
+            Capture::Palette => "动作面板",
+        }
+    }
+
+    fn key_name(self) -> &'static str {
+        match self {
+            Capture::Summon => "summon",
+            Capture::FocusSearch => "focus_search",
+            Capture::OpenSettings => "open_settings",
+            Capture::Palette => "palette",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SearchCacheKey {
+    surface: u8,
+    query: String,
+    file_kind: usize,
+    file_sort: finder::FileSort,
+    hits_version: u64,
+    content_search: bool,
+}
+
+struct CachedSearch {
+    key: SearchCacheKey,
+    hits: Vec<Hit>,
+    query_ms: f32,
+    cached_at: std::time::Instant,
+}
+
+struct State {
+    view: View,
+    /// 左侧导航栏的展开/收起状态。
+    sidebar: SidebarState,
+    /// 当前主题在 `theme::THEMES` 中的下标。
+    theme: usize,
+    /// 设置页当前分页：0 常规与外观、1 快捷键、2 隐私与权限、3 工具与存储。
+    settings_tab: usize,
+    /// 开机启动项是否已登记；启动时从注册表读取，切换开关后同步。
+    autostart: bool,
+    /// 全局热键是否注册成功。
+    hotkey_ok: bool,
+    /// 正在录制快捷键的目标；录制时只绘制覆盖层。
+    capture: Option<Capture>,
+    /// 录制失败原因（组合键被占用、缺少修饰键等）。
+    capture_error: Option<String>,
+    /// 关闭窗口时正在等待退出确认。
+    quit_ask: bool,
+    /// 隐私页请求清除使用记录。
+    clear_ask: bool,
+    /// 已经决定退出，等 update 阶段关闭应用。
+    quit_requested: bool,
+    tab: usize,
+    selected: usize,
+    search: String,
+    query: String,
+    palette_reset: bool,
+    hide_main: bool,
+    last_launch: Option<String>,
+    store: Store,
+    hosts: HostsState,
+    calc: CalculatorState,
+    qr: QrState,
+    color: ColorState,
+    /// 新式工具页面：按插件下标懒加载，只有打开过的工具才创建状态。
+    pages: Vec<Option<Box<dyn plugins::Page>>>,
+    shortcuts: GlobalShortcuts,
+    instance: SingleInstance,
+    tray: Option<Tray>,
+    tray_tried: bool,
+    /// 已经设过系统圆角的窗口句柄：DWM 属性每个窗口设一次就够。
+    rounded: Vec<isize>,
+    /// 主窗下一次绘制时重新居中（只在它从隐藏恢复时置位）。
+    place_main: bool,
+    /// 悬浮条下一次绘制时重新摆到中间偏上（同上）。
+    place_palette: bool,
+    /// 主窗当前是否可见。CPUI 不提供可见性查询，这里按我们自己的显示 / 隐藏调用记账。
+    main_visible: bool,
+    /// 透明主窗采用工作区尺寸/位置模拟最大化（避开 Win32 SW_MAXIMIZE 的 8px 外溢导致
+    /// cpui-render 的 Layered::present 跳过提交）。
+    main_maximized: bool,
+    main_restore_pos: Option<(f32, f32)>,
+    /// 悬浮条当前是否可见：按需创建，启动时为 false。
+    palette_visible: bool,
+    /// 悬浮条当前逻辑高度，用于在紧凑单条与展开列表之间按需 resize。
+    palette_height: f32,
+    /// 待在 `update` 中处理的窗口切换请求（确保工作台与悬浮条始终互斥）。
+    want_palette: bool,
+    want_main: bool,
+    close_palette: bool,
+    palette_restore_focus: bool,
+    /// 应用 / 剪贴板 / 文件 / 窗口的统一检索。
+    launcher: Launcher,
+    /// 索引版本：应用、剪贴板、文件、设置或使用记录有更新时自增，用来让结果缓存失效。
+    hits_version: u64,
+    /// 搜索结果缓存：避免鼠标移动或重绘时每帧重跑检索与数百次 metadata 查询。
+    search_cache: Option<CachedSearch>,
+    /// 动作面板是否展开，以及当前选中的动作。
+    action_panel: bool,
+    action_index: usize,
+    /// 唤起前的前台窗口，关闭时还回去。
+    focus_return: Option<isize>,
+    /// 热键触发到首帧的耗时（毫秒）。
+    summon_at: Option<std::time::Instant>,
+    summon_ms: f32,
+    /// 最近一次搜索耗时（毫秒）。
+    query_ms: f32,
+    /// 启动时热键注册失败是否已提示过。
+    hotkey_warned: bool,
+    /// 拖到窗口上的文件。
+    dropped: Vec<std::path::PathBuf>,
+    /// 快捷启动条目图标缓存（按小写路径索引）。
+    quick_icons: std::collections::HashMap<String, Option<Bitmap>>,
+    /// 文件模式下的类型筛选下标：0=全部，1..7 对应 FileKind::ALL。
+    file_kind: usize,
+    /// 文件模式下的排序方式。
+    file_sort: finder::FileSort,
+    /// 文件预览浮窗的内容；Some 表示有可显示的结果。
+    preview: Option<preview::PreviewState>,
+    /// 后台预览解码接收通道，避免大图/磁盘读取阻塞 UI 主线程。
+    preview_rx: Option<std::sync::mpsc::Receiver<preview::PreviewState>>,
+    /// 预览浮窗打开时的屏幕位置（在 UI 线程算好，创建窗口时必须给定）。
+    preview_pos: (f32, f32),
+    /// 下一次 update 创建并聚焦预览浮窗。
+    want_preview: bool,
+    /// 下一次 update 关闭预览浮窗。
+    close_preview: bool,
+    /// 等待确认移入回收站的文件路径。
+    recycle_ask: Option<std::path::PathBuf>,
+    /// 当前可用的上下文目录（前台资源管理器或剪贴板里的文件夹）。
+    context_dir: Option<std::path::PathBuf>,
+    /// 上下文来源说明：资源管理器 / 剪贴板。
+    context_source: &'static str,
+    /// 后台采集前台资源管理器目录的序号与接收通道，避免唤起时阻塞。
+    context_seq: u64,
+    context_rx: Option<std::sync::mpsc::Receiver<(u64, Option<std::path::PathBuf>)>>,
+    /// 后台计算文件 SHA-256 的接收通道。
+    hash_rx: Option<std::sync::mpsc::Receiver<(String, Result<String, String>)>>,
+    /// 后台任务完成后待展示的一条 toast 提示。
+    pending_toast: Option<String>,
+    /// 文件多选集合（按路径）与 Shift 范围选择的锚点下标。
+    file_selection: std::collections::BTreeSet<std::path::PathBuf>,
+    file_anchor: usize,
+    /// Search Files 大视图的查询与选中项。
+    file_view_query: String,
+    file_view_selected: usize,
+    /// 待预填到翻译页并自动翻译的文本（仅消费一次）。
+    pending_translate: Option<String>,
+    /// 待预填到计算稿纸的纯数字 seed（仅消费一次）。
+    pending_calc_seed: Option<String>,
+}
+
+/// 一条统一搜索结果：图标 + 标题/副标题 + 来源标签。
+fn hit_row(
+    ui: &mut Ui<'_>,
+    hit: &Hit,
+    active: bool,
+    selected_multi: bool,
+    t: &Tokens,
+    thumb: Option<&Bitmap>,
+) -> Response {
+    let clear = Color::hex(0x000000).alpha(0.0);
+    let (_, resp) = ui
+        .row()
+        .w_fill()
+        .items_center()
+        .gap(10)
+        .px(10)
+        .py(6)
+        .rounded(t.radius_md)
+        .bg(if active {
+            t.selected
+        } else if selected_multi {
+            t.glass_strong
+        } else {
+            clear
+        })
+        .hover(|s| s.bg(t.glass_strong))
+        .children_with_response(|ui| {
+            if let Some(bitmap) = thumb {
+                ui.image(bitmap).size(28, 28);
+            } else {
+                t.card(ui.row().size(28, 28).justify_center().items_center(), 8.0)
+                    .children(|ui| {
+                        ui.text(hit.glyph.as_str())
+                            .text_size(font_px(11.0))
+                            .text_color(t.accent);
+                    });
+            }
+            ui.column().w_fill().gap(1).children(|ui| {
+                ui.text(hit.title.as_str())
+                    .text_size(font_px(12.0))
+                    .font_weight(t.title_weight())
+                    .letter_spacing(t.title_tracking())
+                    .text_color(t.text)
+                    .truncate();
+                ui.text(hit.subtitle.as_str())
+                    .text_size(font_px(9.0))
+                    .text_color(t.muted)
+                    .truncate();
+            });
+            if selected_multi {
+                ui.text("✓").text_size(font_px(10.0)).text_color(t.accent);
+            }
+            ui.text(hit.tag.as_deref().unwrap_or(hit.group.label()))
+                .text_size(font_px(9.0))
+                .text_color(t.muted);
+        });
+    resp
+}
+
+fn calc_paper_plugin_index() -> Option<usize> {
+    PLUGINS.iter().position(|p| p.id == "math-evaluator")
+}
+
+fn hit_file_path(hit: &Hit) -> Option<&std::path::PathBuf> {
+    match &hit.target {
+        launcher::Target::File { path, .. } => Some(path),
+        _ => None,
+    }
+}
+
+impl State {
+    fn set_view(&mut self, next: View) {
+        let prev = self.view;
+        self.view = next;
+        self.sidebar.on_view_change(prev, next);
+    }
+
+    fn toggle_sidebar(&mut self) {
+        self.sidebar.toggle(self.view);
+    }
+
+    fn tokens(&self) -> Tokens {
+        theme::at(self.theme).tokens
+    }
+
+    /// 呼出主工作台：同时关闭悬浮条，确保屏幕上只保留一个窗口。
+    /// 从隐藏恢复时标记重新居中，已经可见的窗口不动，免得把用户自己拖到的位置拽回来。
+    fn show_main(&mut self, app: &mut AppControl<'_>) {
+        self.dismiss_palette_window(app);
+        if !self.main_visible {
+            self.remember_focus();
+            self.refresh_context(app.waker());
+            self.main_visible = true;
+            self.place_main = true;
+        }
+        app.show_window(Window::MAIN);
+        app.focus_window(Window::MAIN);
+    }
+
+    /// 同 [`State::show_main`]，但带上桌面交给第二次启动的激活令牌。
+    fn focus_main(&mut self, app: &mut AppControl<'_>, token: Option<&str>) {
+        self.dismiss_palette_window(app);
+        if !self.main_visible {
+            self.main_visible = true;
+            self.place_main = true;
+        }
+        app.focus_window_with_token(Window::MAIN, token);
+    }
+
+    /// 收起主工作台：隐藏窗口并把焦点还给唤起前的窗口。
+    fn hide_main_window(&mut self, app: &mut AppControl<'_>) {
+        if !self.main_visible {
+            return;
+        }
+        self.main_visible = false;
+        self.action_panel = false;
+        self.hide_main = false;
+        app.hide_window(Window::MAIN);
+        self.restore_focus();
+    }
+
+    fn dismiss_palette_window(&mut self, app: &mut AppControl<'_>) {
+        self.close_palette = false;
+        self.palette_restore_focus = false;
+        self.palette_visible = false;
+        self.action_panel = false;
+        if app.windows().contains(&palette_window()) {
+            app.close_window(palette_window());
+        }
+    }
+
+    /// 呼出悬浮条：隐藏主工作台，只显示单个紧凑悬浮条。
+    fn show_palette(&mut self, app: &mut AppControl<'_>) {
+        if !self.palette_visible && !self.main_visible {
+            self.remember_focus();
+            self.refresh_context(app.waker());
+        }
+        if self.main_visible {
+            self.main_visible = false;
+            self.action_panel = false;
+            app.hide_window(Window::MAIN);
+        }
+        self.close_palette = false;
+        self.palette_restore_focus = false;
+        self.palette_reset = true;
+        self.palette_height = PALETTE_COMPACT_H;
+        self.palette_visible = true;
+        if !app.windows().contains(&palette_window()) {
+            self.place_palette = true;
+            app.open_window(palette_window(), palette_options(PALETTE_COMPACT_H));
+        } else {
+            app.show_window(palette_window());
+        }
+        app.focus_window(palette_window());
+    }
+
+    /// 收起悬浮条窗口：关闭浮窗并把焦点还给唤起前的窗口。
+    fn hide_palette_window(&mut self, app: &mut AppControl<'_>) {
+        if !self.palette_visible {
+            return;
+        }
+        self.palette_visible = false;
+        self.action_panel = false;
+        self.close_palette = false;
+        self.palette_restore_focus = false;
+        if app.windows().contains(&palette_window()) {
+            app.close_window(palette_window());
+        }
+        self.restore_focus();
+    }
+
+    /// 全局唤醒热键：按一次呼出对应界面，再按一次收起（悬浮条 / 工作台两种形态）。
+    fn toggle_summon(&mut self, app: &mut AppControl<'_>) {
+        if self.store.keys.summon_mode == store::SUMMON_WORKBENCH {
+            if self.main_visible && !app.is_window_minimized(Window::MAIN) {
+                self.hide_main_window(app);
+            } else {
+                self.summon_at = Some(std::time::Instant::now());
+                self.show_main(app);
+            }
+        } else if self.palette_visible && !app.is_window_minimized(palette_window()) {
+            self.hide_palette_window(app);
+        } else {
+            self.summon_at = Some(std::time::Instant::now());
+            self.show_palette(app);
+        }
+    }
+
+    /// 从主窗界面里打开悬浮条：交给 `update` 统一隐藏主窗并按需创建浮窗。
+    fn open_palette(&mut self, ui: &mut Ui<'_>) {
+        self.want_palette = true;
+        ui.waker().wake();
+    }
+
+    /// 收起悬浮条：关闭浮窗，并把焦点还给唤起前的窗口。
+    fn hide_palette(&mut self, ui: &mut Ui<'_>) {
+        self.palette_visible = false;
+        self.action_panel = false;
+        self.close_palette = true;
+        self.palette_restore_focus = true;
+        ui.waker().wake();
+    }
+
+    /// 启动候选后收起悬浮条：焦点交给目标应用，不还原。
+    fn hide_palette_after_launch(&mut self, ui: &mut Ui<'_>) {
+        self.palette_visible = false;
+        self.action_panel = false;
+        self.focus_return = None;
+        self.palette_restore_focus = false;
+        self.close_palette = true;
+        ui.waker().wake();
+    }
+
+    /// 记下唤起前的前台窗口；两个窗口都不可见时才记录，避免把自己的窗口记进去。
+    fn remember_focus(&mut self) {
+        if let Some(hwnd) = crate::platform::foreground_window() {
+            self.focus_return = Some(hwnd);
+        }
+    }
+
+    /// 唤出时采集上下文：先同步读取剪贴板目录，若前台是资源管理器则后台异步查询其目录，不阻塞唤起。
+    fn refresh_context(&mut self, waker: cpui::Waker) {
+        self.context_dir = None;
+        self.context_source = "";
+        self.context_rx = None;
+        if let Some(dir) = crate::platform::clipboard_directory() {
+            self.context_dir = Some(dir);
+            self.context_source = "剪贴板";
+        }
+        if let Some(hwnd) = self.focus_return
+            && let Some(class) = crate::platform::window_class_name(hwnd)
+            && (class == "CabinetWClass" || class == "ExploreWClass")
+        {
+            self.context_seq = self.context_seq.wrapping_add(1);
+            let seq = self.context_seq;
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let dir = crate::platform::explorer_folder_for_window(hwnd);
+                let _ = tx.send((seq, dir));
+                waker.wake();
+            });
+            self.context_rx = Some(rx);
+        }
+    }
+
+    /// 让搜索结果缓存失效（设置、插件启停或历史记录变动后调用）。
+    pub(crate) fn invalidate_search_cache(&mut self) {
+        self.hits_version = self.hits_version.wrapping_add(1);
+        self.search_cache = None;
+    }
+
+    /// 带短期缓存的统一检索：索引与条件未变时直接复用上一帧结果。
+    fn cached_search(&mut self, surface: u8, raw: &str, opts: launcher::SearchOptions) -> Vec<Hit> {
+        let parsed = crate::search::parse(raw);
+        let bypass = parsed.mode == crate::search::Mode::Content
+            && self.launcher.content_pending(&parsed.text);
+        let key = SearchCacheKey {
+            surface,
+            query: raw.to_string(),
+            file_kind: self.file_kind,
+            file_sort: self.file_sort,
+            hits_version: self.hits_version,
+            content_search: self.store.content_search,
+        };
+        if !bypass
+            && let Some(cached) = &self.search_cache
+            && cached.key == key
+            && cached.cached_at.elapsed() < std::time::Duration::from_secs(3)
+        {
+            self.query_ms = cached.query_ms;
+            return cached.hits.clone();
+        }
+        let started = std::time::Instant::now();
+        let now = crate::store::now_secs();
+        let hits = self.launcher.search(raw, &self.store, now, opts);
+        let ms = started.elapsed().as_secs_f32() * 1000.0;
+        self.query_ms = ms;
+        if !bypass {
+            self.search_cache = Some(CachedSearch {
+                key,
+                hits: hits.clone(),
+                query_ms: ms,
+                cached_at: std::time::Instant::now(),
+            });
+        }
+        hits
+    }
+
+    /// 把焦点还给唤起前的窗口。
+    fn restore_focus(&mut self) {
+        if let Some(hwnd) = self.focus_return.take() {
+            crate::platform::activate_window(hwnd);
+        }
+    }
+
+    /// 切换界面字号档位：写入状态、改全局换算，并同步 CPUI 内建控件的字号。
+    fn switch_font_scale(&mut self, index: usize, ui: &mut Ui<'_>) {
+        self.store.set_font_scale(index);
+        theme::set_font_scale(self.store.font_scale);
+        self.apply_theme(ui);
+        ui.request_repaint();
+    }
+
+    /// 把当前主题同步给 CPUI 内建控件。
+    fn apply_theme(&self, ui: &mut Ui<'_>) {
+        let tokens = self.tokens();
+        ui.set_themes(tokens.cpui(), tokens.cpui());
+        ui.request_repaint();
+    }
+
+    /// 运行时切换主题：写入状态并同步 CPUI 内建控件。
+    fn switch_theme(&mut self, index: usize, ui: &mut Ui<'_>) {
+        self.theme = index.min(theme::THEMES.len() - 1);
+        self.store.set_theme(theme::at(self.theme).id);
+        self.apply_theme(ui);
+    }
+
+    fn capture_value(&self, target: Capture) -> String {
+        match target {
+            Capture::Summon => self.store.keys.summon.clone(),
+            Capture::FocusSearch => self.store.keys.focus_search.clone(),
+            Capture::OpenSettings => self.store.keys.open_settings.clone(),
+            Capture::Palette => self.store.keys.palette.clone(),
+        }
+    }
+
+    fn unregister_summon(&mut self) {
+        if let Some(shortcut) = Shortcut::parse(&self.store.keys.summon) {
+            self.shortcuts.unregister(shortcut);
+        }
+        self.hotkey_ok = false;
+    }
+
+    /// 注册一个全局唤醒组合键；失败时打印原因并返回 false。
+    fn try_register_summon(&mut self, value: &str) -> bool {
+        let Some(shortcut) = Shortcut::parse(value) else {
+            self.hotkey_ok = false;
+            return false;
+        };
+        match self.shortcuts.register(shortcut, "唤起 rutools") {
+            Ok(()) => {
+                self.hotkey_ok = true;
+                true
+            }
+            Err(e) => {
+                eprintln!("global shortcut register failed: {e}");
+                self.hotkey_ok = false;
+                false
+            }
+        }
+    }
+
+    fn begin_capture(&mut self, target: Capture, ui: &mut Ui<'_>) {
+        if self.capture.is_some() {
+            return;
+        }
+        if target == Capture::Summon {
+            // 录制全局热键时先注销旧组合，否则按键会被系统热键吞掉。
+            self.unregister_summon();
+        }
+        self.capture = Some(target);
+        self.capture_error = None;
+        ui.clear_focus();
+        ui.request_repaint();
+    }
+
+    fn cancel_capture(&mut self, ui: &mut Ui<'_>) {
+        if self.capture == Some(Capture::Summon) {
+            let value = self.store.keys.summon.clone();
+            self.try_register_summon(&value);
+        }
+        self.capture = None;
+        self.capture_error = None;
+        ui.request_repaint();
+    }
+
+    fn clear_shortcut(&mut self, target: Capture, ui: &mut Ui<'_>) {
+        if target == Capture::Summon {
+            self.unregister_summon();
+        }
+        self.store.set_key(target.key_name(), "");
+        self.capture = None;
+        self.capture_error = None;
+        ui.toast(format!("已清除「{}」", target.title()))
+            .key("settings-toast");
+        ui.request_repaint();
+    }
+
+    fn clear_capture(&mut self, ui: &mut Ui<'_>) {
+        let Some(target) = self.capture else { return };
+        self.clear_shortcut(target, ui);
+    }
+
+    fn shortcut_conflict(&self, target: Capture, canonical: &str) -> Option<&'static str> {
+        let entries = [
+            (Capture::Summon, "全局唤醒快捷键", &self.store.keys.summon),
+            (
+                Capture::FocusSearch,
+                "聚焦搜索",
+                &self.store.keys.focus_search,
+            ),
+            (
+                Capture::OpenSettings,
+                "打开设置",
+                &self.store.keys.open_settings,
+            ),
+            (Capture::Palette, "动作面板", &self.store.keys.palette),
+        ];
+        for (other, label, value) in entries {
+            if other == target {
+                continue;
+            }
+            if Shortcut::parse(value).and_then(|s| s.to_text()).as_deref() == Some(canonical) {
+                return Some(label);
+            }
+        }
+        None
+    }
+
+    fn finish_capture(&mut self, shortcut: Shortcut, ui: &mut Ui<'_>) -> Result<(), String> {
+        let Some(target) = self.capture else {
+            return Ok(());
+        };
+        if shortcut.key == KeyCode::Named(Key::Escape) {
+            return Err("Esc 保留给返回与取消".to_string());
+        }
+        let has_mod =
+            shortcut.mods.ctrl || shortcut.mods.alt || shortcut.mods.shift || shortcut.mods.cmd;
+        if !has_mod {
+            return Err("请至少按住 Ctrl / Alt / Shift 之一".to_string());
+        }
+        let Some(text) = shortcut.to_text() else {
+            return Err("这个按键不能注册".to_string());
+        };
+        if let Some(name) = self.shortcut_conflict(target, &text) {
+            return Err(format!("与「{name}」冲突"));
+        }
+        match target {
+            Capture::Summon => {
+                let old = self.store.keys.summon.clone();
+                self.unregister_summon();
+                if !self.try_register_summon(&text) {
+                    // 新组合被系统拒绝时，恢复旧组合，录制框保持打开。
+                    self.try_register_summon(&old);
+                    return Err("系统拒绝了该组合键，可能已被占用".to_string());
+                }
+                self.store.set_key("summon", &text);
+            }
+            _ => self.store.set_key(target.key_name(), &text),
+        }
+        self.capture = None;
+        self.capture_error = None;
+        ui.toast(format!("已设置「{}」：{}", target.title(), shortcut))
+            .key("settings-toast");
+        ui.request_repaint();
+        Ok(())
+    }
+
+    fn reset_summon_shortcut(&mut self, ui: &mut Ui<'_>) {
+        let old = self.store.keys.summon.clone();
+        self.unregister_summon();
+        if self.try_register_summon(store::DEFAULT_SUMMON) {
+            self.store.set_key("summon", store::DEFAULT_SUMMON);
+            ui.toast("全局唤醒已恢复默认").key("settings-toast");
+        } else {
+            self.try_register_summon(&old);
+            ui.toast("默认组合键注册失败，已恢复原设置")
+                .key("settings-toast");
+        }
+        ui.request_repaint();
+    }
+
+    fn reset_all_shortcuts(&mut self, ui: &mut Ui<'_>) {
+        let old = self.store.keys.summon.clone();
+        self.unregister_summon();
+        self.store.reset_all_keys();
+        let summon = self.store.keys.summon.clone();
+        if !self.try_register_summon(&summon) {
+            // 默认组合被占用时保留原来的全局热键，其它快捷键仍恢复默认。
+            self.store.set_key("summon", &old);
+            self.try_register_summon(&old);
+            ui.toast("默认全局热键注册失败，已保留原全局热键")
+                .key("settings-toast");
+        } else {
+            ui.toast("快捷键已全部恢复默认").key("settings-toast");
+        }
+        ui.request_repaint();
+    }
+
+    /// 切换主工作台最大化/还原：用显示器可用区域的位置与尺寸实现无边框铺满，
+    /// 避免透明分层窗口在 Win32 `SW_MAXIMIZE` 时因 8px 窗口外溢触发 `Layered::present` 跳过绘制。
+    fn toggle_main_maximize(&mut self, ui: &mut Ui<'_>) {
+        if self.main_maximized {
+            self.main_maximized = false;
+            ui.set_window_size(MAIN_SIZE.0, MAIN_SIZE.1);
+            if let Some((x, y)) = self.main_restore_pos.take() {
+                ui.set_window_position(x.round(), y.round());
+            } else {
+                place_window_at(ui, MAIN_SIZE.1, MAIN_TOP);
+            }
+        } else if let Some(monitor) = current_monitor(ui) {
+            let area = monitor.work_area;
+            self.main_restore_pos = ui.window_position();
+            self.main_maximized = true;
+            ui.set_window_position(area.x.round(), area.y.round());
+            ui.set_window_size(area.w.round(), area.h.round());
+        }
+        ui.request_repaint();
+    }
+}
+
+/// 顶栏侧边栏展开/收起按钮：图标随状态切换，点击不抢占正文输入框焦点。
+fn sidebar_toggle(ui: &mut Ui<'_>, t: &Tokens, open: bool) -> bool {
+    let icon = if open {
+        IconName::Sidebar
+    } else {
+        IconName::SidebarCollapsed
+    };
+    let base = ui
+        .row()
+        .size(30, 26)
+        .rounded(t.radius_sm)
+        .items_center()
+        .justify_center();
+    let btn = if open {
+        base.bg(t.selected)
+            .border(1, t.primary.alpha(0.28))
+            .hover(|s| s.bg(t.primary.alpha(0.20)))
+    } else {
+        base.bg(t.glass)
+            .border(1, t.glass_border)
+            .hover(|s| s.bg(t.glass_strong).border(1, t.primary.alpha(0.35)))
+    };
+    let (_, resp) = btn.children_with_response(|ui| {
+        ui.icon(icon)
+            .size(16)
+            .text_color(if open { t.primary } else { t.muted });
+    });
+    if resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    ui.tooltip_with(
+        &resp,
+        if open {
+            "收起侧边栏"
+        } else {
+            "展开侧边栏"
+        },
+    )
+    .side(Side::Bottom);
+    resp.clicked()
+}
+
+/// 自绘的窗口按钮：最小化 / 最大化(还原) / 关闭；返回是否点击了最大化/还原按钮。
+fn window_controls(ui: &mut Ui<'_>, t: &Tokens, maximized: bool) -> bool {
+    let ink = t.text;
+    let hover_bg = t.text.alpha(0.07);
+
+    let (_, min_btn) = ui
+        .row()
+        .size(30, 26)
+        .rounded(t.radius_sm)
+        .items_center()
+        .justify_center()
+        .hover(|s| s.bg(hover_bg))
+        .children_with_response(|ui| {
+            ui.row().size(10, 1.5).bg(ink);
+        });
+    if min_btn.clicked() {
+        ui.minimize_window();
+    }
+
+    let (_, max_btn) = ui
+        .row()
+        .size(30, 26)
+        .rounded(t.radius_sm)
+        .items_center()
+        .justify_center()
+        .hover(|s| s.bg(hover_bg))
+        .children_with_response(|ui| {
+            if maximized {
+                ui.stack().size(12, 12).children(|ui| {
+                    ui.row()
+                        .absolute()
+                        .left(0)
+                        .top(2)
+                        .size(8, 8)
+                        .rounded(2)
+                        .border(1, ink);
+                    ui.row()
+                        .absolute()
+                        .left(3)
+                        .top(0)
+                        .size(8, 8)
+                        .rounded(2)
+                        .border(1, ink);
+                });
+            } else {
+                ui.row().size(9, 9).rounded(2).border(1, ink);
+            }
+        });
+    let toggle_max = max_btn.clicked();
+
+    let (_, close_btn) = ui
+        .row()
+        .size(30, 26)
+        .rounded(t.radius_sm)
+        .items_center()
+        .justify_center()
+        .hover(|s| s.bg(t.primary.alpha(0.14)))
+        .children_with_response(|ui| {
+            ui.text("×").text_size(font_px(15.0)).text_color(ink);
+        });
+    if close_btn.clicked() {
+        ui.request_close();
+    }
+    toggle_max
+}
+
+// ── 窗口摆位 ───────────────────────────────────────────────────────────────
+//
+// 工作台与悬浮条都是固定尺寸的无边框窗口，位置由程序决定：工作台每次打开都在屏幕正中，
+// 悬浮条每次出现都居中偏上。CPUI 在画一帧时收集 `set_window_position`，并在窗口真正
+// 显示之前应用（新建的第一帧、隐藏后重新显示的那一帧都算），所以只在「这一帧要出现」时
+// 调一次就够，平时不干预——用户仍然可以把窗口拖到别处。
+
+/// 把窗口摆到显示器可用区域的固定落点。
+///
+/// `top` 是窗口在「去掉任务栏后多出来的竖向空间」里的位置：`0.5` 是正中，越小越往上。
+/// 显示器按窗口当前所在的那块算；窗口还没落到任何显示器上时退回主显示器。
+fn place_window(ui: &mut Ui<'_>, top: f32) {
+    let (_, h) = ui.window_size();
+    place_window_at(ui, h, top);
+}
+
+fn current_monitor(ui: &Ui<'_>) -> Option<cpui::Monitor> {
+    let cursor = crate::platform::cursor_pos();
+    ui.monitors()
+        .iter()
+        .copied()
+        .find(|m| {
+            // 优先落在光标所在屏：Win32 给的是物理像素，按各屏缩放换算成逻辑坐标再比。
+            let Some(p) = cursor else { return false };
+            let x = p.x as f32 / m.scale.max(0.01);
+            let y = p.y as f32 / m.scale.max(0.01);
+            x >= m.bounds.x
+                && x < m.bounds.x + m.bounds.w
+                && y >= m.bounds.y
+                && y < m.bounds.y + m.bounds.h
+        })
+        .or_else(|| ui.window_monitor())
+        .or_else(|| {
+            let monitors = ui.monitors();
+            monitors
+                .iter()
+                .find(|m| m.primary)
+                .or(monitors.first())
+                .copied()
+        })
+}
+
+fn place_window_at(ui: &mut Ui<'_>, anchor_h: f32, top: f32) {
+    let Some(monitor) = current_monitor(ui) else {
+        return;
+    };
+    let area = monitor.work_area;
+    let (w, _) = ui.window_size();
+    let x = area.x + ((area.w - w) * 0.5).max(0.0);
+    let y = area.y + ((area.h - anchor_h) * top).max(0.0);
+    ui.set_window_position(x.round(), y.round());
+}
+
+// ── 窗口圆角 ───────────────────────────────────────────────────────────────
+//
+// CPUI 只让「可缩放」的无边框窗口拿到 Windows 11 的系统圆角（见 `Options::decorations`），
+// 而主窗、悬浮条、取色浮窗都是固定尺寸（`resizable(false)`），默认被裁成直角。这里直接给
+// 窗口句柄设圆角属性：四个角与系统里其它窗口一致地变圆，窗口尺寸和内容坐标都不变，也不加
+// 系统边框。Windows 10 及更早没有这个属性，调用失败即保持系统原本的直角。
+
+/// `DWMWA_WINDOW_CORNER_PREFERENCE`：窗口圆角偏好。
+const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+/// `DWMWCP_ROUND`：四角都用圆角（窗口最大化时系统自动改回直角）。
+const DWMWCP_ROUND: i32 = 2;
+/// `DWMWA_BORDER_COLOR`：窗口边框颜色。
+const DWMWA_BORDER_COLOR: u32 = 34;
+/// `DWMWA_COLOR_NONE`：不画边框。
+const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    /// 设置一个 DWM 窗口属性；系统没有该属性时返回失败码。
+    fn DwmSetWindowAttribute(
+        hwnd: *mut core::ffi::c_void,
+        attribute: u32,
+        value: *const core::ffi::c_void,
+        size: u32,
+    ) -> i32;
+}
+
+/// 把正在绘制的窗口裁成四个圆角（Windows 11 起生效）。
+///
+/// 同一个窗口只设置一次：`done` 记录处理过的窗口句柄；悬浮条隐藏后再显示、取色浮窗
+/// 关掉再打开都会拿到新句柄，各自还会再设一次。
+fn round_window(ui: &Ui<'_>, done: &mut Vec<isize>) {
+    use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = ui.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = win32.hwnd.get();
+    if done.contains(&hwnd) {
+        return;
+    }
+    done.push(hwnd);
+    let preference = DWMWCP_ROUND;
+    let no_border = DWMWA_COLOR_NONE;
+    // SAFETY: `hwnd` 是本线程正在绘制的活窗口；`preference` 是本地 `i32`，在调用期间有效，
+    // `size` 就是它的字节数；这次调用只改窗口的 DWM 属性，失败也不影响绘制。
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd as *mut core::ffi::c_void,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const preference).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+        // 同上：系统默认会在圆角外再描一条 1px 灰边，这里关掉，让圆角直接接上窗口自己的底色。
+        DwmSetWindowAttribute(
+            hwnd as *mut core::ffi::c_void,
+            DWMWA_BORDER_COLOR,
+            (&raw const no_border).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
+fn hint(ui: &mut Ui<'_>, label: &str, key: &str, t: &Tokens) {
+    ui.row().items_center().gap(4).children(|ui| {
+        if !label.is_empty() {
+            ui.text(label).text_size(font_px(9.0)).text_color(t.muted);
+        }
+        ui.row()
+            .px(5)
+            .py(1)
+            .rounded(5)
+            .border(1, t.line)
+            .children(|ui| {
+                ui.text(key).text_size(font_px(9.0)).text_color(t.muted);
+            });
+    });
+}
+
+/// 侧栏底部的一行：图标 + 标题 + 可选的快捷键提示；激活时套一层玻璃底。
+///
+/// 设置与关于共用，保证两行的内边距、图标列与悬停反馈完全一致。
+fn footer_row(
+    ui: &mut Ui<'_>,
+    t: &Tokens,
+    glyph: &str,
+    label: &str,
+    key: &str,
+    active: bool,
+) -> bool {
+    let row = ui
+        .row()
+        .w_fill()
+        .items_center()
+        .gap(8)
+        .px(8)
+        .py(6)
+        .rounded(t.radius_sm);
+    let row = if active {
+        row.bg(t.glass_strong).border(1, t.glass_border)
+    } else {
+        row.hover(|s| s.bg(t.glass))
+    };
+    let (_, resp) = row.children_with_response(|ui| {
+        ui.text(glyph)
+            .text_size(font_px(10.0))
+            .text_color(if active { t.primary } else { t.muted });
+        ui.text(label)
+            .text_size(font_px(11.0))
+            .text_color(if active { t.text } else { t.muted });
+        ui.spacer();
+        if !key.is_empty() {
+            hint(ui, "", key, t);
+        }
+    });
+    if resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    resp.clicked()
+}
+
+/// 品牌标：实心圆角方块 + 向左下退去的一层淡影（“瞬间唤起”）。
+///
+/// 比例取自 [`TILES`] / [`BBOX`] / [`RADIUS`]，与窗口图标、托盘图标同源；
+/// `sz` 沿用旧调用的基准尺寸，外接框边长是它的 8/3 倍。`color` 是方块颜色：
+/// 标题栏、悬浮条用主题主色，关于页把它铺在主色底片上时用主色上的文字色。
+pub(crate) fn logo_marks(ui: &mut Ui<'_>, sz: f32, color: Color) {
+    let side = sz * 8.0 / 3.0;
+    let unit = side / BBOX;
+    let radius = RADIUS * unit;
+    ui.canvas(side, side).pointer_events_none().paint(|p| {
+        for (tx, ty, a) in TILES {
+            p.rounded(
+                Rect::new((tx - 0.62) * unit, ty * unit, unit, unit),
+                radius,
+                color.alpha(a),
+            );
+        }
+    });
+}
+
+fn item_icon(ui: &mut Ui<'_>, item: &Item, sz: f32, fs: f32, t: &Tokens) {
+    ui.row()
+        .size(sz, sz)
+        .rounded(t.radius_sm)
+        .bg(t.icon_plugin_bg)
+        .justify_center()
+        .items_center()
+        .children(|ui| {
+            ui.text(item.glyph)
+                .text_size(font_px(fs))
+                .font_weight(t.title_weight())
+                .letter_spacing(t.title_tracking())
+                .text_color(t.icon_plugin_fg);
+        });
+}
+
+/// 工作台一体化外壳：无外层渐变底框与外圈留白，最大化时直角铺满。
+fn window_shell<'u, 'a>(
+    ui: &'u mut Ui<'a>,
+    t: &Tokens,
+    maximized: bool,
+) -> cpui::Container<'u, 'a> {
+    let border = if t.dark { t.glass_border } else { t.line };
+    let c = ui.column().fill().gap(0).bg(t.bg);
+    if maximized {
+        c
+    } else {
+        c.rounded(t.radius).border(1.0, border)
+    }
+}
+
+/// 窗口弥散光底：底色 + 主题定义的多团径向光斑。
+///
+/// 光斑数量、位置、尺寸和强度都由 `Tokens::glows` 决定；CPUI 没有
+/// backdrop-filter，靠足够平滑的径向渐变模拟弥散光。
+pub(crate) fn paint_backdrop(ui: &mut Ui<'_>, t: &Tokens) {
+    ui.canvas(Sizing::FILL, Sizing::FILL).paint(|p| {
+        let (w, h) = p.size();
+        p.rect(Rect::new(0.0, 0.0, w, h), t.bg);
+        if !t.glow_enabled {
+            return;
+        }
+        for glow in t.glows {
+            let size = w * glow.size;
+            let rect = Rect::new(
+                w * glow.center.0 - size * 0.5,
+                h * glow.center.1 - size * 0.5,
+                size,
+                size,
+            );
+            let fade = glow.fade.clamp(0.05, 1.0);
+            let stops = [
+                ColorStop::new(glow.color.alpha(glow.strength), 0.0),
+                ColorStop::new(glow.color.alpha(glow.strength * 0.45), fade * 0.55),
+                ColorStop::new(glow.color.alpha(0.0), fade),
+            ];
+            p.fill_gradient(rect, 0.0, GradientShape::Radial, &stops);
+        }
+    });
+}
+
+impl App for State {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.launcher.files.set_waker(ui.waker());
+        if self.launcher.poll() {
+            self.invalidate_search_cache();
+        }
+        let window = ui.window();
+        if window == palette_window() {
+            self.palette_ui(ui);
+        } else if window == preview_window() {
+            self.preview_ui(ui);
+        } else if window == plugins::media::color::loupe_window() {
+            // 系统圆角：透明主窗与悬浮条自绘圆角，仅对不透明的取色浮窗走 DWM 圆角。
+            round_window(ui, &mut self.rounded);
+            let tokens = self.tokens();
+            self.color.loupe_ui(ui, &tokens);
+        } else {
+            self.main_ui(ui);
+        }
+    }
+
+    fn close_requested(&mut self, window: Window) -> bool {
+        if window == preview_window() {
+            self.preview = None;
+            self.preview_rx = None;
+            self.close_preview = false;
+            return true;
+        }
+        if window != Window::MAIN {
+            if window == palette_window() {
+                self.palette_visible = false;
+                self.action_panel = false;
+            }
+            return true;
+        }
+        if self.store.toggles.tray && self.store.toggles.minimize_to_tray && self.tray.is_some() {
+            self.hide_main = true;
+            return false;
+        }
+        if self.store.toggles.confirm_exit && !self.quit_ask {
+            self.quit_ask = true;
+            return false;
+        }
+        self.quit_requested = true;
+        false
+    }
+
+    fn update(&mut self, app: &mut AppControl<'_>) {
+        if std::mem::take(&mut self.quit_requested) {
+            app.quit();
+            return;
+        }
+        self.instance.wake_with(app.waker());
+        self.launcher.files.set_waker(app.waker());
+        if self.launcher.poll() {
+            self.invalidate_search_cache();
+        }
+        if self.launcher.refresh_windows(crate::store::now_secs()) {
+            self.invalidate_search_cache();
+        }
+        if let Some(rx) = &self.context_rx {
+            match rx.try_recv() {
+                Ok((seq, dir)) => {
+                    self.context_rx = None;
+                    if seq == self.context_seq
+                        && let Some(dir) = dir
+                    {
+                        self.context_dir = Some(dir);
+                        self.context_source = "资源管理器";
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.context_rx = None;
+                }
+            }
+        }
+        if let Some(rx) = &self.preview_rx {
+            match rx.try_recv() {
+                Ok(loaded) => {
+                    self.preview = Some(loaded);
+                    self.preview_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.preview_rx = None;
+                }
+            }
+        }
+        if let Some(rx) = &self.hash_rx {
+            match rx.try_recv() {
+                Ok((_name, res)) => {
+                    self.hash_rx = None;
+                    let msg = match res {
+                        Ok(ok) => ok,
+                        Err(err) => err,
+                    };
+                    self.last_launch = Some(msg.clone());
+                    self.pending_toast = Some(msg);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.hash_rx = None;
+                }
+            }
+        }
+        let activations: Vec<_> = self.instance.activations().collect();
+        for activation in activations {
+            self.focus_main(app, activation.activation_token());
+        }
+
+        if std::mem::take(&mut self.want_main) {
+            self.want_palette = false;
+            self.show_main(app);
+        }
+        if std::mem::take(&mut self.want_palette) {
+            self.show_palette(app);
+        }
+        if std::mem::take(&mut self.close_palette) {
+            app.close_window(palette_window());
+            if std::mem::take(&mut self.palette_restore_focus) {
+                self.restore_focus();
+            }
+        }
+        if std::mem::take(&mut self.want_preview) {
+            if app.windows().contains(&preview_window()) {
+                app.focus_window(preview_window());
+            } else {
+                app.open_window(preview_window(), preview_options(self.preview_pos));
+                app.focus_window(preview_window());
+            }
+        }
+        if std::mem::take(&mut self.close_preview) {
+            if app.windows().contains(&preview_window()) {
+                app.close_window(preview_window());
+            }
+            self.preview = None;
+            self.preview_rx = None;
+            if self.palette_visible {
+                app.focus_window(palette_window());
+            } else if self.main_visible {
+                app.focus_window(Window::MAIN);
+            }
+        }
+        let loupe = plugins::media::color::loupe_window();
+
+        if std::mem::take(&mut self.color.show_loupe) {
+            // 取色浮窗按需创建：CPUI 里创建时隐藏的窗口再 show_window 不会出现。
+            app.open_window(loupe, plugins::media::color::loupe_options());
+            app.focus_window(loupe);
+        }
+        if std::mem::take(&mut self.color.close_loupe) {
+            app.close_window(loupe);
+            self.show_main(app);
+        }
+        if self.color.just_started {
+            self.color.just_started = false;
+            app.focus_window(loupe);
+        }
+
+        if self.hosts.restart_requested() {
+            self.hosts.clear_restart_request();
+            app.quit();
+        }
+
+        if self.store.toggles.tray {
+            if !self.tray_tried {
+                self.tray_tried = true;
+                if let Some(icon) = app_icon() {
+                    match Tray::new("com.rutools.launcher", &icon) {
+                        Ok(tray) => {
+                            let tip = Shortcut::parse(&self.store.keys.summon)
+                                .map(|shortcut| format!("rutools · {shortcut} 唤起"))
+                                .unwrap_or_else(|| "rutools · 全局唤醒未设置".to_string());
+                            tray.set_tooltip(&tip);
+                            tray.set_menu(
+                                &TrayMenu::new()
+                                    .item(TrayItem::new("open", "打开 rutools"))
+                                    .item(TrayItem::new("palette", "显示悬浮条"))
+                                    .separator()
+                                    .item(TrayItem::new("quit", "退出 rutools")),
+                            );
+                            tray.wake_with(app.waker());
+                            self.tray = Some(tray);
+                        }
+                        Err(e) => eprintln!("tray unavailable: {e}"),
+                    }
+                }
+            }
+        } else {
+            self.tray = None;
+            self.tray_tried = false;
+        }
+        if let Some(tray) = &self.tray {
+            tray.wake_with(app.waker());
+        }
+        let tray_events: Vec<TrayEvent> = self.tray.iter().flat_map(|t| t.events()).collect();
+        for event in tray_events {
+            match event {
+                TrayEvent::Clicked => self.show_main(app),
+                TrayEvent::Menu(id) if id == "open" => self.show_main(app),
+                TrayEvent::Menu(id) if id == "palette" => self.show_palette(app),
+                TrayEvent::Menu(id) if id == "quit" => {
+                    if self.store.toggles.confirm_exit {
+                        self.quit_ask = true;
+                        self.show_main(app);
+                    } else {
+                        app.quit();
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        self.shortcuts.wake_with(app.waker());
+        let summoned = self
+            .shortcuts
+            .events()
+            .any(|event| matches!(event, DesktopEvent::Pressed(_)));
+        if summoned
+            && self.capture.is_none()
+            && !(self.store.keys.fullscreen_guard && crate::platform::fullscreen::active())
+        {
+            self.toggle_summon(app);
+        }
+
+        if !app.windows().contains(&Window::MAIN) && self.tray.is_none() {
+            app.quit();
+        }
+    }
+}
+
+/// 托盘图标：64×64 单色叠影方块，透明底。
+///
+/// 没有 squircle 底，占比比 app 图标更满，16px 任务栏上也认得出。
+fn app_icon() -> Option<Bitmap> {
+    brand_icon(64, 0.94)
+}
+
+/// 生成 `size`×`size` 的品牌标：实块 + 一层淡影，外接框占图标 `extent`。
+///
+/// 与 logo_marks、导出的 png 是同一套比例。每个像素按 4×4 子采样求覆盖率
+/// 再取平均，圆角边缘没有锯齿；单一主色在浅色与深色任务栏上都看得清。
+fn brand_icon(size: usize, extent: f32) -> Option<Bitmap> {
+    let (s, ss) = (size, 4usize);
+    let mut buf = vec![0u8; s * s * 4];
+    let unit = s as f32 * extent / BBOX;
+    let ox = (s as f32 - BBOX * unit) * 0.5 - 0.62 * unit;
+    let oy = (s as f32 - BBOX * unit) * 0.5;
+    let samples = (ss * ss) as f32;
+
+    for y in 0..s {
+        for x in 0..s {
+            let mut coverage = 0.0;
+            for sy in 0..ss {
+                for sx in 0..ss {
+                    let px = x as f32 + (sx as f32 + 0.5) / ss as f32;
+                    let py = y as f32 + (sy as f32 + 0.5) / ss as f32;
+                    let mut alpha = 0.0f32;
+                    for (tx, ty, a) in TILES {
+                        if inside_round_rect(
+                            px,
+                            py,
+                            ox + tx * unit,
+                            oy + ty * unit,
+                            unit,
+                            RADIUS * unit,
+                        ) {
+                            alpha = alpha.max(a);
+                        }
+                    }
+                    coverage += alpha;
+                }
+            }
+            let at = (y * s + x) * 4;
+            let a = (coverage / samples * 255.0).round() as u8;
+            buf[at..at + 4].copy_from_slice(&[BRAND_RGB[0], BRAND_RGB[1], BRAND_RGB[2], a]);
+        }
+    }
+    Bitmap::from_rgba(s as u32, s as u32, buf)
+}
+
+/// 两块叠影方块的比例（以单块边长为 1）：（横、纵、不透明度）。
+const TILES: [(f32, f32, f32); 2] = [(1.0, 0.0, 1.0), (0.62, 0.38, 0.55)];
+/// 两块外接框边长，单位=单块边长。
+const BBOX: f32 = 1.38;
+/// app 图标里外接框占画面的比例；留出圆角边距，淡影块不会被 squircle 切到。
+const EXTENT: f32 = 0.72;
+/// 圆角占单块边长的比例。
+const RADIUS: f32 = 0.24;
+/// 品牌主色，与默认主题 DIFFUSE 的 primary 一致。
+const BRAND_RGB: [u8; 3] = [0x5A, 0x3B, 0xEB];
+
+/// 点是否落在圆角方块内；`r` 是圆角半径，方块边长等于 `w`。
+fn inside_round_rect(px: f32, py: f32, x: f32, y: f32, w: f32, r: f32) -> bool {
+    let cx = px.clamp(x + r, x + w - r);
+    let cy = py.clamp(y + r, y + w - r);
+    (px - cx).powi(2) + (py - cy).powi(2) <= r * r
+}
+
+pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let instance = match SingleInstance::acquire("com.rutools.launcher")? {
+        Acquired::Held(instance) => instance,
+        Acquired::Forwarded => return Ok(()),
+    };
+    let shortcuts = GlobalShortcuts::new("com.rutools.launcher")?;
+    let mut store = Store::load();
+    // 字号档位要在建窗之前生效：主题 token 里的字号也走 font_px。
+    crate::theme::set_font_scale(store.font_scale);
+    let summon = Shortcut::parse(&store.keys.summon);
+    let hotkey_ok = match summon {
+        Some(shortcut) => match shortcuts.register(shortcut, "唤起 rutools") {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("global shortcut register failed: {e}");
+                false
+            }
+        },
+        None => false,
+    };
+    let theme_index = crate::theme::find(&store.theme).unwrap_or(crate::theme::DEFAULT_THEME);
+    let theme_id = crate::theme::at(theme_index).id;
+    // 主题被移除后（例如旧的 classic），把状态迁回当前默认主题。
+    if !store.theme.is_empty() && store.theme != theme_id {
+        store.set_theme(theme_id);
+    }
+    let tokens = crate::theme::at(theme_index).tokens;
+    let autostart_on = crate::platform::autostart::enabled();
+    let base = Options::new("rutools")
+        .size(MAIN_SIZE.0 as u32, MAIN_SIZE.1 as u32)
+        .themes(tokens.cpui(), tokens.cpui());
+    let mut options = crate::theme::ui_font(base)
+        .decorations(false)
+        .transparent(true)
+        .resizable(false);
+    // 标题栏与任务栏图标：256 版品牌标。
+    if let Some(icon) = brand_icon(256, EXTENT) {
+        options = options.icon(icon);
+    }
+    let file_settings = store.file.clone();
+    cpui::run(
+        options,
+        State {
+            view: View::Home,
+            sidebar: SidebarState::new(),
+            theme: theme_index,
+            settings_tab: 0,
+            autostart: autostart_on,
+            hotkey_ok,
+            capture: None,
+            capture_error: None,
+            quit_ask: false,
+            clear_ask: false,
+            quit_requested: false,
+            tab: 0,
+            selected: 0,
+            search: String::new(),
+            query: String::new(),
+            palette_reset: false,
+            hide_main: false,
+            last_launch: None,
+            store,
+            hosts: HostsState::new(),
+            calc: CalculatorState::new(),
+            qr: QrState::new(),
+            color: ColorState::new(),
+            pages: crate::plugins::empty_pages(),
+            shortcuts,
+            instance,
+            tray: None,
+            tray_tried: false,
+            rounded: Vec::new(),
+            // 主窗随 cpui::run 一起显示：第一帧就摆正中。
+            place_main: true,
+            place_palette: false,
+            main_visible: true,
+            main_maximized: false,
+            main_restore_pos: None,
+            palette_visible: false,
+            palette_height: PALETTE_COMPACT_H,
+            want_palette: false,
+            want_main: false,
+            close_palette: false,
+            palette_restore_focus: false,
+            launcher: Launcher::with_file_settings(file_settings),
+            hits_version: 0,
+            search_cache: None,
+            action_panel: false,
+            action_index: 0,
+            focus_return: None,
+            summon_at: None,
+            summon_ms: 0.0,
+            query_ms: 0.0,
+            hotkey_warned: false,
+            dropped: Vec::new(),
+            quick_icons: std::collections::HashMap::new(),
+            file_kind: 0,
+            file_sort: finder::FileSort::Relevance,
+            preview: None,
+            preview_rx: None,
+            preview_pos: (100.0, 100.0),
+            want_preview: false,
+            close_preview: false,
+            recycle_ask: None,
+            context_dir: None,
+            context_source: "",
+            context_seq: 0,
+            context_rx: None,
+            hash_rx: None,
+            pending_toast: None,
+            file_selection: std::collections::BTreeSet::new(),
+            file_anchor: 0,
+            file_view_query: String::new(),
+            file_view_selected: 0,
+            pending_translate: None,
+            pending_calc_seed: None,
+        },
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NAV, SidebarState, View, calc_paper_plugin_index};
+
+    #[test]
+    fn nav_shows_only_plugin_categories() {
+        assert!(
+            !NAV.iter()
+                .any(|(_, label, cat)| *label == "系统工具" || *cat == Some("系统工具")),
+            "工作台侧栏不应再显示系统工具"
+        );
+        for category in crate::plugins::CATEGORIES {
+            assert!(
+                NAV.iter().any(|(_, _, cat)| *cat == Some(category)),
+                "分类缺少侧栏入口: {category}"
+            );
+        }
+        for plugin in crate::plugins::PLUGINS.iter() {
+            assert!(
+                NAV.iter().any(|(_, _, cat)| *cat == Some(plugin.category)),
+                "插件分类缺少侧栏入口: {} -> {}",
+                plugin.id,
+                plugin.category
+            );
+        }
+    }
+
+    #[test]
+    fn calc_paper_plugin_index_matches_metadata() {
+        let idx = calc_paper_plugin_index().expect("应能找到 math-evaluator 插件");
+        let plugin = &crate::plugins::PLUGINS[idx];
+        assert_eq!(plugin.id, "math-evaluator");
+        assert_eq!(plugin.title, "计算稿纸");
+        assert_eq!(plugin.glyph, "稿");
+    }
+
+    #[test]
+    fn collapses_when_opening_plugin_and_restores_on_nav() {
+        let mut s = SidebarState::new();
+        assert!(s.open, "启动进入主页时侧栏应默认展示");
+
+        s.on_view_change(View::Home, View::Plugin(0));
+        assert!(!s.open, "打开插件页时侧栏应默认收起");
+
+        s.on_view_change(View::Plugin(0), View::Home);
+        assert!(s.open, "返回主页时侧栏应恢复展示");
+
+        s.on_view_change(View::Home, View::Plugin(2));
+        assert!(!s.open);
+        s.on_view_change(View::Plugin(2), View::Settings);
+        assert!(s.open, "从插件页进入设置页时侧栏应恢复展示");
+    }
+
+    #[test]
+    fn supports_manual_toggle_inside_plugin_and_switches() {
+        let mut s = SidebarState::new();
+        s.on_view_change(View::Home, View::Plugin(0));
+        assert!(!s.open);
+
+        s.toggle(View::Plugin(0));
+        assert!(s.open, "插件页内可手动展开侧栏");
+
+        // 在插件页内手动展开后点击侧栏切到分类页，应保持展开。
+        s.on_view_change(
+            View::Plugin(0),
+            View::Category(crate::plugins::category::MATH),
+        );
+        assert!(s.open);
+
+        // 再从分类页进入另一插件时仍默认收起。
+        s.on_view_change(
+            View::Category(crate::plugins::category::MATH),
+            View::Plugin(1),
+        );
+        assert!(!s.open);
+
+        // 插件页内手动展开后直接切到另一个插件，新插件页依然默认收起。
+        s.toggle(View::Plugin(1));
+        assert!(s.open);
+        s.on_view_change(View::Plugin(1), View::Plugin(2));
+        assert!(!s.open);
+    }
+
+    #[test]
+    fn respects_manual_collapse_on_navigation_views() {
+        let mut s = SidebarState::new();
+        s.toggle(View::Home);
+        assert!(!s.open, "主页可手动收起侧栏");
+
+        // 导航页之间切换保持用户手动收起的偏好。
+        s.on_view_change(View::Home, View::Settings);
+        assert!(!s.open);
+        s.on_view_change(View::Settings, View::QuickLaunch);
+        assert!(!s.open);
+
+        // 进入插件后再返回主页，不强行弹出已手动收起的侧栏。
+        s.on_view_change(View::QuickLaunch, View::Plugin(0));
+        assert!(!s.open);
+        s.on_view_change(View::Plugin(0), View::Home);
+        assert!(!s.open);
+
+        // 若用户在插件内手动展开了侧栏并点击侧栏切到导航页，则同步恢复展开。
+        s.on_view_change(View::Home, View::Plugin(0));
+        s.toggle(View::Plugin(0));
+        assert!(s.open);
+        s.on_view_change(View::Plugin(0), View::QuickLaunch);
+        assert!(s.open);
+        assert!(s.nav_open);
+    }
+}

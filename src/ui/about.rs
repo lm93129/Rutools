@@ -2,9 +2,9 @@
 
 use cpui::{CursorIcon, Gradient, Ui};
 
-use crate::logo_marks;
+use super::logo_marks;
+use super::settings;
 use crate::plugins::PLUGINS;
-use crate::settings;
 use crate::store;
 use crate::theme::{Tokens, font_px};
 

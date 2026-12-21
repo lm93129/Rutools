@@ -3,18 +3,18 @@
 use std::ffi::OsStr;
 use std::path::PathBuf;
 
-use crate::apps::AppIndex;
-use crate::bookmarks::BookmarkIndex;
-use crate::clipboard::Clipboard;
-use crate::filequery::FileQuery;
-use crate::finder::{FileKind, FileSort, FileStat, Finder, stat_file};
+use super::apps::AppIndex;
+use super::bookmarks::BookmarkIndex;
+use super::clipboard::Clipboard;
+use super::filequery::FileQuery;
+use super::finder::{FileKind, FileSort, FileStat, Finder, stat_file};
+use super::syssettings::SettingsIndex;
+use super::tools::TOOLS;
+use super::winsearch::ContentSearch;
+use crate::platform;
 use crate::plugins::PLUGINS;
 use crate::search::{self, Mode};
 use crate::store::Store;
-use crate::syssettings::SettingsIndex;
-use crate::tools::TOOLS;
-use crate::winsearch::ContentSearch;
-use crate::winx;
 
 /// 搜索来源开关：工作台不显示系统设置与系统工具；悬浮条默认不显示系统工具，仅 `>` 前缀按需搜索。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -325,7 +325,7 @@ pub struct Launcher {
     pub clips: Clipboard,
     pub files: Finder,
     content: ContentSearch,
-    pub windows: Vec<winx::WindowInfo>,
+    pub windows: Vec<platform::WindowInfo>,
     windows_at: u64,
 }
 
@@ -360,7 +360,7 @@ impl Launcher {
             return false;
         }
         self.windows_at = now;
-        let next = winx::list_windows();
+        let next = platform::list_windows();
         if next != self.windows {
             self.windows = next;
             true
@@ -381,7 +381,7 @@ impl Launcher {
         }
         let mut hits: Vec<(i32, Hit)> = Vec::new();
         let calc_hits = if matches!(parsed.mode, Mode::All | Mode::Calc) {
-            calc_candidate_hits(query, parsed.mode, store)
+            calc_candidate_hits(query, parsed.mode)
         } else {
             Vec::new()
         };
@@ -389,7 +389,7 @@ impl Launcher {
             return calc_hits;
         }
         let translate_hit = if parsed.mode == Mode::All && !query.is_empty() {
-            translate_hint_for(raw, store)
+            translate_hint_for(raw)
         } else {
             None
         };
@@ -812,35 +812,35 @@ impl Launcher {
             }
             (Target::Tool(index), _) => {
                 let tool = TOOLS.get(*index).ok_or_else(|| "工具不存在".to_string())?;
-                if crate::tools::launch(tool) {
+                if super::tools::launch(tool) {
                     Ok(format!("已打开 {}", tool.title))
                 } else {
                     Err(format!("启动失败：{}", tool.title))
                 }
             }
             (Target::Setting { uri, title }, ActionKind::Open) => {
-                if winx::shell_execute(OsStr::new(uri), None, false) {
+                if platform::shell_execute(OsStr::new(uri), None, false) {
                     Ok(format!("已打开设置：{title}"))
                 } else {
                     Err(format!("打不开设置页：{title}"))
                 }
             }
             (Target::Setting { uri, .. }, _) => {
-                if winx::set_clipboard_text(uri) {
+                if platform::set_clipboard_text(uri) {
                     Ok("已复制设置链接".to_string())
                 } else {
                     Err("复制失败".to_string())
                 }
             }
             (Target::Bookmark { url, title }, ActionKind::Open) => {
-                if winx::shell_execute(OsStr::new(url), None, false) {
+                if platform::shell_execute(OsStr::new(url), None, false) {
                     Ok(format!("已打开书签：{title}"))
                 } else {
                     Err(format!("打不开书签：{title}"))
                 }
             }
             (Target::Bookmark { url, .. }, _) => {
-                if winx::set_clipboard_text(url) {
+                if platform::set_clipboard_text(url) {
                     Ok("已复制链接".to_string())
                 } else {
                     Err("复制失败".to_string())
@@ -854,14 +854,14 @@ impl Launcher {
                 },
                 ActionKind::KillProcess,
             ) => {
-                if winx::kill_process(*pid) {
+                if platform::kill_process(*pid) {
                     Ok(format!("已结束 {title}"))
                 } else {
                     Err(format!("没有权限结束 {title}"))
                 }
             }
             (Target::Window { hwnd, .. }, _) => {
-                winx::activate_window(*hwnd);
+                platform::activate_window(*hwnd);
                 Ok(format!("已切换到 {}", hit.title))
             }
             (Target::Clip(hash), _) => {
@@ -876,14 +876,14 @@ impl Launcher {
                 }
             }
             (Target::File { path, .. }, ActionKind::Reveal) => {
-                if winx::reveal_path(path.as_os_str()) {
+                if platform::reveal_path(path.as_os_str()) {
                     Ok("已在资源管理器中打开".to_string())
                 } else {
                     Err("打开失败".to_string())
                 }
             }
             (Target::File { path, .. }, ActionKind::CopyPath) => {
-                if winx::set_clipboard_text(&path.to_string_lossy()) {
+                if platform::set_clipboard_text(&path.to_string_lossy()) {
                     Ok("已复制路径".to_string())
                 } else {
                     Err("复制失败".to_string())
@@ -894,14 +894,14 @@ impl Launcher {
                     .file_name()
                     .map(|name| name.to_string_lossy().to_string())
                     .unwrap_or_else(|| hit.title.clone());
-                if winx::set_clipboard_text(&name) {
+                if platform::set_clipboard_text(&name) {
                     Ok(format!("已复制文件名：{name}"))
                 } else {
                     Err("复制失败".to_string())
                 }
             }
             (Target::File { path, .. }, ActionKind::CopyFile) => {
-                if winx::set_clipboard_files(std::slice::from_ref(path)) {
+                if platform::set_clipboard_files(std::slice::from_ref(path)) {
                     Ok("已复制文件本身".to_string())
                 } else {
                     Err("复制文件失败".to_string())
@@ -909,7 +909,7 @@ impl Launcher {
             }
             (Target::File { path, .. }, ActionKind::HashFile) => match sha256_file(path) {
                 Ok(hash) => {
-                    if winx::set_clipboard_text(&hash) {
+                    if platform::set_clipboard_text(&hash) {
                         Ok(format!("已复制 SHA-256：{hash}"))
                     } else {
                         Err("摘要已算出，但复制失败".to_string())
@@ -918,13 +918,13 @@ impl Launcher {
                 Err(message) => Err(message),
             },
             (Target::File { path, .. }, ActionKind::OpenTerminal) => {
-                match winx::open_terminal(path.as_os_str()) {
+                match platform::open_terminal(path.as_os_str()) {
                     Ok(()) => Ok(format!("已在终端中打开 {}", path.to_string_lossy())),
                     Err(message) => Err(message),
                 }
             }
             (Target::File { path, .. }, ActionKind::Recycle) => {
-                if winx::recycle_path(path.as_os_str()) {
+                if platform::recycle_path(path.as_os_str()) {
                     Ok(format!("已移到回收站：{}", path.to_string_lossy()))
                 } else {
                     Err("移到回收站失败".to_string())
@@ -932,14 +932,14 @@ impl Launcher {
             }
             (Target::File { .. }, ActionKind::Preview) => Err("预览由界面打开".to_string()),
             (Target::File { path, .. }, _) => {
-                if winx::open_path(path.as_os_str()) {
+                if platform::open_path(path.as_os_str()) {
                     Ok(format!("已打开 {}", path.to_string_lossy()))
                 } else {
                     Err("打开失败".to_string())
                 }
             }
             (Target::Calc { value }, _) => {
-                if winx::set_clipboard_text(value) {
+                if platform::set_clipboard_text(value) {
                     Ok(format!("已复制 {value}"))
                 } else {
                     Err("复制失败".to_string())
@@ -981,7 +981,7 @@ impl FileCard {
 }
 
 fn file_card(
-    file: crate::finder::FileEntry,
+    file: super::finder::FileEntry,
     base: i32,
     store: &Store,
     now: u64,
@@ -1161,9 +1161,6 @@ fn command_hits(query: &str, store: &Store, now: u64, include_tools: bool) -> Ve
         }
     }
     for (index, plugin) in PLUGINS.iter().enumerate() {
-        if !store.plugin_enabled(plugin.id) {
-            continue;
-        }
         let hit = Hit {
             id: plugin.id.to_string(),
             group: Group::Command,
@@ -1250,7 +1247,7 @@ fn file_view_alias_hits(query: &str, store: &Store, now: u64) -> Vec<(i32, Hit)>
     vec![(base + search::frecency_bonus(count, last, now), hit)]
 }
 
-fn app_hit(index: usize, app: &crate::apps::App) -> Hit {
+fn app_hit(index: usize, app: &super::apps::App) -> Hit {
     let _ = index;
     Hit {
         id: format!("app:{}", app.name),
@@ -1286,7 +1283,7 @@ fn plugin_pinyin() -> &'static [Option<search::Pinyin>] {
     })
 }
 
-fn score_tool(query: &str, tool: &crate::tools::Tool, pin: Option<&search::Pinyin>) -> Option<i32> {
+fn score_tool(query: &str, tool: &super::tools::Tool, pin: Option<&search::Pinyin>) -> Option<i32> {
     let fields = [
         (tool.title, pin, 100),
         (tool.desc, None, 70),
@@ -1382,7 +1379,7 @@ fn truncate_preview(text: &str, max_chars: usize) -> String {
 /// 生成主搜索的计算候选列表（P1 规格 7.3）：
 /// - `Mode::Calc`（`=` 前缀）：仅走原表达式求值（允许 `=123`），不产 list/seed；
 /// - `Mode::All`：数字列表（≥2 个合法 token）→ sum + average；单数字 → CalcPaper seed；其余 → 原表达式 hit。
-pub(crate) fn calc_candidate_hits(query: &str, mode: Mode, store: &Store) -> Vec<Hit> {
+pub(crate) fn calc_candidate_hits(query: &str, mode: Mode) -> Vec<Hit> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -1463,9 +1460,6 @@ pub(crate) fn calc_candidate_hits(query: &str, mode: Mode, store: &Store) -> Vec
     if tokens.len() == 1
         && let Some((_, seed)) = parse_number_token(tokens[0])
     {
-        if !store.plugin_enabled("math-evaluator") {
-            return Vec::new();
-        }
         return vec![Hit {
             id: "calc-paper:number".to_string(),
             group: Group::Calc,
@@ -1511,10 +1505,7 @@ fn calc_hit_for(query: &str) -> Option<Hit> {
 }
 
 /// 动态「翻译「…」」快捷命中：不占用 Group::Command 的 5 条限额，也不挤掉正常搜索结果。
-fn translate_hint_for(query: &str, store: &Store) -> Option<Hit> {
-    if !store.plugin_enabled("translate") {
-        return None;
-    }
+fn translate_hint_for(query: &str) -> Option<Hit> {
     let trimmed = query.trim();
     if trimmed.is_empty()
         || trimmed.chars().count() > crate::plugins::text::translate::MAX_INPUT_CHARS
@@ -1671,28 +1662,24 @@ mod tests {
 
     #[test]
     fn translate_hint_respects_rules_and_aliases() {
-        let mut store = Store::empty();
-        let hit = translate_hint_for("Good Morning", &store).expect("mixed case hit");
+        let hit = translate_hint_for("Good Morning").expect("mixed case hit");
         assert_eq!(hit.title, "翻译「Good Morning」");
         assert!(matches!(
             hit.target,
             Target::Translate { ref text } if text == "Good Morning"
         ));
-        assert!(translate_hint_for("你好", &store).is_some());
-        assert!(translate_hint_for("Привет", &store).is_none());
-        assert!(translate_hint_for("1234 !?", &store).is_none());
-        assert!(translate_hint_for("translate", &store).is_none());
-        assert!(translate_hint_for("fanyi", &store).is_none());
-        assert!(translate_hint_for("翻译", &store).is_none());
+        assert!(translate_hint_for("你好").is_some());
+        assert!(translate_hint_for("Привет").is_none());
+        assert!(translate_hint_for("1234 !?").is_none());
+        assert!(translate_hint_for("translate").is_none());
+        assert!(translate_hint_for("fanyi").is_none());
+        assert!(translate_hint_for("翻译").is_none());
 
         let long = "a".repeat(30);
-        let hit = translate_hint_for(&long, &store).expect("long hit");
+        let hit = translate_hint_for(&long).expect("long hit");
         assert!(hit.title.starts_with("翻译「") && hit.title.ends_with("…」"));
         assert!(matches!(hit.target, Target::Translate { .. }));
         assert_eq!(actions(&hit)[0].label, "翻译");
-
-        store.set_plugin_enabled("translate", false);
-        assert!(translate_hint_for("Hello world", &store).is_none());
     }
 
     #[test]
@@ -1743,11 +1730,10 @@ mod tests {
 
     #[test]
     fn calc_candidate_hits_covers_list_seed_expr_and_calc_mode() {
-        let mut store = Store::empty();
         assert_eq!(Group::Calc.limit(), 3);
 
         // 数字列表 → sum + average
-        let list = calc_candidate_hits("1 2 3", Mode::All, &store);
+        let list = calc_candidate_hits("1 2 3", Mode::All);
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].id, "calc:sum");
         assert_eq!(list[0].glyph, "Σ");
@@ -1758,16 +1744,16 @@ mod tests {
         assert_eq!(list[1].title, "2");
         assert!(list[1].subtitle.contains("平均数 · 3 个数"));
 
-        let grouped = calc_candidate_hits("1,000 2,000", Mode::All, &store);
+        let grouped = calc_candidate_hits("1,000 2,000", Mode::All);
         assert_eq!(grouped.len(), 2);
         assert_eq!(grouped[0].title, "3000");
         assert_eq!(grouped[1].title, "1500");
 
         // 含非法 token → 不产 list
-        assert!(calc_candidate_hits("1 2abc", Mode::All, &store).is_empty());
+        assert!(calc_candidate_hits("1 2abc", Mode::All).is_empty());
 
         // 单个数字 → CalcPaper seed
-        let seed_hits = calc_candidate_hits("1,234", Mode::All, &store);
+        let seed_hits = calc_candidate_hits("1,234", Mode::All);
         assert_eq!(seed_hits.len(), 1);
         assert_eq!(seed_hits[0].id, "calc-paper:number");
         assert_eq!(seed_hits[0].glyph, "稿");
@@ -1777,20 +1763,15 @@ mod tests {
         ));
         assert_eq!(actions(&seed_hits[0])[0].label, "在计算稿纸中打开");
 
-        // 禁用 math-evaluator 后不产 seed
-        store.set_plugin_enabled("math-evaluator", false);
-        assert!(calc_candidate_hits("1234", Mode::All, &store).is_empty());
-        store.set_plugin_enabled("math-evaluator", true);
-
         // 表达式走原 calc
-        let expr = calc_candidate_hits("1+2", Mode::All, &store);
+        let expr = calc_candidate_hits("1+2", Mode::All);
         assert_eq!(expr.len(), 1);
         assert_eq!(expr[0].id, "calc");
         assert_eq!(expr[0].title, "3");
 
         // Mode::Calc（= 前缀）：=1 2 不产 list；=123 直接出结果
-        assert!(calc_candidate_hits("1 2", Mode::Calc, &store).is_empty());
-        let eq_num = calc_candidate_hits("123", Mode::Calc, &store);
+        assert!(calc_candidate_hits("1 2", Mode::Calc).is_empty());
+        let eq_num = calc_candidate_hits("123", Mode::Calc);
         assert_eq!(eq_num.len(), 1);
         assert_eq!(eq_num[0].id, "calc");
         assert_eq!(eq_num[0].title, "123");

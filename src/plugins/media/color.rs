@@ -163,7 +163,7 @@ impl ColorState {
         let center = self.current;
 
         ui.stack().fill().children(|ui| {
-            crate::paint_backdrop(ui, t);
+            crate::ui::paint_backdrop(ui, t);
             t.panel(ui.column().fill().p(8).gap(5), t.radius)
                 .children(|ui| {
                     ui.canvas(Sizing::Fixed(164.0), Sizing::Fixed(112.0))

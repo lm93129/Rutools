@@ -808,4 +808,17 @@ mod tests {
         assert_eq!(line_col("ab\ncd", 3), (2, 1));
         assert_eq!(line_col("ab\ncd", 4), (2, 2));
     }
+
+    #[test]
+    fn thin_wrapper_error_paths_report_err() {
+        assert!(json_to_yaml("{").is_err());
+        assert!(yaml_to_toml("- 1\n- 2").is_err());
+        assert!(toml_to_yaml("a =").is_err());
+        assert!(toml_to_json("a =").is_err());
+        assert!(yaml_to_json("a: [").is_err());
+        assert!(xml_to_json("<a>").is_err());
+        assert!(json_to_toml("[1]").is_err());
+        assert!(json_to_xml("[1]").is_err());
+        assert!(json_to_xml("{\"a\":\"x\"}").unwrap().contains("<a>x</a>"));
+    }
 }

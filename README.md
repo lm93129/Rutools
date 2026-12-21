@@ -53,8 +53,6 @@ cargo build --release
 
 搜索语法（文件模式）：`*.pdf`、`size:>10M`、`modified:today`、`in:下载`；`Search Files` 或“文件大视图”提供宽列表 + 详情面板。
 
-实现范围与验收记录见 [docs/local-search-p0.md](docs/local-search-p0.md) 与 [docs/local-search-p1.md](docs/local-search-p1.md)。
-
 ## 检查与自检
 
 CI（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）已将格式、lint、单测与 release 构建设为硬门禁：
@@ -66,6 +64,7 @@ $env:RUTOOLS_SKIP_CLIPBOARD_TEST = "1"; cargo test --all-targets
 cargo build --release --locked
 ```
 
+- 测试分层：保持纯桌面二进制应用（不拆 `lib.rs` / 不启用 doctest）；单元测试内联在 `src/**/*.rs` 的 `#[cfg(test)] mod tests`，仓库守卫与黑盒 CLI 集成测试独立放在 `tests/`。
 - 自检参数：`--dump`（输出索引规模与查询耗时）、`--scan`（等待全盘索引完成后写 `%TEMP%\rutools-scan.txt`）。
 - 环境变量：`RUTOOLS_SKIP_CLIPBOARD_TEST=1`、`RUTOOLS_NO_REBUILD=1`、`RUTOOLS_HOSTS_PATH`、`RUTOOLS_HOSTS_DIR`。
 

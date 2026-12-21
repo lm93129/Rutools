@@ -2,13 +2,38 @@
 //!
 //! 文件位置：`%APPDATA%\rutools\state.tsv`，一行一条，格式固定：
 //! `fav\t<item-id>`、`recent\t<item-id>\t<unix 秒>`、`theme\t<id>`、
-//! `accent\t<id>`、`font\t<0|1|2>`、`key\t<name>\t<value>`、`pref\t<key>\t<0|1>`、
-//! `disabled\t<plugin-id>`。
+//! `font\t<0|1|2>`、`key\t<name>\t<value>`、`pref\t<key>\t<0|1>`、
+//! `quick\t<name>\t<path>`。
 //! item-id 同时覆盖工具与插件，所以收藏/最近使用不会因条目顺序调整而失效。
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// 快捷启动条目：用户拖入或添加的快捷方式 / 应用 / 路径。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuickLaunchEntry {
+    pub name: String,
+    pub path: String,
+}
+
+fn clean_tsv_field(value: &str) -> String {
+    value.trim().replace(['\t', '\r', '\n'], "")
+}
+
+/// 从路径提取默认显示名：文件优先去扩展名，目录取目录名。
+pub fn default_quick_name(path: &Path) -> String {
+    let raw = if !path.is_dir() {
+        path.file_stem()
+            .or_else(|| path.file_name())
+            .map(|s| s.to_string_lossy().into_owned())
+    } else {
+        path.file_name().map(|s| s.to_string_lossy().into_owned())
+    };
+    raw.map(|s| clean_tsv_field(&s))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| clean_tsv_field(&path.to_string_lossy()))
+}
 
 /// 最近使用最多保留的条数。
 const MAX_RECENT: usize = 8;
@@ -139,20 +164,18 @@ pub struct Store {
     pub usage: Vec<(String, u32, u64)>,
     /// 当前主题 id，空表示使用默认主题。
     pub theme: String,
-    /// 主题色 id，空或 `native` 表示跟随主题原生配色。
-    pub accent: String,
     /// 界面字号档位下标：0 小、1 标准、2 大。
     pub font_scale: usize,
     pub toggles: Toggles,
     pub keys: Keymap,
-    /// 被停用的内置插件 id；停用后从主页、搜索和悬浮条中隐藏。
-    pub disabled: Vec<String>,
     /// 文件搜索的扫描范围、排除规则和隐藏项开关。
     pub file: FileSettings,
     /// 是否启用 Windows Search 内容搜索（默认关闭）。
     pub content_search: bool,
     /// 翻译源优先级、启用状态、首次提示与自定义 DeepL 端点。
     pub translate: TranslateSettings,
+    /// 用户拖入或添加的快捷启动条目。
+    pub quick_launch: Vec<QuickLaunchEntry>,
     path: Option<PathBuf>,
 }
 
@@ -173,14 +196,13 @@ impl Store {
             recent: Vec::new(),
             usage: Vec::new(),
             theme: String::new(),
-            accent: String::new(),
             font_scale: crate::theme::DEFAULT_FONT_SCALE,
             toggles: Toggles::default(),
             keys: Keymap::default(),
-            disabled: Vec::new(),
             file: FileSettings::default(),
             content_search: false,
             translate: TranslateSettings::default(),
+            quick_launch: Vec::new(),
             path: None,
         }
     }
@@ -224,11 +246,7 @@ impl Store {
                         store.theme = id.to_string();
                     }
                 }
-                Some("accent") => {
-                    if let Some(id) = fields.next().filter(|s| !s.is_empty()) {
-                        store.accent = id.to_string();
-                    }
-                }
+                Some("accent") => {}
                 Some("font") => {
                     if let Some(index) = fields.next().and_then(|s| s.parse::<usize>().ok()) {
                         store.font_scale = index.min(crate::theme::FONT_BANDS.len() - 1);
@@ -267,13 +285,7 @@ impl Store {
                         store.keys.set(name, fields.next().unwrap_or(""));
                     }
                 }
-                Some("disabled") => {
-                    if let Some(id) = fields.next().filter(|s| !s.is_empty())
-                        && !store.disabled.iter().any(|x| x == id)
-                    {
-                        store.disabled.push(id.to_string());
-                    }
-                }
+                Some("disabled") => {}
                 Some("tr_priority") => {
                     let id = fields.next().filter(|s| !s.is_empty());
                     let prio = fields.next().and_then(|s| s.parse::<i32>().ok());
@@ -316,6 +328,26 @@ impl Store {
                         store.translate.openai_model = model.to_string();
                     }
                 }
+                Some("quick") => {
+                    let raw_name = fields.next().map(clean_tsv_field).unwrap_or_default();
+                    let raw_path = fields.next().map(clean_tsv_field).unwrap_or_default();
+                    if !raw_path.is_empty()
+                        && !store
+                            .quick_launch
+                            .iter()
+                            .any(|e| e.path.eq_ignore_ascii_case(&raw_path))
+                    {
+                        let name = if raw_name.is_empty() {
+                            default_quick_name(Path::new(&raw_path))
+                        } else {
+                            raw_name
+                        };
+                        store.quick_launch.push(QuickLaunchEntry {
+                            name,
+                            path: raw_path,
+                        });
+                    }
+                }
                 _ => {}
             }
         }
@@ -338,11 +370,6 @@ impl Store {
         if !self.theme.is_empty() {
             out.push_str("theme\t");
             out.push_str(&self.theme);
-            out.push('\n');
-        }
-        if !self.accent.is_empty() {
-            out.push_str("accent\t");
-            out.push_str(&self.accent);
             out.push('\n');
         }
         out.push_str(&format!("font\t{}\n", self.font_scale));
@@ -373,11 +400,6 @@ impl Store {
             if !cleaned.is_empty() {
                 out.push_str(&format!("file_exclude\t{cleaned}\n"));
             }
-        }
-        for id in &self.disabled {
-            out.push_str("disabled\t");
-            out.push_str(id);
-            out.push('\n');
         }
         for (id, prio) in &self.translate.priorities {
             out.push_str(&format!("tr_priority\t{id}\t{prio}\n"));
@@ -411,6 +433,19 @@ impl Store {
             .replace(['\t', '\r', '\n'], "");
         if !openai_model.is_empty() {
             out.push_str(&format!("tr_openai_model\t{openai_model}\n"));
+        }
+        for entry in &self.quick_launch {
+            let path = clean_tsv_field(&entry.path);
+            if path.is_empty() {
+                continue;
+            }
+            let name = clean_tsv_field(&entry.name);
+            let name = if name.is_empty() {
+                default_quick_name(Path::new(&path))
+            } else {
+                name
+            };
+            out.push_str(&format!("quick\t{name}\t{path}\n"));
         }
         out
     }
@@ -478,15 +513,6 @@ impl Store {
         self.save();
     }
 
-    /// 切换主题色并立即写盘；`native` 或空 id 表示恢复主题原生配色。
-    pub fn set_accent(&mut self, id: &str) {
-        if self.accent == id {
-            return;
-        }
-        self.accent = id.to_string();
-        self.save();
-    }
-
     /// 保存托盘、退出确认与最小化到托盘三个开关。
     pub fn set_toggles(&mut self, toggles: Toggles) {
         if self.toggles == toggles {
@@ -535,24 +561,6 @@ impl Store {
         self.save();
     }
 
-    pub fn plugin_enabled(&self, id: &str) -> bool {
-        !self.disabled.iter().any(|x| x == id)
-    }
-
-    /// 启用或停用一个内置插件，并立即写盘。
-    pub fn set_plugin_enabled(&mut self, id: &str, enabled: bool) {
-        let was_enabled = self.plugin_enabled(id);
-        if was_enabled == enabled {
-            return;
-        }
-        if enabled {
-            self.disabled.retain(|x| x != id);
-        } else {
-            self.disabled.push(id.to_string());
-        }
-        self.save();
-    }
-
     /// 保存文件搜索扫描设置；调用方负责提示用户重建索引。
     pub fn set_file_settings(&mut self, settings: FileSettings) {
         if self.file == settings {
@@ -588,7 +596,51 @@ impl Store {
         self.save();
     }
 
-    /// 清空收藏与最近使用；主题、主题色与开关保留。
+    /// 添加快捷启动条目（按路径大小写不敏感去重），返回实际新增数量。
+    pub fn add_quick_launch(
+        &mut self,
+        entries: impl IntoIterator<Item = QuickLaunchEntry>,
+    ) -> usize {
+        let mut added = 0usize;
+        for entry in entries {
+            let path = clean_tsv_field(&entry.path);
+            if path.is_empty()
+                || self
+                    .quick_launch
+                    .iter()
+                    .any(|e| e.path.eq_ignore_ascii_case(&path))
+            {
+                continue;
+            }
+            let name = clean_tsv_field(&entry.name);
+            let name = if name.is_empty() {
+                default_quick_name(Path::new(&path))
+            } else {
+                name
+            };
+            self.quick_launch.push(QuickLaunchEntry { name, path });
+            added += 1;
+        }
+        if added > 0 {
+            self.save();
+        }
+        added
+    }
+
+    /// 按路径（大小写不敏感）移除一个快捷启动条目。
+    pub fn remove_quick_launch(&mut self, path: &str) -> bool {
+        let target = clean_tsv_field(path);
+        let before = self.quick_launch.len();
+        self.quick_launch
+            .retain(|e| !e.path.eq_ignore_ascii_case(&target));
+        let removed = self.quick_launch.len() != before;
+        if removed {
+            self.save();
+        }
+        removed
+    }
+
+    /// 清空收藏与最近使用；主题与开关保留。
     pub fn clear_history(&mut self) {
         self.favorites.clear();
         self.recent.clear();
@@ -666,7 +718,6 @@ mod tests {
         assert!(s.is_favorite("calculator"));
         assert!(!s.is_favorite("cmd"));
         assert_eq!(s.theme, "glass");
-        assert_eq!(s.accent, "glacier");
         assert_eq!(s.keys.summon, "alt-space");
         assert_eq!(s.keys.summon_mode, SUMMON_WORKBENCH);
         assert_eq!(s.keys.focus_search, "alt-f");
@@ -681,8 +732,6 @@ mod tests {
                 minimize_to_tray: false
             }
         );
-        assert!(!s.plugin_enabled("hosts"));
-        assert!(s.plugin_enabled("calculator"));
         assert_eq!(
             s.recent,
             vec![
@@ -695,15 +744,16 @@ mod tests {
     #[test]
     fn render_round_trips() {
         let s = sample();
-        let again = Store::parse(&s.render());
+        let rendered = s.render();
+        assert!(!rendered.contains("disabled\t"));
+        assert!(!rendered.contains("accent\t"));
+        let again = Store::parse(&rendered);
         assert_eq!(again.favorites, s.favorites);
         assert_eq!(again.recent, s.recent);
         assert_eq!(again.theme, s.theme);
-        assert_eq!(again.accent, s.accent);
         assert_eq!(again.font_scale, s.font_scale);
         assert_eq!(again.toggles, s.toggles);
         assert_eq!(again.keys, s.keys);
-        assert_eq!(again.disabled, s.disabled);
     }
 
     #[test]
@@ -793,8 +843,6 @@ mod tests {
     #[test]
     fn settings_default_to_tray_and_no_overrides() {
         let s = Store::empty();
-        assert!(s.accent.is_empty());
-        assert!(s.disabled.is_empty());
         assert_eq!(
             s.toggles,
             Toggles {
@@ -806,27 +854,18 @@ mod tests {
     }
 
     #[test]
-    fn accent_toggles_and_plugins_are_persisted() {
+    fn toggles_are_persisted() {
         let mut s = Store::empty();
-        s.set_accent("ember");
         s.set_toggles(Toggles {
             tray: false,
             confirm_exit: true,
             minimize_to_tray: false,
         });
-        s.set_plugin_enabled("calculator", false);
-        assert!(!s.plugin_enabled("calculator"));
-        s.set_plugin_enabled("calculator", false);
-        assert_eq!(s.disabled, vec!["calculator"]);
-        s.set_plugin_enabled("calculator", true);
-        assert!(s.plugin_enabled("calculator"));
 
         let again = Store::parse(&s.render());
-        assert_eq!(again.accent, "ember");
         assert!(!again.toggles.tray);
         assert!(again.toggles.confirm_exit);
         assert!(!again.toggles.minimize_to_tray);
-        assert!(again.disabled.is_empty());
     }
 
     #[test]
@@ -836,8 +875,6 @@ mod tests {
         assert!(s.favorites.is_empty());
         assert!(s.recent.is_empty());
         assert_eq!(s.theme, "glass");
-        assert_eq!(s.accent, "glacier");
-        assert_eq!(s.disabled, vec!["hosts"]);
     }
 
     #[test]
@@ -928,5 +965,52 @@ mod tests {
         assert_eq!(again.translate, s.translate);
         assert!(!rendered.contains("DeepL-Auth-Key"));
         assert!(!rendered.contains("tr_key"));
+    }
+
+    #[test]
+    fn quick_launch_parses_dedupes_and_round_trips() {
+        let text = concat!(
+            "fav\tcalculator\n",
+            "quick\tVS Code\tC:\\Apps\\VSCode.lnk\n",
+            "quick\tvscode-dup\tc:\\apps\\vscode.lnk\n",
+            "quick\t\tD:\\Tools\\demo.exe\n",
+            "quick\tEmptyPath\t\n",
+        );
+        let mut s = Store::parse(text);
+        assert_eq!(s.quick_launch.len(), 2);
+        assert_eq!(s.quick_launch[0].name, "VS Code");
+        assert_eq!(s.quick_launch[0].path, "C:\\Apps\\VSCode.lnk");
+        assert_eq!(s.quick_launch[1].name, "demo");
+        assert_eq!(s.quick_launch[1].path, "D:\\Tools\\demo.exe");
+
+        // add 去重与名称兜底
+        let added = s.add_quick_launch([
+            QuickLaunchEntry {
+                name: "Dup".to_string(),
+                path: "c:\\apps\\vscode.lnk".to_string(),
+            },
+            QuickLaunchEntry {
+                name: "记事本\t".to_string(),
+                path: "C:\\Windows\\notepad.exe\n".to_string(),
+            },
+        ]);
+        assert_eq!(added, 1);
+        assert_eq!(s.quick_launch.len(), 3);
+        assert_eq!(s.quick_launch[2].name, "记事本");
+        assert_eq!(s.quick_launch[2].path, "C:\\Windows\\notepad.exe");
+
+        // 渲染往返
+        let rendered = s.render();
+        let again = Store::parse(&rendered);
+        assert_eq!(again.quick_launch, s.quick_launch);
+
+        // clear_history 不应清空快捷启动
+        s.clear_history();
+        assert_eq!(s.quick_launch.len(), 3);
+
+        // 移除支持大小写不敏感
+        assert!(s.remove_quick_launch("c:\\apps\\vscode.lnk"));
+        assert!(!s.remove_quick_launch("C:\\Apps\\VSCode.lnk"));
+        assert_eq!(s.quick_launch.len(), 2);
     }
 }

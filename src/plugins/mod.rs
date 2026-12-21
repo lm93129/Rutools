@@ -35,7 +35,8 @@ pub mod category {
     pub const DATA: &str = "数据校验";
 }
 
-/// 侧栏与分类页的分类顺序。
+/// 侧栏与分类页的分类顺序（当前仅用于一致性测试）。
+#[cfg(test)]
 pub const CATEGORIES: [&str; 10] = [
     category::CRYPTO,
     category::CONVERTER,
@@ -73,7 +74,7 @@ pub enum PluginKind {
     Custom(fn() -> Box<dyn Page>),
 }
 
-/// 一个内置插件：检索、分类、收藏、设置开关都读这份元数据。
+/// 一个内置插件：检索、分类与收藏都读这份元数据。
 pub struct Plugin {
     pub id: &'static str,
     pub glyph: &'static str,
@@ -105,7 +106,7 @@ pub fn plugin(
     }
 }
 
-/// 全部插件。顺序 = 分类顺序 × 分类内顺序，主页与插件市场按此展示。
+/// 全部插件。顺序 = 分类顺序 × 分类内顺序，主页与分类页按此展示。
 pub static PLUGINS: LazyLock<Vec<Plugin>> = LazyLock::new(|| {
     let mut all = Vec::new();
     all.extend(crypto::plugins());
@@ -129,7 +130,7 @@ pub fn empty_pages() -> Vec<Option<Box<dyn Page>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::TOOLS;
+    use crate::search::tools::TOOLS;
 
     #[test]
     fn plugin_ids_are_unique_and_disjoint_from_tools() {

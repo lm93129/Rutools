@@ -1,4 +1,4 @@
-//! 设置中心：常规与外观、快捷键、内置插件、隐私与权限、工具与存储。
+//! 设置中心：常规与外观、快捷键、隐私与权限、工具与存储。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -7,24 +7,23 @@ use std::path::Path;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use cpui::{Color, Container, CursorIcon, Rect, Response, Shortcut, Sizing, Ui};
+use cpui::{Container, CursorIcon, Rect, Response, Shortcut, Sizing, Ui};
 
-use crate::plugins::PLUGINS;
+use super::{Capture, State};
+use crate::platform::autostart;
 use crate::plugins::text::translate;
 use crate::store;
 use crate::theme::{self, Tokens, font_px};
-use crate::{Capture, State, autostart};
 
 /// 顶部分页；顺序与设置页一一对应。
-const TABS: [(usize, &str); 5] = [
+const TABS: [(usize, &str); 4] = [
     (0, "常规与外观"),
     (1, "快捷键"),
-    (2, "内置插件"),
-    (3, "隐私与权限"),
-    (4, "工具与存储"),
+    (2, "隐私与权限"),
+    (3, "工具与存储"),
 ];
 
-pub(crate) fn ui(state: &mut State, ui: &mut Ui<'_>, t: &Tokens) {
+pub(super) fn ui(state: &mut State, ui: &mut Ui<'_>, t: &Tokens) {
     if state.settings_tab >= TABS.len() {
         state.settings_tab = 0;
     }
@@ -56,8 +55,7 @@ pub(crate) fn ui(state: &mut State, ui: &mut Ui<'_>, t: &Tokens) {
             .children(|ui| match state.settings_tab {
                 0 => general_page(ui, state, t),
                 1 => shortcuts_page(ui, state, t),
-                2 => plugins_page(ui, state, t),
-                3 => privacy_page(ui, state, t),
+                2 => privacy_page(ui, state, t),
                 _ => storage_page(ui, state, t),
             });
     });
@@ -69,21 +67,8 @@ pub(crate) fn ui(state: &mut State, ui: &mut Ui<'_>, t: &Tokens) {
 // ── 常规与外观 ───────────────────────────────────────────────────────────
 
 fn general_page(ui: &mut Ui<'_>, state: &mut State, t: &Tokens) {
-    section_header(
-        ui,
-        t,
-        "外观",
-        "选择界面方案与主题色，立即生效并写入本机状态。",
-    );
+    section_header(ui, t, "外观", "选择界面方案，立即生效并写入本机状态。");
     theme_cards(ui, state, t);
-
-    section_header(
-        ui,
-        t,
-        "主题色",
-        "用于主按钮、选中态与焦点光晕；可跟随主题原生配色。",
-    );
-    accent_picker(ui, state, t);
 
     section_header(ui, t, "通用", "界面文字大小、启动、托盘与关闭窗口的行为。");
     t.card(ui.column().w_fill().px(14).py(2), t.radius)
@@ -232,12 +217,10 @@ fn general_page(ui: &mut Ui<'_>, state: &mut State, t: &Tokens) {
 }
 
 fn theme_cards(ui: &mut Ui<'_>, state: &mut State, t: &Tokens) {
-    let accent = theme::accent_color(&state.store.accent);
     let mut pick: Option<usize> = None;
     ui.row().w_fill().gap(10).children(|ui| {
         for (i, pack) in theme::THEMES.iter().enumerate() {
             let selected = state.theme == i;
-            let preview = pack.tokens.with_accent(accent);
             let (_, resp) = t
                 .card(ui.column().w_fill().p(9).gap(7), t.radius)
                 .border(
@@ -246,7 +229,7 @@ fn theme_cards(ui: &mut Ui<'_>, state: &mut State, t: &Tokens) {
                 )
                 .hover(|s| s.border(1, t.primary.alpha(0.55)))
                 .children_with_response(|ui| {
-                    theme_preview(ui, preview);
+                    theme_preview(ui, pack.tokens);
                     ui.row()
                         .w_fill()
                         .items_center()
@@ -321,64 +304,6 @@ fn theme_preview(ui: &mut Ui<'_>, preview: Tokens) {
                 preview.line.alpha(0.55),
             );
         });
-}
-
-fn accent_picker(ui: &mut Ui<'_>, state: &mut State, t: &Tokens) {
-    let clear = Color::hex(0xFFFFFF).alpha(0.0);
-    let native = theme::at(state.theme).tokens.primary;
-    let mut next: Option<&'static str> = None;
-    ui.row().w_fill().gap(6).children(|ui| {
-        for pack in &theme::ACCENTS {
-            let selected = if pack.id == "native" {
-                state.store.accent.is_empty() || state.store.accent == "native"
-            } else {
-                state.store.accent == pack.id
-            };
-            let dot = pack.color.unwrap_or(native);
-            let (_, resp) = ui
-                .row()
-                .items_center()
-                .gap(6)
-                .px(8)
-                .py(5)
-                .rounded(9.0)
-                .bg(if selected {
-                    t.primary.alpha(0.10)
-                } else {
-                    clear
-                })
-                .border(1, if selected { t.primary } else { t.line })
-                .hover(|s| s.bg(t.hover))
-                .children_with_response(|ui| {
-                    ui.row()
-                        .size(12, 12)
-                        .rounded(6.0)
-                        .bg(dot)
-                        .border(1, dot.alpha(0.35));
-                    ui.text(pack.name)
-                        .text_size(font_px(9.0))
-                        .text_color(if selected { t.primary } else { t.text });
-                });
-            if resp.hovered() {
-                ui.set_cursor(CursorIcon::Pointer);
-            }
-            if resp.clicked() {
-                next = Some(pack.id);
-            }
-        }
-    });
-    if let Some(id) = next
-        && state.store.accent != id
-    {
-        state.store.set_accent(id);
-        state.apply_theme(ui);
-        let name = theme::ACCENTS
-            .iter()
-            .find(|a| a.id == id)
-            .map(|a| a.name)
-            .unwrap_or(id);
-        ui.toast(format!("主题色：{name}")).key("settings-toast");
-    }
 }
 
 // ── 快捷键 ───────────────────────────────────────────────────────────────
@@ -675,83 +600,6 @@ fn shortcut_display(value: &str) -> String {
         .unwrap_or_else(|| "未设置".to_string())
 }
 
-// ── 内置插件 ─────────────────────────────────────────────────────────────
-
-fn plugins_page(ui: &mut Ui<'_>, state: &mut State, t: &Tokens) {
-    let enabled = PLUGINS
-        .iter()
-        .filter(|p| state.store.plugin_enabled(p.id))
-        .count();
-    section_header(
-        ui,
-        t,
-        "内置插件",
-        &format!(
-            "{} 个分类共已启用 {enabled} / {} 个插件；停用后从分类、搜索与悬浮条中隐藏，主页卡片标记为停用。",
-            crate::plugins::CATEGORIES.len(),
-            PLUGINS.len()
-        ),
-    );
-    let mut changes: Vec<(&'static str, bool)> = Vec::new();
-    for plugin in PLUGINS.iter() {
-        let mut on = state.store.plugin_enabled(plugin.id);
-        t.card(ui.row().w_fill().items_center().gap(12).p(12), t.radius_md)
-            .children(|ui| {
-                ui.row()
-                    .size(36, 36)
-                    .rounded(t.radius_sm)
-                    .bg(if on { t.icon_plugin_bg } else { t.hover })
-                    .justify_center()
-                    .items_center()
-                    .children(|ui| {
-                        ui.text(plugin.glyph)
-                            .text_size(font_px(14.0))
-                            .font_weight(t.title_weight())
-                            .letter_spacing(t.title_tracking())
-                            .text_color(if on { t.icon_plugin_fg } else { t.muted });
-                    });
-                ui.column().w_fill().gap(1).children(|ui| {
-                    ui.row().items_center().gap(6).children(|ui| {
-                        ui.text(plugin.title)
-                            .text_size(font_px(12.0))
-                            .font_weight(t.title_weight())
-                            .letter_spacing(t.title_tracking())
-                            .text_color(t.text);
-                        ui.text(plugin.category)
-                            .text_size(font_px(8.0))
-                            .text_color(t.muted);
-                    });
-                    ui.text(plugin.desc)
-                        .text_size(font_px(9.0))
-                        .text_color(t.muted)
-                        .truncate();
-                });
-                ui.row().items_center().gap(8).children(|ui| {
-                    ui.text(if on { "启用" } else { "停用" })
-                        .text_size(font_px(9.0))
-                        .text_color(if on { t.ok } else { t.muted });
-                    if ui.switch(&mut on, "").min_h(24).changed() {
-                        changes.push((plugin.id, on));
-                    }
-                });
-            });
-    }
-    for (id, on) in changes {
-        state.store.set_plugin_enabled(id, on);
-        state.invalidate_search_cache();
-        let name = PLUGINS
-            .iter()
-            .find(|p| p.id == id)
-            .map(|p| p.title)
-            .unwrap_or(id);
-        ui.toast(format!("{name} 已{}", if on { "启用" } else { "停用" }))
-            .key("settings-toast");
-    }
-    ui.text("停用不会删除插件数据；Hosts 方案与备份仍在数据目录里，可随时重新启用。")
-        .text_size(font_px(9.0))
-        .text_color(t.muted);
-}
-
 // ── 隐私与权限 ───────────────────────────────────────────────────────────
 
 fn privacy_page(ui: &mut Ui<'_>, state: &mut State, t: &Tokens) {
@@ -906,14 +754,8 @@ fn storage_page(ui: &mut Ui<'_>, state: &mut State, t: &Tokens) {
         .as_ref()
         .map(|d| count_ext(&d.join("backups"), "bak"))
         .unwrap_or(0);
-    let enabled = PLUGINS
-        .iter()
-        .filter(|p| state.store.plugin_enabled(p.id))
-        .count();
     let file_count = state.launcher.files.len();
     let file_building = state.launcher.files.building();
-    let file_progress = state.launcher.files.build_progress();
-    let file_stats = state.launcher.files.build_stats();
     let file_elapsed = state.launcher.files.build_elapsed_ms();
     let file_updated = state.launcher.files.updated_at();
     let file_cache = state.launcher.files.cache_size_bytes();
@@ -972,19 +814,25 @@ fn storage_page(ui: &mut Ui<'_>, state: &mut State, t: &Tokens) {
                         ui.toast("文件索引正在重建").key("settings-file-index");
                     } else {
                         state.launcher.files.rebuild();
+                        ui.request_repaint();
                         ui.toast("已开始重建文件索引").key("settings-file-index");
                     }
                 }
             });
-            if let Some(progress) = file_progress {
-                ui.progress(Some(progress as f64));
-            }
+            let file_building = state.launcher.files.building();
+            let file_progress = state.launcher.files.build_progress();
+            let file_stats = state.launcher.files.build_stats();
             if file_building {
+                ui.request_repaint_after(Duration::from_millis(100));
+                ui.progress(file_progress.map(f64::from));
                 let entries = file_stats.map_or(0, |stats| stats.entries);
                 let skipped = file_stats.map_or(0, |stats| stats.skipped);
                 let denied = file_stats.map_or(0, |stats| stats.denied);
+                let pct = file_progress
+                    .map(|p| format!("（{:.0}%）", p * 100.0))
+                    .unwrap_or_default();
                 ui.text(format!(
-                    "建立中：{entries} 项 · 跳过 {skipped} 个目录（{denied} 个无权限）"
+                    "建立中{pct}：{entries} 项 · 跳过 {skipped} 个目录（{denied} 个无权限）"
                 ))
                 .text_size(font_px(9.0))
                 .text_color(t.muted);
@@ -1006,13 +854,6 @@ fn storage_page(ui: &mut Ui<'_>, state: &mut State, t: &Tokens) {
             }
             ui.separator();
             file_search_settings(ui, state, t);
-            ui.separator();
-            setting_row(ui, t).children(|ui| {
-                row_text(ui, t, "内置插件", "可在「内置插件」分页启用或停用。");
-                ui.text(format!("{enabled} / {} 启用", PLUGINS.len()))
-                    .text_size(font_px(9.0))
-                    .text_color(t.text);
-            });
         });
 
     translate_settings(ui, state, t);
@@ -1053,11 +894,9 @@ fn storage_page(ui: &mut Ui<'_>, state: &mut State, t: &Tokens) {
     ui.row().items_center().gap(8).children(|ui| {
         if ui.button("恢复默认外观").outline().small().clicked() {
             state.switch_theme(theme::DEFAULT_THEME, ui);
-            state.store.set_accent("native");
-            state.apply_theme(ui);
             ui.toast("已恢复默认外观").key("settings-toast");
         }
-        ui.text("会切回弥散光与主题原生配色；收藏、插件与其它设置保留。")
+        ui.text("会切回默认弥散光主题；收藏与其它设置保留。")
             .text_size(font_px(9.0))
             .text_color(t.muted);
     });
@@ -1082,7 +921,7 @@ fn cached_drives() -> Vec<String> {
         {
             return list.clone();
         }
-        let list: Vec<String> = crate::finder::drive_roots()
+        let list: Vec<String> = crate::search::finder::drive_roots()
             .iter()
             .map(|path| path.to_string_lossy().to_string())
             .collect();

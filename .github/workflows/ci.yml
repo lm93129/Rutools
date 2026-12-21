@@ -1,4 +1,4 @@
-# 持续集成：Windows 平台构建 + 单元测试 + 发布产物
+# 持续集成：Windows 平台构建 + 单元测试与集成测试 + 发布产物
 # 说明：rutools 只用 CPUI / cpui-desktop 与 Win32 接口，没有跨平台目标，因此固定跑在 windows-latest。
 name: CI
 
@@ -43,8 +43,8 @@ jobs:
       - name: 静态检查（clippy）
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: 单元测试
-        # 剪贴板往返测试要真实桌面剪贴板，Runner 上不稳定，用仓库自带的开关跳过（见 src/winx.rs）。
+      - name: 单元测试与集成测试
+        # 剪贴板往返测试要真实桌面剪贴板，Runner 上不稳定，用仓库自带的开关跳过（见 src/platform/clipboard.rs）。
         env:
           RUTOOLS_SKIP_CLIPBOARD_TEST: "1"
         run: cargo test --all-targets

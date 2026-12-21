@@ -13,8 +13,8 @@ use std::sync::mpsc::{self, Receiver};
 
 use cpui::Bitmap;
 
+use crate::platform;
 use crate::search::{self, Pinyin};
-use crate::winx;
 
 /// 应用怎么启动。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,14 +58,14 @@ impl App {
     pub fn launch(&self, as_admin: bool) -> bool {
         match &self.target {
             Target::Shortcut(path) | Target::Exe(path) => {
-                winx::shell_execute(path.as_os_str(), None, as_admin)
+                platform::shell_execute(path.as_os_str(), None, as_admin)
             }
             Target::ShellParse(id) => {
                 if id.contains(":\\") && id.to_ascii_lowercase().ends_with(".exe") {
-                    return winx::shell_execute(OsStr::new(id), None, as_admin);
+                    return platform::shell_execute(OsStr::new(id), None, as_admin);
                 }
                 let arg = format!("shell:AppsFolder\\{id}");
-                winx::shell_execute(OsStr::new("explorer.exe"), Some(OsStr::new(&arg)), false)
+                platform::shell_execute(OsStr::new("explorer.exe"), Some(OsStr::new(&arg)), false)
             }
         }
     }
@@ -179,7 +179,7 @@ impl AppIndex {
             if finished || disconnected {
                 save_icons(&self.apps);
                 // 外壳枚举会临时把工作集顶上去，完成后让系统回收。
-                crate::winx::trim_working_set();
+                crate::platform::trim_working_set();
             } else {
                 self.icon_pending = Some(rx);
             }
@@ -227,7 +227,7 @@ impl AppIndex {
             let mut batch = Vec::new();
             // 只有还缺 ShellParse 应用图标时才枚举 AppsFolder（它要花几百毫秒）。
             let folder_icons = if need_shell {
-                crate::winx::apps_folder_icons(28, |name| wanted.contains(&key(name)))
+                crate::platform::apps_folder_icons(28, |name| wanted.contains(&key(name)))
             } else {
                 Vec::new()
             };
@@ -408,7 +408,7 @@ fn save_icons(apps: &[App]) {
 }
 
 fn icon_from_path(path: &OsStr) -> Option<Bitmap> {
-    let (width, height, rgba) = crate::winx::file_icon(path, 28)?;
+    let (width, height, rgba) = crate::platform::file_icon(path, 28)?;
     Bitmap::from_rgba(width, height, rgba)
 }
 
@@ -562,7 +562,7 @@ fn shortcut_title(file_name: &str, path: &Path) -> String {
 
 /// 注册表 App Paths。
 fn app_path_apps() -> Vec<App> {
-    winx::app_paths()
+    platform::app_paths()
         .into_iter()
         .map(|(name, path)| App::new(name, Target::Exe(path), "App Paths"))
         .collect()

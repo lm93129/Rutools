@@ -2,6 +2,16 @@
 //!
 //! 纯逻辑模块：不碰 Win32、不碰界面，方便单测。
 
+pub mod apps;
+pub mod bookmarks;
+pub mod clipboard;
+pub mod filequery;
+pub mod finder;
+pub mod launcher;
+pub mod syssettings;
+pub mod tools;
+pub mod winsearch;
+
 use pinyin::ToPinyin;
 
 /// 一次最多返回的结果数。

@@ -238,7 +238,7 @@ fn search_with_cancel(query: &str, cancel: &AtomicBool) -> Result<Vec<PathBuf>, 
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .map(PathBuf::from)
-        .filter(|path| !crate::finder::is_always_excluded_path(path))
+        .filter(|path| !super::finder::is_always_excluded_path(path))
         .filter(|path| seen.insert(path.clone()))
         .take(RESULT_LIMIT)
         .collect();

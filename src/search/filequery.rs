@@ -125,11 +125,11 @@ impl FileQuery {
         }
         for glob in &self.globs {
             let hit = if glob.contains('\\') {
-                crate::finder::glob_match(glob, &path_lower)
+                super::finder::glob_match(glob, &path_lower)
                     || (!glob.starts_with('*')
-                        && crate::finder::glob_match(&format!("*\\{glob}"), &path_lower))
+                        && super::finder::glob_match(&format!("*\\{glob}"), &path_lower))
             } else {
-                crate::finder::glob_match(glob, &name_lower)
+                super::finder::glob_match(glob, &name_lower)
             };
             if !hit {
                 return false;

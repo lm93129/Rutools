@@ -1,0 +1,1299 @@
+//! 主工作台界面：顶栏、侧栏、主页、快捷启动、分类页、工作台搜索、插件宿主与弹窗。
+
+use cpui::{Bitmap, Color, CursorIcon, DragOut, Key, KeyCode, Mods, Response, Shortcut, Ui};
+
+use super::items::{self, Item};
+use super::{
+    Capture, MAIN_TOP, NAV, State, View, about, file_kind_at, footer_row, hint, hit_file_path,
+    hit_row, item_icon, logo_marks, place_window, settings, sidebar_toggle, window_controls,
+    window_shell,
+};
+use crate::platform;
+use crate::plugins::{PLUGINS, PluginKind};
+use crate::search;
+use crate::search::launcher::{self, ActionKind, Hit};
+use crate::store;
+use crate::theme::{Tokens, font_px};
+
+impl State {
+    /// 录制快捷键覆盖层：只绘制它，不画主界面，避免输入被搜索框等控件吃掉。
+    pub(super) fn capture_ui(&mut self, ui: &mut Ui<'_>) {
+        let tokens = self.tokens();
+        let Some(target) = self.capture else { return };
+        ui.clear_focus();
+        if let Some(shortcut) = ui.input().shortcuts.first().copied() {
+            let plain = shortcut.mods == Mods::default();
+            if plain && shortcut.key == KeyCode::Named(Key::Escape) {
+                self.cancel_capture(ui);
+            } else if plain && matches!(shortcut.key, KeyCode::Named(Key::Backspace | Key::Delete))
+            {
+                self.clear_capture(ui);
+            } else if let Err(e) = self.finish_capture(shortcut, ui) {
+                self.capture_error = Some(e);
+                ui.request_repaint();
+            }
+        }
+        let display = self.capture_value(target);
+        let display = Shortcut::parse(&display)
+            .map(|shortcut| shortcut.to_string())
+            .unwrap_or_else(|| "未设置".to_string());
+        let error = self.capture_error.clone();
+        let mut cancel = false;
+        let mut clear = false;
+        let maximized = self.main_maximized;
+        window_shell(ui, &tokens, maximized).children(|ui| {
+            let scrim = ui
+                .row()
+                .fill()
+                .justify_center()
+                .items_center()
+                .bg(Color::hex(0x000000).alpha(0.24));
+            let scrim = if maximized {
+                scrim
+            } else {
+                scrim.rounded(tokens.radius)
+            };
+            scrim.children(|ui| {
+                tokens
+                    .card(ui.column().w(420).p(24).gap(12), tokens.radius)
+                    .children(|ui| {
+                        ui.row().items_center().gap(7).children(|ui| {
+                            ui.row().size(7, 7).rounded(3.5).bg(tokens.danger);
+                            ui.text("录制快捷键")
+                                .text_size(font_px(tokens.font_heading))
+                                .font_weight(tokens.title_weight())
+                                .letter_spacing(tokens.title_tracking())
+                                .text_color(tokens.text);
+                        });
+                        ui.text(format!("正在设置「{}」", target.title()))
+                            .text_size(font_px(10.0))
+                            .text_color(tokens.muted);
+                        ui.row().w_fill().justify_center().children(|ui| {
+                            if display == "未设置" {
+                                ui.text("未设置")
+                                    .text_size(font_px(12.0))
+                                    .text_color(tokens.muted);
+                            } else {
+                                settings::keycap_combo(ui, &tokens, &display);
+                            }
+                        });
+                        ui.text("按下新的组合键 · Esc 取消 · Backspace 清除")
+                            .text_size(font_px(9.0))
+                            .text_color(tokens.muted);
+                        if target == Capture::Summon {
+                            ui.text("录制期间旧全局热键已暂停，取消后会恢复")
+                                .text_size(font_px(9.0))
+                                .text_color(tokens.muted);
+                        }
+                        if let Some(error) = error {
+                            ui.text(error)
+                                .text_size(font_px(9.0))
+                                .text_color(tokens.danger);
+                        }
+                        ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                            if ui.button("取消").outline().clicked() {
+                                cancel = true;
+                            }
+                            if display != "未设置" && ui.button("清除").danger().outline().clicked()
+                            {
+                                clear = true;
+                            }
+                        });
+                    });
+            });
+        });
+        if cancel {
+            self.cancel_capture(ui);
+        } else if clear {
+            self.clear_capture(ui);
+        }
+    }
+
+    /// 剪贴板图片的缩略图（按 hash 查）。
+    pub(super) fn clip_thumb(&self, hash: u64) -> Option<Bitmap> {
+        let index = self
+            .launcher
+            .clips
+            .entries()
+            .iter()
+            .position(|entry| entry.hash == hash)?;
+        let (width, height, rgba) = self.launcher.clips.thumbnail(index, 28)?;
+        Bitmap::from_rgba(width, height, rgba)
+    }
+
+    pub(super) fn open_item(&mut self, ui: &mut Ui<'_>, item: &Item) {
+        self.set_view(View::Plugin(item.plugin));
+        self.search.clear();
+        self.store.record(item.id, store::now_secs());
+        self.last_launch = Some(format!("已打开 {}", item.title));
+        ui.request_repaint();
+    }
+
+    pub(super) fn main_ui(&mut self, ui: &mut Ui<'_>) {
+        // 从隐藏恢复的第一帧：CPUI 会在窗口真正显示之前应用这次移动。
+        if std::mem::take(&mut self.place_main) && !self.main_maximized {
+            place_window(ui, MAIN_TOP);
+        }
+        if self.capture.is_some() {
+            self.capture_ui(ui);
+            return;
+        }
+        if std::mem::take(&mut self.hide_main) {
+            self.main_visible = false;
+            self.action_panel = false;
+            ui.hide_window();
+            self.restore_focus();
+        }
+        ui.set_toast_position(cpui::ToastPosition::BottomRight);
+        ui.set_toast_insets(cpui::Edges {
+            bottom: 54.0,
+            right: 14.0,
+            ..cpui::Edges::default()
+        });
+        if let Some(toast) = self.pending_toast.take() {
+            ui.toast(toast);
+        }
+        if !self.hotkey_ok && !self.hotkey_warned {
+            self.hotkey_warned = true;
+            ui.toast("全局热键未注册，可能已被占用；到设置 → 快捷键换一个");
+        }
+        // 拖到窗口上的文件：快捷启动页直接收录，其余页面给出打开/定位/复制路径。
+        let dropped = ui.dropped_files().to_vec();
+        if !dropped.is_empty() {
+            if self.view == View::QuickLaunch && self.search.trim().is_empty() {
+                self.add_quick_launch_paths(&dropped, ui);
+            } else {
+                self.dropped = dropped;
+                self.search.clear();
+            }
+        }
+        if !self.dropped.is_empty() {
+            let tokens = self.tokens();
+            self.dropped_ui(ui, &tokens);
+            return;
+        }
+        let open_settings = Shortcut::parse(&self.store.keys.open_settings);
+        let focus_search = Shortcut::parse(&self.store.keys.focus_search);
+        let open_palette = Shortcut::parse(&self.store.keys.palette);
+        if let Some(shortcut) = open_settings
+            && ui.shortcut_pressed(shortcut)
+        {
+            self.set_view(View::Settings);
+            self.search.clear();
+            ui.request_repaint();
+        }
+        if let Some(shortcut) = open_palette
+            && ui.shortcut_pressed(shortcut)
+        {
+            self.open_palette(ui);
+        }
+        let page_blocks_escape = matches!(self.view, View::Plugin(i)
+            if self.pages.get(i).and_then(|p| p.as_deref()).is_some_and(|p| p.blocks_escape()));
+        if !self.quit_ask && !self.clear_ask && !page_blocks_escape && ui.take_key(Key::Escape) {
+            if !self.dropped.is_empty() {
+                self.dropped.clear();
+            } else if self.action_panel {
+                self.action_panel = false;
+            } else if !self.search.is_empty() {
+                self.search.clear();
+            } else if self.view != View::Home {
+                self.set_view(View::Home);
+            } else {
+                self.hide_main = true;
+            }
+            ui.request_repaint();
+        }
+        let tokens = self.tokens();
+        let text = tokens.text;
+        let muted = tokens.muted;
+        let accent = tokens.accent;
+
+        let maximized = self.main_maximized;
+        let mut toggle_max = false;
+        window_shell(ui, &tokens, maximized).children(|ui| {
+            // ── 顶栏：贴合窗口边缘，未最大化时整条可拖动 ──
+            let topbar = ui.row().w_fill().items_center().gap(10).px(14).py(9);
+            let topbar = if maximized {
+                topbar
+            } else {
+                topbar.drag_window()
+            };
+            let submitted = topbar.children(|ui| {
+                logo_marks(ui, 6.0, tokens.primary);
+                ui.text("RUTOOLS")
+                    .text_size(font_px(15.0))
+                    .font_bold()
+                    .letter_spacing(tokens.title_tracking())
+                    .text_color(text);
+                if sidebar_toggle(ui, &tokens, self.sidebar.open) {
+                    self.toggle_sidebar();
+                    ui.request_repaint();
+                }
+                let search = ui
+                    .text_input(&mut self.search)
+                    .placeholder("搜索应用、书签、插件与文件 · > @ # ~文件 ?内容 = · 本地搜索 / find")
+                    .w_fill()
+                    .response();
+                if let Some(shortcut) = focus_search
+                    && ui.shortcut_pressed(shortcut)
+                {
+                    ui.focus(&search);
+                }
+                let (_, chip) = tokens
+                    .card(ui.row().items_center().gap(4).px(10).py(5), 12.0)
+                    .children_with_response(|ui| {
+                        ui.text("▭").text_size(font_px(10.0)).text_color(accent);
+                        ui.text("悬浮条").text_size(font_px(11.0)).text_color(muted);
+                    });
+                if chip.clicked() {
+                    self.open_palette(ui);
+                }
+                if window_controls(ui, &tokens, maximized) {
+                    toggle_max = true;
+                }
+                search.submitted()
+            });
+            ui.separator();
+
+            // ── 主体：侧栏 + 正文，细分隔线衔接 ──
+            ui.row()
+                .w_fill()
+                .h_fill()
+                .gap(0)
+                .items_start()
+                .children(|ui| {
+                    if self.sidebar.open {
+                        self.sidebar(ui, &tokens);
+                        ui.vertical_separator();
+                    }
+                    ui.column()
+                        .w_fill()
+                        .h_fill()
+                        .p(14)
+                        .gap(8)
+                        .children(|ui| {
+                            if !self.search.trim().is_empty() {
+                                self.search_ui(ui, submitted, &tokens);
+                            } else {
+                                match self.view {
+                                    View::Home => self.home_ui(ui, &tokens),
+                                    View::QuickLaunch => self.quick_launch_ui(ui, &tokens),
+                                    View::Category(cat) => self.category_ui(ui, cat, &tokens),
+                                    View::Plugin(i) => self.plugin_ui(ui, i, &tokens),
+                                    View::FileSearch => self.file_search_view(ui, &tokens),
+                                    View::Settings => settings::ui(self, ui, &tokens),
+                                    View::About => about::ui(ui, &tokens),
+                                }
+                            }
+                        });
+                });
+            ui.separator();
+
+            // ── 页脚 ──
+            ui.row()
+                .w_fill()
+                .items_center()
+                .justify_between()
+                .px(14)
+                .py(7)
+                .children(|ui| {
+                    let status = match &self.last_launch {
+                        Some(message) => message.clone(),
+                        None => {
+                            let total = items::all().len();
+                            let note = self
+                                .launcher
+                                .files
+                                .note()
+                                .map(|note| format!(" · {note}"))
+                                .unwrap_or_default();
+                            format!(
+                                "rutools · {} 个应用 · {total} 个插件 · 搜索 {:.1} ms · 内存 {:.0} MB{note}",
+                                self.launcher.apps.apps.len(),
+                                self.query_ms,
+                                platform::working_set_mb()
+                            )
+                        }
+                    };
+                    ui.text(status).text_size(font_px(10.0)).text_color(
+                        if self.last_launch.is_some() {
+                            accent
+                        } else {
+                            muted
+                        },
+                    );
+                    ui.row().items_center().gap(10).children(|ui| {
+                        hint(ui, "打开", "Enter", &tokens);
+                        if !self.search.trim().is_empty()
+                            && search::parse(&self.search).mode == search::Mode::Files
+                        {
+                            hint(ui, "类型", "Tab", &tokens);
+                            hint(ui, "动作", "Ctrl →", &tokens);
+                            hint(ui, "预览", "Ctrl Shift Y", &tokens);
+                        } else {
+                            hint(ui, "动作", "Tab", &tokens);
+                        }
+                        hint(ui, "关闭", "Esc", &tokens);
+                        hint(ui, "热键", "Ctrl Shift Space", &tokens);
+                    });
+                });
+        });
+        if toggle_max {
+            self.toggle_main_maximize(ui);
+        }
+        self.dialogs(ui);
+    }
+
+    /// 拖入文件后的处理页：打开 / 定位 / 复制路径。
+    pub(super) fn dropped_ui(&mut self, ui: &mut Ui<'_>, t: &Tokens) {
+        let files = self.dropped.clone();
+        let mut action: Option<(std::path::PathBuf, u8)> = None;
+        window_shell(ui, t, self.main_maximized)
+            .p(14)
+            .gap(8)
+            .children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .justify_between()
+                    .children(|ui| {
+                        ui.text("拖入的文件")
+                            .text_size(font_px(14.0))
+                            .font_weight(t.title_weight())
+                            .text_color(t.text);
+                        ui.text(format!("{} 个 · Esc 关闭", files.len()))
+                            .text_size(font_px(10.0))
+                            .text_color(t.muted);
+                    });
+                ui.separator();
+                ui.scroll().w_fill().h_fill().children(|ui| {
+                    ui.column().w_fill().gap(2).children(|ui| {
+                        for path in files.iter() {
+                            let name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            let full = path.to_string_lossy().to_string();
+                            let (_, row) = ui
+                                .row()
+                                .w_fill()
+                                .items_center()
+                                .gap(10)
+                                .px(10)
+                                .py(7)
+                                .rounded(t.radius_md)
+                                .hover(|s| s.bg(t.glass_strong))
+                                .children_with_response(|ui| {
+                                    t.card(
+                                        ui.row().size(28, 28).justify_center().items_center(),
+                                        8.0,
+                                    )
+                                    .children(|ui| {
+                                        ui.text("件").text_size(font_px(11.0)).text_color(t.accent);
+                                    });
+                                    ui.column().w_fill().gap(1).children(|ui| {
+                                        ui.text(name.as_str())
+                                            .text_size(font_px(12.0))
+                                            .text_color(t.text)
+                                            .truncate();
+                                        ui.text(full.as_str())
+                                            .text_size(font_px(9.0))
+                                            .text_color(t.muted)
+                                            .truncate();
+                                    });
+                                    if ui.button("打开").ghost().small().clicked() {
+                                        action = Some((path.clone(), 0));
+                                    }
+                                    if ui.button("位置").ghost().small().clicked() {
+                                        action = Some((path.clone(), 1));
+                                    }
+                                    if ui.button("路径").ghost().small().clicked() {
+                                        action = Some((path.clone(), 2));
+                                    }
+                                    if ui.button("快捷启动").ghost().small().clicked() {
+                                        action = Some((path.clone(), 3));
+                                    }
+                                });
+                            if row.clicked() {
+                                action = Some((path.clone(), 0));
+                            }
+                        }
+                    });
+                });
+            });
+        if ui.take_key(Key::Enter)
+            && let Some(first) = files.first().cloned()
+            && platform::open_path(first.as_os_str())
+        {
+            self.dropped.clear();
+        }
+        if let Some((path, kind)) = action {
+            if kind == 3 {
+                self.add_quick_launch_paths(std::slice::from_ref(&path), ui);
+                self.dropped.clear();
+            } else {
+                let ok = match kind {
+                    0 => platform::open_path(path.as_os_str()),
+                    1 => platform::reveal_path(path.as_os_str()),
+                    _ => platform::set_clipboard_text(&path.to_string_lossy()),
+                };
+                if ok {
+                    self.dropped.clear();
+                    ui.toast("已处理");
+                } else {
+                    ui.toast("操作失败");
+                }
+            }
+            ui.request_repaint();
+        }
+    }
+
+    pub(super) fn sidebar(&mut self, ui: &mut Ui<'_>, t: &Tokens) {
+        let text = t.text;
+        let muted = t.muted;
+        let primary = t.primary;
+
+        ui.column().w(178).h_fill().p(8).gap(2).children(|ui| {
+            for (i, (glyph, label, cat)) in NAV.iter().enumerate() {
+                let active = match (self.view, cat) {
+                    (View::Home, None) => i == 0,
+                    (View::QuickLaunch, None) => i == 1,
+                    (View::Category(c), Some(n)) => c == *n && i >= 2,
+                    _ => false,
+                };
+                let base = ui
+                    .row()
+                    .w_fill()
+                    .items_center()
+                    .gap(9)
+                    .px(9)
+                    .py(7)
+                    .rounded(t.radius_md);
+                let row = if active {
+                    base.bg(t.glass_strong).border(1, t.glass_border).shadow(
+                        12.0,
+                        4.0,
+                        t.shadow_soft,
+                    )
+                } else {
+                    base.hover(|s| s.bg(t.glass))
+                };
+                let (_, resp) = row.children_with_response(|ui| {
+                    // 图标列固定宽度并居中：`</>` 这种多字符图标不会把标题推歪。
+                    ui.row().w(24).justify_center().children(|ui| {
+                        ui.text(*glyph)
+                            .text_size(font_px(11.0))
+                            .text_color(if active { primary } else { muted });
+                    });
+                    ui.text(*label)
+                        .text_size(font_px(12.0))
+                        .text_color(if active { text } else { muted });
+                });
+                if resp.clicked() {
+                    let next = match (i, cat) {
+                        (0, _) => View::Home,
+                        (1, _) => View::QuickLaunch,
+                        (_, Some(c)) => View::Category(c),
+                        _ => View::Home,
+                    };
+                    self.set_view(next);
+                    self.search.clear();
+                    self.tab = 0;
+                    ui.request_repaint();
+                }
+            }
+            ui.spacer();
+            ui.separator();
+            if footer_row(
+                ui,
+                t,
+                "⚙",
+                "设置",
+                "Ctrl ,",
+                matches!(self.view, View::Settings),
+            ) {
+                self.set_view(View::Settings);
+                self.search.clear();
+                ui.request_repaint();
+            }
+            if footer_row(ui, t, "ⓘ", "关于", "", matches!(self.view, View::About)) {
+                self.set_view(View::About);
+                self.search.clear();
+                ui.request_repaint();
+            }
+        });
+    }
+
+    pub(super) fn home_ui(&mut self, ui: &mut Ui<'_>, t: &Tokens) {
+        let text = t.text;
+        let muted = t.muted;
+        let primary = t.primary;
+        let clear = Color::hex(0xFFFFFF).alpha(0.0);
+
+        // 标签栏：整条毛玻璃，激活项是更实的白色胶囊
+        ui.row()
+            .w_fill()
+            .items_center()
+            .justify_between()
+            .children(|ui| {
+                t.card(ui.row().items_center().gap(2).p(3), 14.0)
+                    .children(|ui| {
+                        let installed = items::all().len();
+                        let favorites = self
+                            .store
+                            .favorites
+                            .iter()
+                            .filter(|id| items::resolve(id).is_some())
+                            .count();
+                        for (i, (label, count)) in [("已安装", installed), ("收藏", favorites)]
+                            .iter()
+                            .enumerate()
+                        {
+                            let active = self.tab == i;
+                            let tab = ui
+                                .row()
+                                .items_center()
+                                .gap(6)
+                                .px(11)
+                                .py(6)
+                                .rounded(10)
+                                .bg(if active { t.glass_strong } else { clear })
+                                .border(1, if active { t.glass_highlight } else { clear });
+                            let tab = if active {
+                                tab
+                            } else {
+                                tab.hover(|s| s.bg(t.glass))
+                            };
+                            let (_, resp) = tab.children_with_response(|ui| {
+                                ui.text(*label)
+                                    .text_size(font_px(12.0))
+                                    .font_weight(t.title_weight())
+                                    .letter_spacing(t.title_tracking())
+                                    .text_color(if active { text } else { muted });
+                                ui.row()
+                                    .px(6)
+                                    .py(1)
+                                    .rounded(8)
+                                    .bg(if active { t.selected } else { t.hover })
+                                    .children(|ui| {
+                                        ui.text(count.to_string())
+                                            .text_size(font_px(9.0))
+                                            .text_color(if active { primary } else { muted });
+                                    });
+                            });
+                            if resp.clicked() {
+                                self.tab = i;
+                                ui.request_repaint();
+                            }
+                        }
+                    });
+                ui.text("查看全部")
+                    .text_size(font_px(10.0))
+                    .text_color(t.link);
+            });
+
+        // 收藏视图只列已收藏的插件，其余视图保持 2×2 插件卡
+        if self.tab == 1 {
+            let favorites: Vec<items::Item> = (0..PLUGINS.len())
+                .map(items::plugin_item)
+                .filter(|i| self.store.is_favorite(i.id))
+                .collect();
+            if favorites.is_empty() {
+                t.card(
+                    ui.column()
+                        .w_fill()
+                        .h_fill()
+                        .justify_center()
+                        .items_center()
+                        .gap(4),
+                    t.radius,
+                )
+                .children(|ui| {
+                    ui.text("还没有收藏")
+                        .text_size(font_px(12.0))
+                        .text_color(text);
+                    ui.text("点卡片右上角的 ☆ 收藏常用插件")
+                        .text_size(font_px(10.0))
+                        .text_color(muted);
+                });
+            } else {
+                ui.scroll().w_fill().h_fill().children(|ui| {
+                    ui.column().w_fill().gap(4).children(|ui| {
+                        for item in favorites {
+                            self.item_row(ui, &item, "打开", t);
+                        }
+                    });
+                });
+            }
+            return;
+        }
+
+        for pair in [0usize, 2] {
+            ui.row().w_fill().gap(12).children(|ui| {
+                for i in pair..pair + 2 {
+                    self.plugin_card(ui, featured(i), t);
+                }
+            });
+        }
+
+        // 最近使用：工作台仅展示 `src/plugins/` 内的插件。
+        let now = store::now_secs();
+        let recent: Vec<Item> = self
+            .store
+            .recent_ids(now, 8)
+            .into_iter()
+            .filter_map(|id| items::resolve(&id))
+            .take(3)
+            .collect();
+        ui.text("最近使用")
+            .text_size(font_px(11.0))
+            .font_weight(t.title_weight())
+            .letter_spacing(t.title_tracking())
+            .text_color(text);
+        if recent.is_empty() {
+            ui.text("还没有使用记录，点上面的卡片即可打开插件")
+                .text_size(font_px(10.0))
+                .text_color(muted);
+        } else {
+            ui.column().w_fill().gap(1).children(|ui| {
+                for item in &recent {
+                    self.item_row(ui, item, "打开", t);
+                }
+            });
+        }
+
+        // 热门推荐：按「分类 × 最近使用」挑出推荐条目
+        ui.text("热门推荐")
+            .text_size(font_px(11.0))
+            .font_weight(t.title_weight())
+            .letter_spacing(t.title_tracking())
+            .text_color(text);
+        ui.scroll().w_fill().h_fill().children(|ui| {
+            ui.column().w_fill().gap(2).children(|ui| {
+                for i in recommended() {
+                    let item = items::plugin_item(i);
+                    self.item_row(ui, &item, "打开", t);
+                }
+            });
+        });
+    }
+
+    /// 通用条目行：图标 + 标题/描述 + 分类 + 右侧动作文字。
+    pub(super) fn item_row(
+        &mut self,
+        ui: &mut Ui<'_>,
+        item: &items::Item,
+        action: &str,
+        t: &Tokens,
+    ) {
+        let (_, resp) = ui
+            .row()
+            .w_fill()
+            .items_center()
+            .gap(10)
+            .px(9)
+            .py(7)
+            .rounded(t.radius_md)
+            .hover(|s| s.bg(t.glass_strong))
+            .children_with_response(|ui| {
+                item_icon(ui, item, 28.0, 11.0, t);
+                ui.column().w_fill().gap(1).children(|ui| {
+                    ui.text(item.title)
+                        .text_size(font_px(12.0))
+                        .text_color(t.text);
+                    ui.text(item.desc)
+                        .text_size(font_px(10.0))
+                        .text_color(t.muted)
+                        .truncate();
+                });
+                ui.text(item.category)
+                    .text_size(font_px(10.0))
+                    .text_color(t.muted);
+                ui.text(action).text_size(font_px(10.0)).text_color(t.link);
+            });
+        if resp.hovered() {
+            ui.set_cursor(CursorIcon::Pointer);
+        }
+        if resp.clicked() {
+            let item = *item;
+            self.open_item(ui, &item);
+        }
+    }
+
+    pub(super) fn plugin_card(&mut self, ui: &mut Ui<'_>, i: usize, t: &Tokens) {
+        let item = items::plugin_item(i);
+        let favorite = self.store.is_favorite(item.id);
+
+        let (star, card) = t
+            .card(ui.row().w_fill().items_center().gap(10).p(10), t.radius)
+            .hover(|s| s.border(1, t.primary.alpha(0.45)))
+            .children_with_response(|ui| -> Response {
+                ui.row()
+                    .size(36, 36)
+                    .rounded(t.radius_sm)
+                    .bg(t.icon_plugin_bg)
+                    .justify_center()
+                    .items_center()
+                    .children(|ui| {
+                        ui.text(item.glyph)
+                            .text_size(font_px(15.0))
+                            .font_weight(t.title_weight())
+                            .letter_spacing(t.title_tracking())
+                            .text_color(t.icon_plugin_fg);
+                    });
+                ui.column().w_fill().gap(2).children(|ui| {
+                    ui.text(item.title)
+                        .text_size(font_px(13.0))
+                        .font_weight(t.title_weight())
+                        .letter_spacing(t.title_tracking())
+                        .text_color(t.text);
+                    ui.text(item.desc)
+                        .text_size(font_px(10.0))
+                        .text_color(t.muted)
+                        .truncate();
+                });
+                let (_, star) = ui
+                    .row()
+                    .size(26, 26)
+                    .items_center()
+                    .justify_center()
+                    .children_with_response(|ui| {
+                        ui.text(if favorite { "★" } else { "☆" })
+                            .text_size(font_px(14.0))
+                            .text_color(if favorite { t.primary } else { t.muted });
+                    });
+                star
+            });
+        if star.clicked() {
+            self.store.toggle_favorite(item.id);
+            ui.request_repaint();
+        } else if card.clicked() {
+            self.open_item(ui, &item);
+        }
+    }
+
+    pub(super) fn category_ui(&mut self, ui: &mut Ui<'_>, cat: &'static str, t: &Tokens) {
+        let list = items::in_category(cat);
+        ui.row()
+            .w_fill()
+            .items_center()
+            .justify_between()
+            .children(|ui| {
+                ui.text(cat)
+                    .text_size(font_px(13.0))
+                    .font_weight(t.title_weight())
+                    .letter_spacing(t.title_tracking())
+                    .text_color(t.text);
+                ui.text(format!("{} 个条目", list.len()))
+                    .text_size(font_px(10.0))
+                    .text_color(t.muted);
+            });
+        if list.is_empty() {
+            t.card(
+                ui.column()
+                    .w_fill()
+                    .h_fill()
+                    .justify_center()
+                    .items_center()
+                    .gap(4),
+                t.radius,
+            )
+            .children(|ui| {
+                ui.text("这个分类暂时没有条目")
+                    .text_size(font_px(12.0))
+                    .text_color(t.text);
+                ui.text("切回主页看看全部内置插件")
+                    .text_size(font_px(10.0))
+                    .text_color(t.muted);
+            });
+            return;
+        }
+        ui.scroll().w_fill().h_fill().children(|ui| {
+            ui.column().w_fill().gap(4).children(|ui| {
+                for item in list {
+                    self.item_row(ui, &item, "打开", t);
+                }
+            });
+        });
+    }
+
+    pub(super) fn search_ui(&mut self, ui: &mut Ui<'_>, submitted: bool, t: &Tokens) {
+        let raw = self.search.clone();
+        let parsed = search::parse(&raw);
+        let hits = self.cached_search(
+            0,
+            &raw,
+            launcher::SearchOptions::WORKBENCH
+                .with_files(file_kind_at(self.file_kind), self.file_sort),
+        );
+        let n = hits.len();
+        if n == 0 {
+            self.selected = 0;
+        } else if self.selected >= n {
+            self.selected = n - 1;
+        }
+        if parsed.mode == search::Mode::Files {
+            let valid: std::collections::BTreeSet<std::path::PathBuf> =
+                hits.iter().filter_map(hit_file_path).cloned().collect();
+            self.file_selection.retain(|path| valid.contains(path));
+            if self.file_selection.is_empty() || self.file_anchor >= n {
+                self.file_anchor = self.selected;
+            }
+        } else {
+            self.file_selection.clear();
+        }
+        let mut activate: Option<(Hit, ActionKind)> = None;
+        let mut action_click: Option<ActionKind> = None;
+        let mut close_actions = false;
+
+        if self.action_panel {
+            let actions = hits
+                .get(self.selected)
+                .map(launcher::actions)
+                .unwrap_or_default();
+            if ui.take_key(Key::Down) && !actions.is_empty() {
+                self.action_index = (self.action_index + 1) % actions.len();
+            }
+            if ui.take_key(Key::Up) && !actions.is_empty() {
+                self.action_index = (self.action_index + actions.len() - 1) % actions.len();
+            }
+            if ui.take_key(Key::Escape) {
+                close_actions = true;
+            }
+            if ui.take_key(Key::Tab) {
+                close_actions = true;
+            }
+            if ui.take_key(Key::Enter)
+                && let Some(hit) = hits.get(self.selected).cloned()
+                && let Some(action) = actions.get(self.action_index)
+            {
+                activate = Some((hit, action.kind));
+                close_actions = true;
+            }
+        } else {
+            let extend = parsed.mode == search::Mode::Files && ui.input().shift;
+            if ui.take_key(Key::Down) && n > 0 {
+                let before = self.selected;
+                self.selected = if extend {
+                    (before + 1).min(n - 1)
+                } else {
+                    (before + 1) % n
+                };
+                if parsed.mode == search::Mode::Files {
+                    if extend {
+                        if self.file_selection.is_empty() {
+                            self.file_anchor = before;
+                        }
+                        let anchor = self.file_anchor;
+                        self.select_file_range(&hits, anchor, self.selected);
+                    } else {
+                        self.file_selection.clear();
+                        self.file_anchor = self.selected;
+                    }
+                }
+            }
+            if ui.take_key(Key::Up) && n > 0 {
+                let before = self.selected;
+                self.selected = if extend {
+                    before.saturating_sub(1)
+                } else {
+                    (before + n - 1) % n
+                };
+                if parsed.mode == search::Mode::Files {
+                    if extend {
+                        if self.file_selection.is_empty() {
+                            self.file_anchor = before;
+                        }
+                        let anchor = self.file_anchor;
+                        self.select_file_range(&hits, anchor, self.selected);
+                    } else {
+                        self.file_selection.clear();
+                        self.file_anchor = self.selected;
+                    }
+                }
+            }
+            if parsed.mode == search::Mode::Files {
+                if ui.take_key(Key::Tab) {
+                    let backwards = ui.input().shift;
+                    self.cycle_file_kind(backwards);
+                    ui.request_repaint();
+                }
+                if n > 0
+                    && let Some(shortcut) = Shortcut::parse("ctrl-right")
+                    && ui.shortcut_pressed(shortcut)
+                {
+                    self.action_panel = true;
+                    self.action_index = 0;
+                }
+            } else if ui.take_key(Key::Tab) && n > 0 {
+                self.action_panel = true;
+                self.action_index = 0;
+            }
+            let enter = ui.take_key(Key::Enter) || submitted;
+            if enter && n > 0 {
+                let ctrl = ui.input().command;
+                if let Some(hit) = hits.get(self.selected).cloned() {
+                    let kind = if ctrl {
+                        ActionKind::RunAsAdmin
+                    } else {
+                        ActionKind::Open
+                    };
+                    activate = Some((hit, kind));
+                }
+            }
+        }
+
+        if !self.action_panel
+            && parsed.mode == search::Mode::Files
+            && n > 0
+            && let Some(shortcut) = Shortcut::parse("ctrl-shift-y")
+            && ui.shortcut_pressed(shortcut)
+        {
+            let path = hits.get(self.selected).and_then(|hit| match &hit.target {
+                launcher::Target::File { path, .. } => Some(path.clone()),
+                _ => None,
+            });
+            if let Some(path) = path {
+                self.open_file_preview(ui, &path);
+            }
+        }
+        let copy_files_shortcut = Shortcut::parse("ctrl-shift-c")
+            .is_some_and(|s| ui.shortcut_pressed(s))
+            || (self.file_selection.len() > 1
+                && Shortcut::parse("ctrl-c").is_some_and(|s| ui.input().shortcuts.contains(&s)));
+        if parsed.mode == search::Mode::Files
+            && !self.file_selection.is_empty()
+            && copy_files_shortcut
+        {
+            self.copy_file_selection(ui);
+        }
+        let content_pending =
+            parsed.mode == search::Mode::Content && self.launcher.content_pending(&parsed.text);
+        if content_pending {
+            ui.request_repaint_after(std::time::Duration::from_millis(120));
+        }
+
+        ui.row()
+            .w_fill()
+            .items_center()
+            .justify_between()
+            .children(|ui| {
+                let heading = match parsed.mode {
+                    search::Mode::All => "应用、书签、插件、文件与剪贴板",
+                    search::Mode::Commands => "内置插件",
+                    mode => mode.hint(),
+                };
+                ui.text(heading)
+                    .text_size(font_px(12.0))
+                    .font_weight(t.title_weight())
+                    .letter_spacing(t.title_tracking())
+                    .text_color(t.text);
+                let note = self
+                    .launcher
+                    .files
+                    .note()
+                    .map(|note| format!(" · {note}"))
+                    .unwrap_or_default();
+                let pending = if content_pending {
+                    " · 内容搜索中…"
+                } else {
+                    ""
+                };
+                ui.text(format!(
+                    "{n} 个结果 · {:.1} ms{note}{pending}",
+                    self.query_ms
+                ))
+                .text_size(font_px(10.0))
+                .text_color(t.muted);
+            });
+
+        if parsed.mode == search::Mode::Files {
+            self.context_bar_ui(ui, t);
+            self.file_controls_ui(ui, t);
+            self.invalid_file_syntax_bar(ui, &parsed.text, t);
+        }
+
+        if n == 0 {
+            t.card(
+                ui.column()
+                    .w_fill()
+                    .h_fill()
+                    .justify_center()
+                    .items_center()
+                    .gap(4),
+                t.radius,
+            )
+            .children(|ui| {
+                ui.text("没有找到匹配的结果")
+                    .text_size(font_px(12.0))
+                    .text_color(t.text);
+                let empty_hint = if parsed.mode == search::Mode::Content {
+                    if !self.store.content_search {
+                        "内容搜索未开启：设置 → 隐私与权限 → 文件内容搜索".to_string()
+                    } else if content_pending {
+                        "正在查询 Windows Search 系统索引…".to_string()
+                    } else if let Some(err) = self.launcher.content_error(&parsed.text) {
+                        err
+                    } else {
+                        "Windows Search 索引中没有匹配的文件内容".to_string()
+                    }
+                } else if parsed.mode == search::Mode::Files && self.file_kind != 0 {
+                    "当前类型没有匹配；按 Tab 切换类型".to_string()
+                } else {
+                    match parsed.mode {
+                        search::Mode::All => "试试「微信」、\"github\"、「hosts」或「=1+2」",
+                        search::Mode::Commands => "试试「hosts」「计算器」「取色」",
+                        mode => mode.empty_hint(),
+                    }
+                    .to_string()
+                };
+                ui.text(empty_hint.as_str())
+                    .text_size(font_px(10.0))
+                    .text_color(t.muted);
+            });
+        } else {
+            ui.row().w_fill().h_fill().gap(8).children(|ui| {
+                ui.scroll().w_fill().h_fill().children(|ui| {
+                    ui.column().w_fill().gap(1).children(|ui| {
+                        let mut last_group: Option<launcher::Group> = None;
+                        for (index, hit) in hits.iter().enumerate() {
+                            if last_group != Some(hit.group) {
+                                last_group = Some(hit.group);
+                                ui.text(hit.group.label())
+                                    .text_size(font_px(9.0))
+                                    .text_color(t.muted)
+                                    .my(4.0);
+                            }
+                            let active = index == self.selected;
+                            let clip = match &hit.target {
+                                launcher::Target::Clip(hash) => self.clip_thumb(*hash),
+                                _ => None,
+                            };
+                            let thumb = hit.icon.as_ref().or(clip.as_ref());
+                            let selected_multi = hit_file_path(hit)
+                                .is_some_and(|path| self.file_selection.contains(path));
+                            let resp = hit_row(ui, hit, active, selected_multi, t, thumb);
+                            if let Some(path) = hit_file_path(hit) {
+                                let paths: Vec<std::path::PathBuf> =
+                                    if selected_multi && !self.file_selection.is_empty() {
+                                        self.file_selection.iter().cloned().collect()
+                                    } else {
+                                        vec![path.clone()]
+                                    };
+                                let _ = ui.drag_out(&resp, || DragOut::files(paths));
+                            }
+                            if resp.clicked() {
+                                if parsed.mode == search::Mode::Files && ui.input().shift {
+                                    let anchor = if self.file_selection.is_empty() {
+                                        self.selected
+                                    } else {
+                                        self.file_anchor
+                                    };
+                                    self.select_file_range(&hits, anchor, index);
+                                    self.selected = index;
+                                } else {
+                                    self.file_selection.clear();
+                                    self.file_anchor = index;
+                                    self.selected = index;
+                                    activate = Some((hit.clone(), ActionKind::Open));
+                                }
+                            }
+                            if active {
+                                ui.scroll_into_view(&resp);
+                            }
+                        }
+                    });
+                });
+                if self.action_panel {
+                    let actions = hits
+                        .get(self.selected)
+                        .map(launcher::actions)
+                        .unwrap_or_default();
+                    t.panel(ui.column().w(168).h_fill().p(6).gap(1), t.radius_md)
+                        .children(|ui| {
+                            ui.text("动作 · Tab 收起")
+                                .text_size(font_px(9.0))
+                                .text_color(t.muted)
+                                .my(3.0);
+                            for (index, action) in actions.iter().enumerate() {
+                                let active = index == self.action_index;
+                                let (_, resp) = ui
+                                    .row()
+                                    .w_fill()
+                                    .px(8)
+                                    .py(5)
+                                    .rounded(t.radius_md)
+                                    .bg(if active {
+                                        t.selected
+                                    } else {
+                                        Color::hex(0x000000).alpha(0.0)
+                                    })
+                                    .children_with_response(|ui| {
+                                        ui.text(action.label)
+                                            .text_size(font_px(10.0))
+                                            .text_color(if active { t.text } else { t.muted });
+                                    });
+                                if resp.clicked() {
+                                    self.action_index = index;
+                                    action_click = Some(action.kind);
+                                }
+                            }
+                        });
+                }
+            });
+        }
+
+        if close_actions {
+            self.action_panel = false;
+        }
+        if let Some(kind) = action_click
+            && let Some(hit) = hits.get(self.selected).cloned()
+        {
+            activate = Some((hit, kind));
+        }
+        if let Some((hit, kind)) = activate {
+            self.open_hit(ui, &hit, kind);
+        }
+    }
+
+    pub(super) fn plugin_ui(&mut self, ui: &mut Ui<'_>, index: usize, t: &Tokens) {
+        let plugin = &PLUGINS[index];
+        ui.row().w_fill().items_center().gap(10).children(|ui| {
+            if ui.button("← 返回").ghost().small().clicked() {
+                self.set_view(View::Home);
+                ui.request_repaint();
+            }
+            ui.column().gap(1).children(|ui| {
+                ui.text(plugin.title)
+                    .text_size(font_px(14.0))
+                    .font_weight(t.title_weight())
+                    .letter_spacing(t.title_tracking())
+                    .text_color(t.text);
+                ui.text(plugin.desc)
+                    .text_size(font_px(10.0))
+                    .text_color(t.muted)
+                    .truncate();
+            });
+            ui.spacer();
+            ui.text(plugin.category)
+                .text_size(font_px(10.0))
+                .text_color(t.link);
+        });
+        ui.separator();
+        match &plugin.kind {
+            PluginKind::Hosts => self.hosts.ui(ui, t),
+            PluginKind::Calculator => self.calc.ui(ui, t),
+            PluginKind::QrCode => self.qr.ui(ui, t),
+            PluginKind::ColorPicker => self.color.ui(ui, t),
+            PluginKind::Custom(new_page) => {
+                let page = self.pages[index].get_or_insert_with(|| new_page());
+                if plugin.id == "translate"
+                    && let Some(text) = self.pending_translate.take()
+                {
+                    page.prefill(&text);
+                }
+                if plugin.id == "math-evaluator"
+                    && let Some(seed) = self.pending_calc_seed.take()
+                {
+                    page.prefill(&seed);
+                }
+                page.ui_with_store(ui, t, &mut self.store);
+            }
+        }
+    }
+
+    /// 退出确认与清除记录的模态框。
+    pub(super) fn dialogs(&mut self, ui: &mut Ui<'_>) {
+        if self.quit_ask {
+            ui.open_dialog("quit");
+            let confirmed = ui
+                .alert_dialog("quit", "退出 rutools？")
+                .description("退出后悬浮条与托盘图标会一起关闭。")
+                .cancel("取消")
+                .confirm("退出")
+                .confirmed();
+            let dismissed = ui.dialog_dismissed("quit");
+            if confirmed {
+                self.quit_ask = false;
+                self.quit_requested = true;
+            } else if dismissed {
+                self.quit_ask = false;
+            }
+        }
+        if self.clear_ask {
+            ui.open_dialog("clear-history");
+            let confirmed = ui
+                .alert_dialog("clear-history", "清除使用记录？")
+                .description("收藏与最近使用会被清空；主题和开关设置保留。")
+                .cancel("保留")
+                .confirm("清除")
+                .danger()
+                .confirmed();
+            let dismissed = ui.dialog_dismissed("clear-history");
+            if confirmed {
+                self.store.clear_history();
+                self.invalidate_search_cache();
+                self.clear_ask = false;
+                ui.toast("已清除收藏与最近使用").key("settings-toast");
+            } else if dismissed {
+                self.clear_ask = false;
+            }
+        }
+        if let Some(path) = self.recycle_ask.clone() {
+            ui.open_dialog("recycle");
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.to_string_lossy().to_string());
+            let confirmed = ui
+                .alert_dialog("recycle", "移到回收站？")
+                .description(format!("「{name}」会被移到回收站，可从回收站还原。"))
+                .cancel("取消")
+                .confirm("移到回收站")
+                .danger()
+                .confirmed();
+            let dismissed = ui.dialog_dismissed("recycle");
+            if confirmed {
+                self.recycle_ask = None;
+                if platform::recycle_path(path.as_os_str()) {
+                    self.last_launch = Some(format!("已移到回收站：{name}"));
+                    ui.toast(format!("已移到回收站：{name}"))
+                        .key("settings-toast");
+                } else {
+                    ui.toast("移到回收站失败").key("settings-toast");
+                }
+            } else if dismissed {
+                self.recycle_ask = None;
+            }
+        }
+    }
+}
+
+/// 首页四张固定卡片：保留最早的内置入口，新增工具从分类页进入。
+fn featured(slot: usize) -> usize {
+    const IDS: [&str; 4] = ["hosts", "calculator", "qrcode", "color-picker"];
+    IDS.get(slot)
+        .and_then(|id| items::resolve(id))
+        .map(|item| item.plugin)
+        .unwrap_or_else(|| slot.min(PLUGINS.len().saturating_sub(1)))
+}
+
+/// 首页「热门推荐」：挑几个覆盖不同分类的高频工具，尚未实现时回退到前四个。
+fn recommended() -> Vec<usize> {
+    const IDS: [&str; 6] = [
+        "uuid-generator",
+        "json-viewer",
+        "crontab-generator",
+        "ipv4-subnet-calculator",
+        "text-statistics",
+        "color-converter",
+    ];
+    let mut out: Vec<usize> = IDS
+        .iter()
+        .filter_map(|id| items::resolve(id).map(|item| item.plugin))
+        .collect();
+    if out.is_empty() {
+        out.extend(0..PLUGINS.len().min(4));
+    }
+    out
+}

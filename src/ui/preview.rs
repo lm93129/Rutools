@@ -6,7 +6,7 @@ use std::path::Path;
 
 use cpui::Bitmap;
 
-use crate::finder::FileKind;
+use crate::search::finder::FileKind;
 
 pub const TEXT_LIMIT: u64 = 64 * 1024;
 const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
@@ -42,7 +42,7 @@ pub fn load(path: &Path) -> PreviewState {
     let kind = FileKind::of(&name, is_dir);
     let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
     let size_text = if meta.is_some() {
-        crate::launcher::format_file_size(size)
+        crate::search::launcher::format_file_size(size)
     } else {
         "未知大小".to_string()
     };

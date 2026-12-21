@@ -8,19 +8,11 @@ pub mod case;
 pub mod color;
 pub mod date_time;
 pub mod formats;
-pub mod json_to_toml;
-pub mod json_to_xml;
-pub mod json_to_yaml;
 pub mod list;
 pub mod markdown;
 pub mod nato;
 pub mod roman;
 pub mod text_to_unicode;
-pub mod toml_to_json;
-pub mod toml_to_yaml;
-pub mod xml_to_json;
-pub mod yaml_to_json;
-pub mod yaml_to_toml;
 
 use crate::plugins::{Plugin, PluginKind, category, plugin};
 
@@ -123,7 +115,7 @@ pub fn plugins() -> Vec<Plugin> {
             "把 YAML 文档转换成 JSON，出错时给出行列位置。",
             category::CONVERTER,
             "yaml to json converter yaml 转 json 转换 配置文件",
-            PluginKind::Custom(yaml_to_json::page),
+            PluginKind::Custom(formats::page_yaml_to_json),
         ),
         plugin(
             "json-to-yaml-converter",
@@ -132,7 +124,7 @@ pub fn plugins() -> Vec<Plugin> {
             "把 JSON 文本转换成 YAML，便于阅读与手写配置。",
             category::CONVERTER,
             "json to yaml converter json 转 yaml 转换 配置",
-            PluginKind::Custom(json_to_yaml::page),
+            PluginKind::Custom(formats::page_json_to_yaml),
         ),
         plugin(
             "yaml-to-toml",
@@ -141,7 +133,7 @@ pub fn plugins() -> Vec<Plugin> {
             "把 YAML 转换成 TOML，顶层不是表时给出明确提示。",
             category::CONVERTER,
             "yaml to toml converter yaml 转 toml 转换 配置",
-            PluginKind::Custom(yaml_to_toml::page),
+            PluginKind::Custom(formats::page_yaml_to_toml),
         ),
         plugin(
             "toml-to-yaml",
@@ -150,7 +142,7 @@ pub fn plugins() -> Vec<Plugin> {
             "把 TOML 文档转换成 YAML，日期时间写成 RFC 3339 字符串。",
             category::CONVERTER,
             "toml to yaml converter toml 转 yaml 转换 配置",
-            PluginKind::Custom(toml_to_yaml::page),
+            PluginKind::Custom(formats::page_toml_to_yaml),
         ),
         plugin(
             "json-to-toml",
@@ -159,7 +151,7 @@ pub fn plugins() -> Vec<Plugin> {
             "把 JSON 对象转换成 TOML，null 与标量顶层会报错说明原因。",
             category::CONVERTER,
             "json to toml converter json 转 toml 转换 配置",
-            PluginKind::Custom(json_to_toml::page),
+            PluginKind::Custom(formats::page_json_to_toml),
         ),
         plugin(
             "toml-to-json",
@@ -168,7 +160,7 @@ pub fn plugins() -> Vec<Plugin> {
             "把 TOML 文档转换成 JSON，日期时间保留为字符串。",
             category::CONVERTER,
             "toml to json converter toml 转 json 转换 配置",
-            PluginKind::Custom(toml_to_json::page),
+            PluginKind::Custom(formats::page_toml_to_json),
         ),
         plugin(
             "xml-to-json",
@@ -177,7 +169,7 @@ pub fn plugins() -> Vec<Plugin> {
             "按 @属性、#text 与重复子元素的约定把 XML 转成 JSON。",
             category::CONVERTER,
             "xml to json converter xml 转 json 转换 属性 文本",
-            PluginKind::Custom(xml_to_json::page),
+            PluginKind::Custom(formats::page_xml_to_json),
         ),
         plugin(
             "json-to-xml",
@@ -186,7 +178,7 @@ pub fn plugins() -> Vec<Plugin> {
             "按 @属性、#text 与数组重复元素的约定把 JSON 写成 XML。",
             category::CONVERTER,
             "json to xml converter json 转 xml 转换 属性 元素",
-            PluginKind::Custom(json_to_xml::page),
+            PluginKind::Custom(formats::page_json_to_xml),
         ),
         plugin(
             "markdown-to-html",

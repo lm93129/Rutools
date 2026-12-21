@@ -1,0 +1,330 @@
+//! 快捷启动页面：拖入或选择应用快捷方式 / 可执行文件 / 文件夹，一键启动。
+
+use std::path::{Path, PathBuf};
+
+use cpui::{Bitmap, CursorIcon, FileDialog, FileDialogOutcome, Response, Ui};
+
+use super::State;
+use crate::platform;
+use crate::store::{self, QuickLaunchEntry};
+use crate::theme::{Tokens, font_px};
+
+const DIALOG_KEY: &str = "quick-launch-add";
+const TOAST_KEY: &str = "quick-launch-toast";
+
+impl State {
+    /// 把一批文件路径加入快捷启动并给出提示。
+    pub(super) fn add_quick_launch_paths(&mut self, paths: &[PathBuf], ui: &mut Ui<'_>) {
+        let mut entries = Vec::with_capacity(paths.len());
+        for path in paths {
+            let text = path.to_string_lossy().trim().to_string();
+            if text.is_empty() {
+                continue;
+            }
+            entries.push(QuickLaunchEntry {
+                name: store::default_quick_name(path),
+                path: text,
+            });
+        }
+        let total = entries.len();
+        if total == 0 {
+            return;
+        }
+        let added = self.store.add_quick_launch(entries);
+        let skipped = total.saturating_sub(added);
+        let msg = if added == 0 {
+            if total == 1 {
+                "该条目已在快捷启动中".to_string()
+            } else {
+                format!("{total} 个条目均已在快捷启动中")
+            }
+        } else if skipped == 0 {
+            format!("已添加 {added} 个快捷启动")
+        } else {
+            format!("已添加 {added} 个快捷启动，跳过 {skipped} 个重复项")
+        };
+        ui.toast(msg).key(TOAST_KEY);
+        ui.request_repaint();
+    }
+
+    /// 读取并缓存快捷启动条目的系统图标，避免每帧调用 SHGetFileInfoW。
+    fn quick_launch_icon(&mut self, path: &str) -> Option<Bitmap> {
+        let key = path.to_ascii_lowercase();
+        if let Some(cached) = self.quick_icons.get(&key) {
+            return cached.clone();
+        }
+        let bitmap = platform::file_icon(Path::new(path).as_os_str(), 40)
+            .and_then(|(w, h, rgba)| Bitmap::from_rgba(w, h, rgba));
+        self.quick_icons.insert(key, bitmap.clone());
+        bitmap
+    }
+
+    pub(super) fn quick_launch_ui(&mut self, ui: &mut Ui<'_>, t: &Tokens) {
+        let count = self.store.quick_launch.len();
+        let hovering = ui.files_hovering();
+        let mut open_picker = false;
+
+        ui.row()
+            .w_fill()
+            .items_center()
+            .justify_between()
+            .children(|ui| {
+                ui.row().items_center().gap(8).children(|ui| {
+                    ui.text("快捷启动")
+                        .text_size(font_px(13.0))
+                        .font_weight(t.title_weight())
+                        .letter_spacing(t.title_tracking())
+                        .text_color(t.text);
+                    if count > 0 {
+                        ui.text(format!("{count} 项"))
+                            .text_size(font_px(10.0))
+                            .text_color(t.muted);
+                    }
+                });
+                if ui.button("添加…").outline().small().clicked() {
+                    open_picker = true;
+                }
+            });
+
+        if count == 0 {
+            let zone = t
+                .card(
+                    ui.column()
+                        .w_fill()
+                        .h_fill()
+                        .justify_center()
+                        .items_center()
+                        .gap(10)
+                        .p(24),
+                    t.radius,
+                )
+                .border(1.5, if hovering { t.primary } else { t.line })
+                .border_dashed();
+            let zone = if hovering { zone.bg(t.selected) } else { zone };
+            zone.children(|ui| {
+                ui.row()
+                    .size(44, 44)
+                    .rounded(t.radius_md)
+                    .bg(if hovering {
+                        t.primary.alpha(0.18)
+                    } else {
+                        t.icon_plugin_bg
+                    })
+                    .justify_center()
+                    .items_center()
+                    .children(|ui| {
+                        ui.text("▸")
+                            .text_size(font_px(18.0))
+                            .text_color(if hovering {
+                                t.primary
+                            } else {
+                                t.icon_plugin_fg
+                            });
+                    });
+                ui.text(if hovering {
+                    "松开鼠标添加到快捷启动"
+                } else {
+                    "拖入应用快捷方式到这里"
+                })
+                .text_size(font_px(13.0))
+                .font_weight(t.title_weight())
+                .letter_spacing(t.title_tracking())
+                .text_color(if hovering { t.primary } else { t.text });
+                ui.text("支持桌面 .lnk 快捷方式、.exe 程序、.url 或文件夹，添加后点击即可快速启动")
+                    .text_size(font_px(10.0))
+                    .text_color(t.muted);
+                if ui.button("选择文件…").outline().small().clicked() {
+                    open_picker = true;
+                }
+            });
+        } else {
+            if hovering {
+                ui.row()
+                    .w_fill()
+                    .justify_center()
+                    .items_center()
+                    .py(10)
+                    .px(12)
+                    .rounded(t.radius_md)
+                    .bg(t.selected)
+                    .border(1.5, t.primary)
+                    .border_dashed()
+                    .children(|ui| {
+                        ui.text("松开鼠标即可添加到快捷启动")
+                            .text_size(font_px(11.0))
+                            .font_weight(t.title_weight())
+                            .text_color(t.primary);
+                    });
+            }
+
+            let entries = self.store.quick_launch.clone();
+            let icons: Vec<Option<Bitmap>> = entries
+                .iter()
+                .map(|entry| self.quick_launch_icon(&entry.path))
+                .collect();
+
+            let mut to_launch: Option<(String, String, bool)> = None;
+            let mut to_reveal: Option<String> = None;
+            let mut to_remove: Option<(String, String)> = None;
+
+            ui.scroll().w_fill().h_fill().children(|ui| {
+                ui.grid(195).w_fill().gap(10).children(|ui| {
+                    for (entry, icon) in entries.into_iter().zip(icons) {
+                        let subtitle = quick_subtitle(&entry.path);
+                        let placeholder = entry
+                            .name
+                            .chars()
+                            .next()
+                            .map(|c| c.to_uppercase().to_string())
+                            .unwrap_or_else(|| "▸".to_string());
+                        let (remove_resp, card) = t
+                            .card(ui.row().w_fill().items_center().gap(10).p(10), t.radius_md)
+                            .hover(|s| s.border(1, t.primary.alpha(0.45)))
+                            .children_with_response(|ui| -> Response {
+                                ui.row()
+                                    .size(36, 36)
+                                    .rounded(t.radius_sm)
+                                    .bg(t.icon_plugin_bg)
+                                    .justify_center()
+                                    .items_center()
+                                    .children(|ui| {
+                                        if let Some(bmp) = icon {
+                                            ui.image(&bmp).size(28, 28);
+                                        } else {
+                                            ui.text(placeholder.as_str())
+                                                .text_size(font_px(14.0))
+                                                .font_weight(t.title_weight())
+                                                .text_color(t.icon_plugin_fg);
+                                        }
+                                    });
+                                ui.column().w_fill().gap(2).children(|ui| {
+                                    ui.text(entry.name.as_str())
+                                        .text_size(font_px(12.0))
+                                        .font_weight(t.title_weight())
+                                        .letter_spacing(t.title_tracking())
+                                        .text_color(t.text)
+                                        .truncate();
+                                    ui.text(subtitle.as_str())
+                                        .text_size(font_px(9.0))
+                                        .text_color(t.muted)
+                                        .truncate();
+                                });
+                                let (_, remove_resp) = ui
+                                    .row()
+                                    .size(22, 22)
+                                    .rounded(6.0)
+                                    .hover(|s| s.bg(t.hover))
+                                    .justify_center()
+                                    .items_center()
+                                    .children_with_response(|ui| {
+                                        ui.text("×").text_size(font_px(12.0)).text_color(t.muted);
+                                    });
+                                remove_resp
+                            });
+
+                        if remove_resp.hovered() || card.hovered() {
+                            ui.set_cursor(CursorIcon::Pointer);
+                        }
+                        if remove_resp.clicked() {
+                            to_remove = Some((entry.name.clone(), entry.path.clone()));
+                        } else if card.clicked() {
+                            to_launch = Some((entry.name.clone(), entry.path.clone(), false));
+                        }
+                        ui.context_menu(&card).children(|ui| {
+                            if ui.menu_item("启动").clicked() {
+                                to_launch = Some((entry.name.clone(), entry.path.clone(), false));
+                            }
+                            if ui.menu_item("以管理员身份运行").clicked() {
+                                to_launch = Some((entry.name.clone(), entry.path.clone(), true));
+                            }
+                            if ui.menu_item("打开所在位置").clicked() {
+                                to_reveal = Some(entry.path.clone());
+                            }
+                            if ui.menu_item("移除").danger().clicked() {
+                                to_remove = Some((entry.name.clone(), entry.path.clone()));
+                            }
+                        });
+                    }
+                });
+            });
+
+            ui.text("将快捷方式拖入此页面即可添加 · 点击卡片启动 · 右键更多操作")
+                .text_size(font_px(9.0))
+                .text_color(t.muted);
+
+            if let Some((name, path, as_admin)) = to_launch {
+                if platform::shell_execute(Path::new(&path).as_os_str(), None, as_admin) {
+                    let msg = format!("已启动 {name}");
+                    self.last_launch = Some(msg.clone());
+                    ui.toast(msg).key(TOAST_KEY);
+                } else {
+                    ui.toast(format!("启动失败：{name}")).key(TOAST_KEY);
+                }
+                ui.request_repaint();
+            } else if let Some(path) = to_reveal {
+                if !platform::reveal_path(Path::new(&path).as_os_str()) {
+                    ui.toast("找不到文件位置").key(TOAST_KEY);
+                }
+                ui.request_repaint();
+            } else if let Some((name, path)) = to_remove
+                && self.store.remove_quick_launch(&path)
+            {
+                self.quick_icons.remove(&path.to_ascii_lowercase());
+                ui.toast(format!("已移除 {name}")).key(TOAST_KEY);
+                ui.request_repaint();
+            }
+        }
+
+        if open_picker {
+            ui.show_file_dialog(
+                DIALOG_KEY,
+                FileDialog::open_files()
+                    .title("选择要添加到快捷启动的快捷方式或应用")
+                    .filter(
+                        "快捷方式与应用",
+                        &["lnk", "exe", "url", "bat", "cmd", "msc", "appref-ms"],
+                    ),
+            );
+        }
+        let chosen = match ui.file_dialog_outcome(DIALOG_KEY) {
+            Some(FileDialogOutcome::Chosen(paths)) => Some(paths.to_vec()),
+            Some(FileDialogOutcome::Unavailable) => {
+                ui.toast("系统没有可用的文件选择对话框").key(TOAST_KEY);
+                None
+            }
+            _ => None,
+        };
+        if let Some(paths) = chosen {
+            self.add_quick_launch_paths(&paths, ui);
+        }
+    }
+}
+
+/// 生成卡片副标题：按扩展名标注类型，并附带所在目录名。
+fn quick_subtitle(path_str: &str) -> String {
+    let path = Path::new(path_str);
+    let kind = match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("lnk") => "快捷方式",
+        Some("exe") => "程序",
+        Some("url") => "网络快捷方式",
+        Some("bat" | "cmd") => "脚本",
+        Some("msc") => "控制台",
+        Some("appref-ms") => "应用引用",
+        Some(ext) if !ext.is_empty() => "文件",
+        _ => "路径",
+    };
+    let parent = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty());
+    match parent {
+        Some(dir) => format!("{kind} · {dir}"),
+        None => kind.to_string(),
+    }
+}

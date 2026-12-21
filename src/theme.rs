@@ -187,37 +187,6 @@ impl Tokens {
         t
     }
 
-    /// 在当前主题上套一层强调色；`None` 表示保留主题原生配色。
-    ///
-    /// 只替换主色、主色状态、链接、选中底色与主色上的文字色，
-    /// 底色、卡片、光斑与深色开关仍由主题决定。
-    pub fn with_accent(&self, accent: Option<Color>) -> Tokens {
-        let Some(color) = accent else { return *self };
-        let white = Color::hex(0xFFFFFF);
-        let black = Color::hex(0x000000);
-        let mut tokens = *self;
-        tokens.primary = color;
-        tokens.primary_hover = color.mix(white, 0.15);
-        tokens.primary_active = color.mix(black, 0.16);
-        tokens.on_primary = if luminance(color) > 0.62 {
-            Color::hex(0x1B1206)
-        } else {
-            white
-        };
-        tokens.accent = if tokens.dark {
-            color.mix(white, 0.10)
-        } else {
-            color
-        };
-        tokens.link = if tokens.dark {
-            color.mix(white, 0.18)
-        } else {
-            color
-        };
-        tokens.selected = color.alpha(0.14);
-        tokens
-    }
-
     /// 毛玻璃的竖直渐变：上更亮、下更实，模拟 `backdrop-filter` 的磨砂感。
     pub fn glass_gradient(&self) -> Gradient {
         if self.glass_enabled {
@@ -494,53 +463,6 @@ pub const THEMES: [ThemePack; 3] = [
     },
 ];
 
-/// 一组可选的强调色；`color` 为 `None` 时沿用当前主题自己的主色。
-pub struct AccentPack {
-    /// 写入 state.tsv 的稳定 id。
-    pub id: &'static str,
-    pub name: &'static str,
-    pub color: Option<Color>,
-}
-
-/// 主题色注册表：设置页「主题色」一行按顺序展示。
-pub const ACCENTS: [AccentPack; 7] = [
-    AccentPack {
-        id: "native",
-        name: "主题原生",
-        color: None,
-    },
-    AccentPack {
-        id: "ember",
-        name: "余烬橙",
-        color: Some(Color::hex(0xE4572E)),
-    },
-    AccentPack {
-        id: "glacier",
-        name: "冰川蓝",
-        color: Some(Color::hex(0x2F6FED)),
-    },
-    AccentPack {
-        id: "pine",
-        name: "松石墨",
-        color: Some(Color::hex(0x2F7A5A)),
-    },
-    AccentPack {
-        id: "nebula",
-        name: "星云紫",
-        color: Some(Color::hex(0x6D4AFF)),
-    },
-    AccentPack {
-        id: "sakura",
-        name: "绯樱红",
-        color: Some(Color::hex(0xD9366B)),
-    },
-    AccentPack {
-        id: "titanium",
-        name: "钛金灰",
-        color: Some(Color::hex(0x5B6470)),
-    },
-];
-
 /// 默认主题下标（弥散光）。
 pub const DEFAULT_THEME: usize = 0;
 
@@ -619,17 +541,6 @@ pub fn find(id: &str) -> Option<usize> {
     THEMES.iter().position(|pack| pack.id == id)
 }
 
-/// 按稳定 id 取强调色；`native`、空 id 与未知 id 都回退为主题原生。
-pub fn accent_color(id: &str) -> Option<Color> {
-    if id.is_empty() || id == "native" {
-        return None;
-    }
-    ACCENTS
-        .iter()
-        .find(|accent| accent.id == id)
-        .and_then(|accent| accent.color)
-}
-
 /// 取主题包；下标越界时回退到默认主题。
 pub fn at(index: usize) -> &'static ThemePack {
     &THEMES[index.min(THEMES.len() - 1)]
@@ -647,11 +558,6 @@ pub fn ui_font(options: Options) -> Options {
         .font(FontSpec::Name("Segoe UI".into()))
         .font(FontSpec::Name("Microsoft YaHei".into()));
     options
-}
-
-/// 相对亮度，用来决定浅色主色上该放深色还是白色文字。
-fn luminance(color: Color) -> f32 {
-    0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b
 }
 
 #[cfg(test)]
@@ -724,32 +630,5 @@ mod tests {
         assert_eq!(theme.accent_foreground, Color::hex(0x1E1207));
         assert_eq!(theme.tooltip, Color::hex(0x1F2124));
         assert_eq!(theme.tooltip_foreground, Color::hex(0xF2EEE8));
-    }
-
-    #[test]
-    fn accent_overrides_only_emphasis_colors() {
-        let native = DIFFUSE;
-        let tinted = DIFFUSE.with_accent(Some(Color::hex(0x2F6FED)));
-        assert_eq!(tinted.primary, Color::hex(0x2F6FED));
-        assert_eq!(tinted.accent, Color::hex(0x2F6FED));
-        assert_eq!(tinted.link, Color::hex(0x2F6FED));
-        assert_eq!(tinted.selected, Color::hex(0x2F6FED).alpha(0.14));
-        assert_eq!(tinted.bg, native.bg);
-        assert_eq!(tinted.card, native.card);
-        assert_eq!(tinted.glows.len(), native.glows.len());
-        assert!(tinted.primary_hover != tinted.primary);
-        assert!(tinted.primary_active != tinted.primary);
-        assert_eq!(DIFFUSE.with_accent(None).primary, native.primary);
-    }
-
-    #[test]
-    fn accent_lookup_falls_back_to_native() {
-        assert_eq!(accent_color("ember"), Some(Color::hex(0xE4572E)));
-        assert_eq!(accent_color("native"), None);
-        assert_eq!(accent_color(""), None);
-        assert_eq!(accent_color("missing"), None);
-        for accent in &ACCENTS {
-            assert_eq!(accent_color(accent.id), accent.color);
-        }
     }
 }

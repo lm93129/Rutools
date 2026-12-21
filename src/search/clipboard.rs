@@ -8,8 +8,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::dib::decode_dib;
-use crate::winx;
+use crate::platform;
+use crate::platform::dib::decode_dib;
 
 /// 最多保留的条数。
 const MAX_ENTRIES: usize = 300;
@@ -160,13 +160,13 @@ impl Clipboard {
             return false;
         };
         match &entry.payload {
-            Payload::Text(text) => winx::set_clipboard_text(text),
+            Payload::Text(text) => platform::set_clipboard_text(text),
             Payload::Files(files) => files
                 .first()
-                .map(|p| winx::set_clipboard_text(&p.to_string_lossy()))
+                .map(|p| platform::set_clipboard_text(&p.to_string_lossy()))
                 .unwrap_or(false),
             Payload::Image { dib, .. } => std::fs::read(dib)
-                .map(|bytes| winx::set_clipboard_dib(&bytes))
+                .map(|bytes| platform::set_clipboard_dib(&bytes))
                 .unwrap_or(false),
         }
     }
@@ -330,7 +330,7 @@ fn fnv(bytes: &[u8]) -> u64 {
 
 /// 从当前剪贴板读一条记录；没有可记录的内容时返回 None。
 fn capture(image_dir: &Path) -> Option<Entry> {
-    let files = winx::clipboard_files();
+    let files = platform::clipboard_files();
     if !files.is_empty() {
         let joined = files
             .iter()
@@ -343,8 +343,8 @@ fn capture(image_dir: &Path) -> Option<Entry> {
             payload: Payload::Files(files),
         });
     }
-    if let Some(bytes) = winx::clipboard_dib()
-        && let Some((width, height)) = winx::clipboard_image_size()
+    if let Some(bytes) = platform::clipboard_dib()
+        && let Some((width, height)) = platform::clipboard_image_size()
     {
         let hash = fnv(&bytes);
         let _ = std::fs::create_dir_all(image_dir);
@@ -362,7 +362,7 @@ fn capture(image_dir: &Path) -> Option<Entry> {
             },
         });
     }
-    let text = winx::clipboard_text()?;
+    let text = platform::clipboard_text()?;
     if text.trim().is_empty() {
         return None;
     }
