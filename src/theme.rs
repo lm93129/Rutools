@@ -1,7 +1,7 @@
 //! 主题系统：设计 token、主题包与 CPUI Theme 的映射。
 //!
-//! 视觉规格（底色、柔光光斑、毛玻璃、圆角、阴影）先定义在仓库根目录的
-//! `tokens.css`，运行时真源是本文件里的 [`Tokens`]。新增主题时：
+//! 视觉规格（底色、柔光光斑、毛玻璃、圆角、阴影）的唯一真源是本文件里的
+//! [`Tokens`]。新增主题时：
 //! 1. 复制 `GLASS` 常量，改颜色与效果开关；
 //! 2. 添加一个 [`ThemePack`] 到 [`THEMES`]；
 //! 3. 设置页会自动列出新主题，选择结果写入 state.tsv。
@@ -714,118 +714,6 @@ mod tests {
             assert!(MATTE.shadow_enabled);
         }
         assert!(MATTE.glows.is_empty());
-    }
-
-    #[test]
-    fn tokens_css_matches_theme_constants() {
-        fn color_hex(c: Color) -> String {
-            format!(
-                "#{:02x}{:02x}{:02x}",
-                (c.r.clamp(0.0, 1.0) * 255.0).round() as u8,
-                (c.g.clamp(0.0, 1.0) * 255.0).round() as u8,
-                (c.b.clamp(0.0, 1.0) * 255.0).round() as u8,
-            )
-        }
-        fn extract_block<'a>(css: &'a str, marker: &str) -> &'a str {
-            let header = format!("{marker} {{");
-            let offset = css
-                .match_indices(&header)
-                .find(|(idx, _)| *idx == 0 || css.as_bytes()[idx - 1] == b'\n')
-                .map(|(idx, _)| idx + header.len())
-                .unwrap_or_else(|| panic!("tokens.css 缺少块 {header}"));
-            let body = &css[offset..];
-            let close = body.find('}').expect("tokens.css 缺少 }");
-            &body[..close]
-        }
-        fn css_var<'a>(block: &'a str, name: &str) -> Option<&'a str> {
-            let needle = format!("--{name}:");
-            for line in block.lines() {
-                let trimmed = line.trim();
-                if let Some(rest) = trimmed.strip_prefix(&needle) {
-                    let val = rest.split(';').next()?.trim();
-                    return Some(val);
-                }
-            }
-            None
-        }
-
-        let css_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tokens.css");
-        let css = std::fs::read_to_string(&css_path).expect("无法读取 tokens.css");
-
-        let pairs = [
-            (":root", &DIFFUSE),
-            (".theme-glass", &GLASS),
-            (".theme-matte", &MATTE),
-        ];
-        for (selector, tokens) in pairs {
-            let block = extract_block(&css, selector);
-            let colors = [
-                ("bg", tokens.bg),
-                ("card", tokens.card),
-                ("surface", tokens.surface),
-                ("text", tokens.text),
-                ("muted", tokens.muted),
-                ("line", tokens.line),
-                ("line-strong", tokens.line_strong),
-                ("hover", tokens.hover),
-                ("primary", tokens.primary),
-                ("primary-hover", tokens.primary_hover),
-                ("primary-active", tokens.primary_active),
-                ("on-primary", tokens.on_primary),
-                ("accent", tokens.accent),
-                ("link", tokens.link),
-            ];
-            for (var, expected) in colors {
-                let actual = css_var(block, var)
-                    .unwrap_or_else(|| panic!("{selector} 缺少 --{var}"))
-                    .to_ascii_lowercase();
-                assert_eq!(
-                    actual,
-                    color_hex(expected),
-                    "{selector} --{var} 与 src/theme.rs 不一致"
-                );
-            }
-            let nums = [
-                ("radius", tokens.radius),
-                ("radius-md", tokens.radius_md),
-                ("radius-sm", tokens.radius_sm),
-                ("font-size", tokens.font_size),
-                ("font-sm", tokens.font_sm),
-                ("font-heading-size", tokens.font_heading),
-                ("font-title-size", tokens.font_title),
-            ];
-            for (var, expected) in nums {
-                let Some(raw) = css_var(block, var) else {
-                    if selector == ":root" {
-                        panic!("{selector} 缺少 --{var}");
-                    }
-                    // 子主题通过 CSS 级联继承 :root 中未覆写的变量。
-                    continue;
-                };
-                let parsed: f32 = raw
-                    .trim_end_matches("px")
-                    .parse()
-                    .unwrap_or_else(|_| panic!("{selector} --{var} 无法解析为像素: {raw}"));
-                assert_eq!(
-                    parsed, expected,
-                    "{selector} --{var} 与 src/theme.rs 不一致"
-                );
-            }
-        }
-        for accent in &ACCENTS {
-            if let Some(color) = accent.color {
-                let selector = format!(".accent-{}", accent.id);
-                let block = extract_block(&css, &selector);
-                let actual = css_var(block, "primary")
-                    .unwrap_or_else(|| panic!("{selector} 缺少 --primary"))
-                    .to_ascii_lowercase();
-                assert_eq!(
-                    actual,
-                    color_hex(color),
-                    "{selector} --primary 与 src/theme.rs ACCENTS 不一致"
-                );
-            }
-        }
     }
 
     #[test]

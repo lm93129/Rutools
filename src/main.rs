@@ -3967,7 +3967,7 @@ const BBOX: f32 = 1.38;
 const EXTENT: f32 = 0.72;
 /// 圆角占单块边长的比例。
 const RADIUS: f32 = 0.24;
-/// 品牌主色，与 tokens.css 的 --primary 一致。
+/// 品牌主色，与默认主题 DIFFUSE 的 primary 一致。
 const BRAND_RGB: [u8; 3] = [0x5A, 0x3B, 0xEB];
 
 /// 点是否落在圆角方块内；`r` 是圆角半径，方块边长等于 `w`。
