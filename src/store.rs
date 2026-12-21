@@ -1,0 +1,932 @@
+//! 收藏、最近使用与设置的本地持久化。
+//!
+//! 文件位置：`%APPDATA%\rutools\state.tsv`，一行一条，格式固定：
+//! `fav\t<item-id>`、`recent\t<item-id>\t<unix 秒>`、`theme\t<id>`、
+//! `accent\t<id>`、`font\t<0|1|2>`、`key\t<name>\t<value>`、`pref\t<key>\t<0|1>`、
+//! `disabled\t<plugin-id>`。
+//! item-id 同时覆盖工具与插件，所以收藏/最近使用不会因条目顺序调整而失效。
+
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// 最近使用最多保留的条数。
+const MAX_RECENT: usize = 8;
+/// 使用统计最多保存的条目数。
+const MAX_USAGE: usize = 500;
+
+/// 常规设置里的关闭行为。默认保留托盘图标，并在关闭窗口时收进托盘。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Toggles {
+    pub tray: bool,
+    pub confirm_exit: bool,
+    pub minimize_to_tray: bool,
+}
+
+impl Default for Toggles {
+    fn default() -> Self {
+        Self {
+            tray: true,
+            confirm_exit: false,
+            minimize_to_tray: true,
+        }
+    }
+}
+
+/// 文件搜索的扫描设置：范围、排除规则与是否包含隐藏项。
+///
+/// scopes 为空表示全部固定磁盘；每项可以是盘符或目录。
+/// excludes 是大小写不敏感的 glob（文件名或完整路径）。
+/// AppData、node_modules、.git、$Recycle.Bin、System Volume Information、
+/// __pycache__、.cargo、.rustup、.gradle、.nuget 等系统与开发缓存目录始终排除。
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct FileSettings {
+    pub scopes: Vec<String>,
+    pub excludes: Vec<String>,
+    pub include_hidden: bool,
+}
+
+/// 翻译插件设置：优先级覆盖、禁用源、首次提示确认与可选端点/模型。
+/// API key 不存这里（由 DPAPI 加密存入独立 `.bin` 文件）。
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct TranslateSettings {
+    pub priorities: Vec<(String, i32)>,
+    pub disabled: Vec<String>,
+    pub notice_seen: bool,
+    pub deepl_url: String,
+    pub openai_url: String,
+    pub openai_model: String,
+}
+
+/// 全局唤醒热键默认组合（Ctrl+Shift+Space）。
+pub const DEFAULT_SUMMON: &str = "mod-shift-space";
+pub const DEFAULT_FOCUS_SEARCH: &str = "mod-f";
+pub const DEFAULT_OPEN_SETTINGS: &str = "mod-,";
+pub const DEFAULT_PALETTE: &str = "mod-k";
+/// 全局热键呼出悬浮条。
+pub const SUMMON_PALETTE: &str = "palette";
+/// 全局热键呼出主工作台。
+pub const SUMMON_WORKBENCH: &str = "workbench";
+
+/// 可配置快捷键与快捷键相关开关。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Keymap {
+    /// 全局唤醒热键；空表示关闭全局唤醒。
+    pub summon: String,
+    /// `palette` 或 `workbench`。
+    pub summon_mode: String,
+    pub focus_search: String,
+    pub open_settings: String,
+    /// 主界面里打开悬浮条的快捷键。
+    pub palette: String,
+    /// 全屏游戏 / 演示时暂停全局唤醒。
+    pub fullscreen_guard: bool,
+}
+
+impl Default for Keymap {
+    fn default() -> Self {
+        Self {
+            summon: DEFAULT_SUMMON.to_string(),
+            summon_mode: SUMMON_PALETTE.to_string(),
+            focus_search: DEFAULT_FOCUS_SEARCH.to_string(),
+            open_settings: DEFAULT_OPEN_SETTINGS.to_string(),
+            palette: DEFAULT_PALETTE.to_string(),
+            fullscreen_guard: true,
+        }
+    }
+}
+
+impl Keymap {
+    fn set(&mut self, name: &str, value: &str) {
+        match name {
+            "summon" => self.summon = value.to_string(),
+            "summon_mode" => {
+                self.summon_mode = if value == SUMMON_WORKBENCH {
+                    SUMMON_WORKBENCH.to_string()
+                } else {
+                    SUMMON_PALETTE.to_string()
+                };
+            }
+            "focus_search" => self.focus_search = value.to_string(),
+            "open_settings" => self.open_settings = value.to_string(),
+            "palette" => self.palette = value.to_string(),
+            _ => {}
+        }
+    }
+
+    fn reset_common(&mut self) {
+        self.focus_search = DEFAULT_FOCUS_SEARCH.to_string();
+        self.open_settings = DEFAULT_OPEN_SETTINGS.to_string();
+        self.palette = DEFAULT_PALETTE.to_string();
+    }
+
+    fn reset_all(&mut self) {
+        *self = Self::default();
+    }
+
+    fn render(&self, out: &mut String) {
+        out.push_str(&format!(
+            "key\tsummon\t{}\nkey\tsummon_mode\t{}\nkey\tfocus_search\t{}\nkey\topen_settings\t{}\nkey\tpalette\t{}\n",
+            self.summon, self.summon_mode, self.focus_search, self.open_settings, self.palette
+        ));
+    }
+}
+
+pub struct Store {
+    pub favorites: Vec<String>,
+    pub recent: Vec<(String, u64)>,
+    /// 条目的累计使用次数与最近一次使用时间，用于 frecency 排序。
+    pub usage: Vec<(String, u32, u64)>,
+    /// 当前主题 id，空表示使用默认主题。
+    pub theme: String,
+    /// 主题色 id，空或 `native` 表示跟随主题原生配色。
+    pub accent: String,
+    /// 界面字号档位下标：0 小、1 标准、2 大。
+    pub font_scale: usize,
+    pub toggles: Toggles,
+    pub keys: Keymap,
+    /// 被停用的内置插件 id；停用后从主页、搜索和悬浮条中隐藏。
+    pub disabled: Vec<String>,
+    /// 文件搜索的扫描范围、排除规则和隐藏项开关。
+    pub file: FileSettings,
+    /// 是否启用 Windows Search 内容搜索（默认关闭）。
+    pub content_search: bool,
+    /// 翻译源优先级、启用状态、首次提示与自定义 DeepL 端点。
+    pub translate: TranslateSettings,
+    path: Option<PathBuf>,
+}
+
+impl Store {
+    pub fn load() -> Self {
+        let path = state_path();
+        let mut store = match path.as_ref().and_then(|p| fs::read_to_string(p).ok()) {
+            Some(text) => Self::parse(&text),
+            None => Self::empty(),
+        };
+        store.path = path;
+        store
+    }
+
+    pub(crate) fn empty() -> Self {
+        Self {
+            favorites: Vec::new(),
+            recent: Vec::new(),
+            usage: Vec::new(),
+            theme: String::new(),
+            accent: String::new(),
+            font_scale: crate::theme::DEFAULT_FONT_SCALE,
+            toggles: Toggles::default(),
+            keys: Keymap::default(),
+            disabled: Vec::new(),
+            file: FileSettings::default(),
+            content_search: false,
+            translate: TranslateSettings::default(),
+            path: None,
+        }
+    }
+
+    /// 解析状态文件；空行、坏行与重复条目直接跳过，不让旧数据阻断启动。
+    fn parse(text: &str) -> Self {
+        let mut store = Self::empty();
+        for line in text.lines() {
+            let mut fields = line.split('\t');
+            match fields.next() {
+                Some("fav") => {
+                    if let Some(id) = fields.next().filter(|s| !s.is_empty())
+                        && !store.favorites.iter().any(|x| x == id)
+                    {
+                        store.favorites.push(id.to_string());
+                    }
+                }
+                Some("recent") => {
+                    let id = fields.next().filter(|s| !s.is_empty());
+                    let ts = fields.next().and_then(|s| s.parse::<u64>().ok());
+                    if let (Some(id), Some(ts)) = (id, ts) {
+                        let duplicate = store.recent.iter().any(|(x, _)| x == id);
+                        if !duplicate && store.recent.len() < MAX_RECENT {
+                            store.recent.push((id.to_string(), ts));
+                        }
+                    }
+                }
+                Some("use") => {
+                    let id = fields.next().filter(|s| !s.is_empty());
+                    let count = fields.next().and_then(|s| s.parse::<u32>().ok());
+                    let ts = fields.next().and_then(|s| s.parse::<u64>().ok());
+                    if let (Some(id), Some(count), Some(ts)) = (id, count, ts)
+                        && !store.usage.iter().any(|(x, _, _)| x == id)
+                        && store.usage.len() < MAX_USAGE
+                    {
+                        store.usage.push((id.to_string(), count, ts));
+                    }
+                }
+                Some("theme") => {
+                    if let Some(id) = fields.next().filter(|s| !s.is_empty()) {
+                        store.theme = id.to_string();
+                    }
+                }
+                Some("accent") => {
+                    if let Some(id) = fields.next().filter(|s| !s.is_empty()) {
+                        store.accent = id.to_string();
+                    }
+                }
+                Some("font") => {
+                    if let Some(index) = fields.next().and_then(|s| s.parse::<usize>().ok()) {
+                        store.font_scale = index.min(crate::theme::FONT_BANDS.len() - 1);
+                    }
+                }
+                Some("pref") => {
+                    let key = fields.next();
+                    let on = matches!(fields.next(), Some("1" | "on" | "true"));
+                    match key {
+                        Some("tray") => store.toggles.tray = on,
+                        Some("confirm_exit") => store.toggles.confirm_exit = on,
+                        Some("minimize_to_tray") => store.toggles.minimize_to_tray = on,
+                        Some("fullscreen_guard") => store.keys.fullscreen_guard = on,
+                        Some("file_hidden") => store.file.include_hidden = on,
+                        Some("file_appdata") => {}
+                        Some("content_search") => store.content_search = on,
+                        _ => {}
+                    }
+                }
+                Some("file_scope") => {
+                    if let Some(scope) = fields.next().filter(|s| !s.trim().is_empty())
+                        && !store.file.scopes.iter().any(|x| x == scope)
+                    {
+                        store.file.scopes.push(scope.to_string());
+                    }
+                }
+                Some("file_exclude") => {
+                    if let Some(pattern) = fields.next().filter(|s| !s.trim().is_empty())
+                        && !store.file.excludes.iter().any(|x| x == pattern)
+                    {
+                        store.file.excludes.push(pattern.to_string());
+                    }
+                }
+                Some("key") => {
+                    if let Some(name) = fields.next() {
+                        store.keys.set(name, fields.next().unwrap_or(""));
+                    }
+                }
+                Some("disabled") => {
+                    if let Some(id) = fields.next().filter(|s| !s.is_empty())
+                        && !store.disabled.iter().any(|x| x == id)
+                    {
+                        store.disabled.push(id.to_string());
+                    }
+                }
+                Some("tr_priority") => {
+                    let id = fields.next().filter(|s| !s.is_empty());
+                    let prio = fields.next().and_then(|s| s.parse::<i32>().ok());
+                    if let (Some(id), Some(prio)) = (id, prio) {
+                        if let Some((_, existing)) = store
+                            .translate
+                            .priorities
+                            .iter_mut()
+                            .find(|(existing_id, _)| existing_id == id)
+                        {
+                            *existing = prio;
+                        } else {
+                            store.translate.priorities.push((id.to_string(), prio));
+                        }
+                    }
+                }
+                Some("tr_disabled") => {
+                    if let Some(id) = fields.next().filter(|s| !s.is_empty())
+                        && !store.translate.disabled.iter().any(|x| x == id)
+                    {
+                        store.translate.disabled.push(id.to_string());
+                    }
+                }
+                Some("tr_notice") => {
+                    store.translate.notice_seen =
+                        matches!(fields.next(), Some("1" | "on" | "true"));
+                }
+                Some("tr_deepl_url") => {
+                    if let Some(url) = fields.next().map(str::trim).filter(|s| !s.is_empty()) {
+                        store.translate.deepl_url = url.to_string();
+                    }
+                }
+                Some("tr_openai_url") => {
+                    if let Some(url) = fields.next().map(str::trim).filter(|s| !s.is_empty()) {
+                        store.translate.openai_url = url.to_string();
+                    }
+                }
+                Some("tr_openai_model") => {
+                    if let Some(model) = fields.next().map(str::trim).filter(|s| !s.is_empty()) {
+                        store.translate.openai_model = model.to_string();
+                    }
+                }
+                _ => {}
+            }
+        }
+        store
+    }
+
+    fn render(&self) -> String {
+        let mut out = String::from("# rutools state v1\n");
+        for id in &self.favorites {
+            out.push_str("fav\t");
+            out.push_str(id);
+            out.push('\n');
+        }
+        for (id, ts) in &self.recent {
+            out.push_str(&format!("recent\t{id}\t{ts}\n"));
+        }
+        for (id, count, ts) in &self.usage {
+            out.push_str(&format!("use\t{id}\t{count}\t{ts}\n"));
+        }
+        if !self.theme.is_empty() {
+            out.push_str("theme\t");
+            out.push_str(&self.theme);
+            out.push('\n');
+        }
+        if !self.accent.is_empty() {
+            out.push_str("accent\t");
+            out.push_str(&self.accent);
+            out.push('\n');
+        }
+        out.push_str(&format!("font\t{}\n", self.font_scale));
+        self.keys.render(&mut out);
+        out.push_str(&format!(
+            "pref\ttray\t{}\npref\tconfirm_exit\t{}\npref\tminimize_to_tray\t{}\npref\tfullscreen_guard\t{}\n",
+            u8::from(self.toggles.tray),
+            u8::from(self.toggles.confirm_exit),
+            u8::from(self.toggles.minimize_to_tray),
+            u8::from(self.keys.fullscreen_guard),
+        ));
+        out.push_str(&format!(
+            "pref\tfile_hidden\t{}\n",
+            u8::from(self.file.include_hidden)
+        ));
+        out.push_str(&format!(
+            "pref\tcontent_search\t{}\n",
+            u8::from(self.content_search)
+        ));
+        for scope in &self.file.scopes {
+            let cleaned = scope.trim().replace(['\t', '\r', '\n'], "");
+            if !cleaned.is_empty() {
+                out.push_str(&format!("file_scope\t{cleaned}\n"));
+            }
+        }
+        for pattern in &self.file.excludes {
+            let cleaned = pattern.trim().replace(['\t', '\r', '\n'], "");
+            if !cleaned.is_empty() {
+                out.push_str(&format!("file_exclude\t{cleaned}\n"));
+            }
+        }
+        for id in &self.disabled {
+            out.push_str("disabled\t");
+            out.push_str(id);
+            out.push('\n');
+        }
+        for (id, prio) in &self.translate.priorities {
+            out.push_str(&format!("tr_priority\t{id}\t{prio}\n"));
+        }
+        for id in &self.translate.disabled {
+            out.push_str(&format!("tr_disabled\t{id}\n"));
+        }
+        if self.translate.notice_seen {
+            out.push_str("tr_notice\t1\n");
+        }
+        let deepl_url = self
+            .translate
+            .deepl_url
+            .trim()
+            .replace(['\t', '\r', '\n'], "");
+        if !deepl_url.is_empty() {
+            out.push_str(&format!("tr_deepl_url\t{deepl_url}\n"));
+        }
+        let openai_url = self
+            .translate
+            .openai_url
+            .trim()
+            .replace(['\t', '\r', '\n'], "");
+        if !openai_url.is_empty() {
+            out.push_str(&format!("tr_openai_url\t{openai_url}\n"));
+        }
+        let openai_model = self
+            .translate
+            .openai_model
+            .trim()
+            .replace(['\t', '\r', '\n'], "");
+        if !openai_model.is_empty() {
+            out.push_str(&format!("tr_openai_model\t{openai_model}\n"));
+        }
+        out
+    }
+
+    pub fn is_favorite(&self, id: &str) -> bool {
+        self.favorites.iter().any(|x| x == id)
+    }
+
+    pub fn toggle_favorite(&mut self, id: &str) {
+        if let Some(pos) = self.favorites.iter().position(|x| x == id) {
+            self.favorites.remove(pos);
+        } else {
+            self.favorites.push(id.to_string());
+        }
+        self.save();
+    }
+
+    /// 记录一次打开/启动：同一 id 只保留最新一条，新的排最前，最多 8 条。
+    pub fn record(&mut self, id: &str, now: u64) {
+        self.recent.retain(|(x, _)| x != id);
+        self.recent.insert(0, (id.to_string(), now));
+        self.recent.truncate(MAX_RECENT);
+        self.bump_usage(id, now);
+        self.save();
+    }
+
+    /// 累加一次使用：次数加一、刷新时间，并按最近使用排序截断。
+    pub fn bump_usage(&mut self, id: &str, now: u64) {
+        if let Some(entry) = self.usage.iter_mut().find(|(x, _, _)| x == id) {
+            entry.1 = entry.1.saturating_add(1).min(9999);
+            entry.2 = now;
+        } else {
+            self.usage.push((id.to_string(), 1, now));
+        }
+        self.usage.sort_by_key(|a| std::cmp::Reverse(a.2));
+        self.usage.truncate(MAX_USAGE);
+    }
+
+    /// 查询条目的使用次数与最近使用时间。
+    pub fn usage_of(&self, id: &str) -> (u32, u64) {
+        self.usage
+            .iter()
+            .find(|(x, _, _)| x == id)
+            .map(|(_, count, ts)| (*count, *ts))
+            .unwrap_or((0, 0))
+    }
+
+    /// 最近使用的条目 id（按 frecency 权重降序，最多 `limit` 条）。
+    pub fn recent_ids(&self, now: u64, limit: usize) -> Vec<String> {
+        let mut scored: Vec<(String, f32)> = self
+            .usage
+            .iter()
+            .map(|(id, count, ts)| (id.clone(), crate::search::frecency(*count, *ts, now)))
+            .collect();
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        scored.into_iter().take(limit).map(|(id, _)| id).collect()
+    }
+
+    /// 切换主题并立即写盘；id 不变时不重复写。
+    pub fn set_theme(&mut self, id: &str) {
+        if self.theme == id {
+            return;
+        }
+        self.theme = id.to_string();
+        self.save();
+    }
+
+    /// 切换主题色并立即写盘；`native` 或空 id 表示恢复主题原生配色。
+    pub fn set_accent(&mut self, id: &str) {
+        if self.accent == id {
+            return;
+        }
+        self.accent = id.to_string();
+        self.save();
+    }
+
+    /// 保存托盘、退出确认与最小化到托盘三个开关。
+    pub fn set_toggles(&mut self, toggles: Toggles) {
+        if self.toggles == toggles {
+            return;
+        }
+        self.toggles = toggles;
+        self.save();
+    }
+
+    /// 保存一个可配置快捷键；空值表示停用该项。
+    pub fn set_key(&mut self, name: &str, value: &str) {
+        let before = self.keys.clone();
+        self.keys.set(name, value);
+        if self.keys != before {
+            self.save();
+        }
+    }
+
+    /// 切换界面字号档位并立即写盘；越界按最后一档处理。
+    pub fn set_font_scale(&mut self, index: usize) {
+        let index = index.min(crate::theme::FONT_BANDS.len() - 1);
+        if self.font_scale == index {
+            return;
+        }
+        self.font_scale = index;
+        self.save();
+    }
+
+    pub fn set_fullscreen_guard(&mut self, on: bool) {
+        if self.keys.fullscreen_guard == on {
+            return;
+        }
+        self.keys.fullscreen_guard = on;
+        self.save();
+    }
+
+    /// 常用快捷键恢复默认：聚焦搜索 / 动作面板 / 打开设置。
+    pub fn reset_common_keys(&mut self) {
+        self.keys.reset_common();
+        self.save();
+    }
+
+    /// 所有快捷键恢复默认：含全局唤醒、呼出形态与免打扰。
+    pub fn reset_all_keys(&mut self) {
+        self.keys.reset_all();
+        self.save();
+    }
+
+    pub fn plugin_enabled(&self, id: &str) -> bool {
+        !self.disabled.iter().any(|x| x == id)
+    }
+
+    /// 启用或停用一个内置插件，并立即写盘。
+    pub fn set_plugin_enabled(&mut self, id: &str, enabled: bool) {
+        let was_enabled = self.plugin_enabled(id);
+        if was_enabled == enabled {
+            return;
+        }
+        if enabled {
+            self.disabled.retain(|x| x != id);
+        } else {
+            self.disabled.push(id.to_string());
+        }
+        self.save();
+    }
+
+    /// 保存文件搜索扫描设置；调用方负责提示用户重建索引。
+    pub fn set_file_settings(&mut self, settings: FileSettings) {
+        if self.file == settings {
+            return;
+        }
+        self.file = settings;
+        self.save();
+    }
+
+    pub fn set_content_search(&mut self, enabled: bool) {
+        if self.content_search == enabled {
+            return;
+        }
+        self.content_search = enabled;
+        self.save();
+    }
+
+    /// 保存翻译源设置并立即写盘。
+    pub fn set_translate_settings(&mut self, settings: TranslateSettings) {
+        if self.translate == settings {
+            return;
+        }
+        self.translate = settings;
+        self.save();
+    }
+
+    /// 更新首次使用提示已读状态并立即写盘。
+    pub fn set_translate_notice_seen(&mut self, seen: bool) {
+        if self.translate.notice_seen == seen {
+            return;
+        }
+        self.translate.notice_seen = seen;
+        self.save();
+    }
+
+    /// 清空收藏与最近使用；主题、主题色与开关保留。
+    pub fn clear_history(&mut self) {
+        self.favorites.clear();
+        self.recent.clear();
+        self.usage.clear();
+        self.save();
+    }
+
+    fn save(&self) {
+        let Some(path) = &self.path else { return };
+        if let Some(dir) = path.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        if let Err(e) = fs::write(path, self.render()) {
+            eprintln!("state save failed: {e}");
+        }
+    }
+}
+
+pub fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn state_path() -> Option<PathBuf> {
+    data_dir().map(|dir| dir.join("state.tsv"))
+}
+
+/// 本机数据目录：`%APPDATA%\rutools`。
+pub fn data_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("APPDATA")?;
+    Some(PathBuf::from(base).join("rutools"))
+}
+
+pub fn state_file() -> Option<PathBuf> {
+    state_path()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Store {
+        Store::parse(concat!(
+            "# rutools state v1\n",
+            "fav\tcalculator\n",
+            "fav\tnotepad\n",
+            "fav\tcalculator\n",
+            "fav\t\n",
+            "recent\tcmd\t1700000200\n",
+            "recent\tcalculator\t1700000100\n",
+            "recent\tcmd\t1700000000\n",
+            "theme\tglass\n",
+            "accent\tglacier\n",
+            "key\tsummon\talt-space\n",
+            "key\tsummon_mode\tworkbench\n",
+            "key\tfocus_search\talt-f\n",
+            "key\topen_settings\talt-,\n",
+            "key\tpalette\talt-p\n",
+            "pref\ttray\t0\n",
+            "pref\tconfirm_exit\t1\n",
+            "pref\tminimize_to_tray\t0\n",
+            "pref\tfullscreen_guard\t0\n",
+            "disabled\thosts\n",
+            "disabled\thosts\n",
+            "garbage\n",
+        ))
+    }
+
+    #[test]
+    fn parses_favorites_and_recent() {
+        let s = sample();
+        assert_eq!(s.favorites, vec!["calculator", "notepad"]);
+        assert!(s.is_favorite("calculator"));
+        assert!(!s.is_favorite("cmd"));
+        assert_eq!(s.theme, "glass");
+        assert_eq!(s.accent, "glacier");
+        assert_eq!(s.keys.summon, "alt-space");
+        assert_eq!(s.keys.summon_mode, SUMMON_WORKBENCH);
+        assert_eq!(s.keys.focus_search, "alt-f");
+        assert_eq!(s.keys.open_settings, "alt-,");
+        assert_eq!(s.keys.palette, "alt-p");
+        assert!(!s.keys.fullscreen_guard);
+        assert_eq!(
+            s.toggles,
+            Toggles {
+                tray: false,
+                confirm_exit: true,
+                minimize_to_tray: false
+            }
+        );
+        assert!(!s.plugin_enabled("hosts"));
+        assert!(s.plugin_enabled("calculator"));
+        assert_eq!(
+            s.recent,
+            vec![
+                ("cmd".to_string(), 1_700_000_200),
+                ("calculator".to_string(), 1_700_000_100)
+            ]
+        );
+    }
+
+    #[test]
+    fn render_round_trips() {
+        let s = sample();
+        let again = Store::parse(&s.render());
+        assert_eq!(again.favorites, s.favorites);
+        assert_eq!(again.recent, s.recent);
+        assert_eq!(again.theme, s.theme);
+        assert_eq!(again.accent, s.accent);
+        assert_eq!(again.font_scale, s.font_scale);
+        assert_eq!(again.toggles, s.toggles);
+        assert_eq!(again.keys, s.keys);
+        assert_eq!(again.disabled, s.disabled);
+    }
+
+    #[test]
+    fn keymap_defaults_and_empty_values() {
+        let defaults = Store::empty();
+        assert_eq!(defaults.keys.summon, DEFAULT_SUMMON);
+        assert_eq!(defaults.keys.summon_mode, SUMMON_PALETTE);
+        assert_eq!(defaults.keys.focus_search, DEFAULT_FOCUS_SEARCH);
+        assert_eq!(defaults.keys.open_settings, DEFAULT_OPEN_SETTINGS);
+        assert_eq!(defaults.keys.palette, DEFAULT_PALETTE);
+        assert!(defaults.keys.fullscreen_guard);
+
+        let parsed = Store::parse(concat!(
+            "key\tsummon\t\n",
+            "key\tsummon_mode\tworkbench\n",
+            "key\tfocus_search\talt-f\n",
+            "key\topen_settings\t\n",
+            "key\tpalette\talt-p\n",
+            "pref\tfullscreen_guard\t0\n",
+        ));
+        assert!(parsed.keys.summon.is_empty());
+        assert_eq!(parsed.keys.summon_mode, SUMMON_WORKBENCH);
+        assert_eq!(parsed.keys.focus_search, "alt-f");
+        assert!(parsed.keys.open_settings.is_empty());
+        assert_eq!(parsed.keys.palette, "alt-p");
+        assert!(!parsed.keys.fullscreen_guard);
+        let text = parsed.render();
+        assert!(text.contains("key\tsummon\t\n"));
+        assert!(text.contains("key\topen_settings\t\n"));
+        assert!(text.contains("pref\tfullscreen_guard\t0\n"));
+    }
+
+    #[test]
+    fn resetting_common_keys_keeps_global_and_mode() {
+        let mut s = Store::parse(concat!(
+            "key\tsummon\talt-space\n",
+            "key\tsummon_mode\tworkbench\n",
+            "key\tfocus_search\talt-f\n",
+            "key\topen_settings\talt-,\n",
+            "key\tpalette\talt-p\n",
+            "pref\tfullscreen_guard\t0\n",
+        ));
+        s.reset_common_keys();
+        assert_eq!(s.keys.summon, "alt-space");
+        assert_eq!(s.keys.summon_mode, SUMMON_WORKBENCH);
+        assert_eq!(s.keys.focus_search, DEFAULT_FOCUS_SEARCH);
+        assert_eq!(s.keys.open_settings, DEFAULT_OPEN_SETTINGS);
+        assert_eq!(s.keys.palette, DEFAULT_PALETTE);
+        assert!(!s.keys.fullscreen_guard);
+
+        s.reset_all_keys();
+        assert_eq!(s.keys, Keymap::default());
+        assert!(s.keys.fullscreen_guard);
+    }
+
+    #[test]
+    fn theme_is_persisted_when_changed() {
+        let mut s = Store::empty();
+        assert!(s.theme.is_empty());
+        s.set_theme("glass");
+        assert_eq!(s.theme, "glass");
+        let again = Store::parse(&s.render());
+        assert_eq!(again.theme, "glass");
+    }
+
+    #[test]
+    fn font_scale_defaults_and_persists() {
+        let mut s = Store::empty();
+        assert_eq!(s.font_scale, crate::theme::DEFAULT_FONT_SCALE);
+        assert!(s.render().contains("font\t0\n"));
+
+        s.set_font_scale(2);
+        assert_eq!(s.font_scale, 2);
+        assert!(s.render().contains("font\t2\n"));
+
+        // 越界按最后一档处理；坏值保持默认。
+        s.set_font_scale(9);
+        assert_eq!(s.font_scale, 2);
+        let parsed = Store::parse("font\t0\n");
+        assert_eq!(parsed.font_scale, 0);
+        assert_eq!(
+            Store::parse("font\tnope\n").font_scale,
+            crate::theme::DEFAULT_FONT_SCALE
+        );
+    }
+
+    #[test]
+    fn settings_default_to_tray_and_no_overrides() {
+        let s = Store::empty();
+        assert!(s.accent.is_empty());
+        assert!(s.disabled.is_empty());
+        assert_eq!(
+            s.toggles,
+            Toggles {
+                tray: true,
+                confirm_exit: false,
+                minimize_to_tray: true
+            }
+        );
+    }
+
+    #[test]
+    fn accent_toggles_and_plugins_are_persisted() {
+        let mut s = Store::empty();
+        s.set_accent("ember");
+        s.set_toggles(Toggles {
+            tray: false,
+            confirm_exit: true,
+            minimize_to_tray: false,
+        });
+        s.set_plugin_enabled("calculator", false);
+        assert!(!s.plugin_enabled("calculator"));
+        s.set_plugin_enabled("calculator", false);
+        assert_eq!(s.disabled, vec!["calculator"]);
+        s.set_plugin_enabled("calculator", true);
+        assert!(s.plugin_enabled("calculator"));
+
+        let again = Store::parse(&s.render());
+        assert_eq!(again.accent, "ember");
+        assert!(!again.toggles.tray);
+        assert!(again.toggles.confirm_exit);
+        assert!(!again.toggles.minimize_to_tray);
+        assert!(again.disabled.is_empty());
+    }
+
+    #[test]
+    fn clearing_history_keeps_settings() {
+        let mut s = sample();
+        s.clear_history();
+        assert!(s.favorites.is_empty());
+        assert!(s.recent.is_empty());
+        assert_eq!(s.theme, "glass");
+        assert_eq!(s.accent, "glacier");
+        assert_eq!(s.disabled, vec!["hosts"]);
+    }
+
+    #[test]
+    fn toggle_favorite_is_stable() {
+        let mut s = Store::empty();
+        s.toggle_favorite("notepad");
+        s.toggle_favorite("calculator");
+        assert_eq!(s.favorites, vec!["notepad", "calculator"]);
+        s.toggle_favorite("notepad");
+        assert_eq!(s.favorites, vec!["calculator"]);
+        assert!(!s.is_favorite("notepad"));
+    }
+
+    #[test]
+    fn record_dedupes_and_caps() {
+        let mut s = Store::empty();
+        for i in 0..10 {
+            s.record(&format!("item-{i}"), i as u64);
+        }
+        assert_eq!(s.recent.len(), MAX_RECENT);
+        assert_eq!(s.recent[0], ("item-9".to_string(), 9));
+        s.record("item-2", 100);
+        assert_eq!(s.recent.len(), MAX_RECENT);
+        assert_eq!(s.recent[0], ("item-2".to_string(), 100));
+        assert_eq!(s.recent.iter().filter(|(id, _)| id == "item-2").count(), 1);
+    }
+
+    #[test]
+    fn file_settings_round_trip() {
+        let text = concat!(
+            "pref\tfile_hidden\t1\n",
+            "pref\tfile_appdata\t1\n",
+            "pref\tcontent_search\t1\n",
+            "file_scope\tC:\\\\\n",
+            "file_scope\tD:\\\\\n",
+            "file_scope\tC:\\\\\n",
+            "file_exclude\t*.tmp\n",
+            "file_exclude\tnode_modules\n",
+        );
+        let mut s = Store::parse(text);
+        assert!(s.file.include_hidden);
+        assert!(s.content_search);
+        assert_eq!(s.file.scopes, vec!["C:\\\\", "D:\\\\"]);
+        assert_eq!(s.file.excludes, vec!["*.tmp", "node_modules"]);
+        let again = Store::parse(&s.render());
+        assert_eq!(again.file, s.file);
+
+        // 序列化必须清洗制表符和换行，防止破坏 state.tsv 结构。
+        s.file.scopes.push("D:\\资料\t坏\n行".to_string());
+        s.file.excludes.push("*.bak\r\n\t".to_string());
+        let rendered = s.render();
+        assert!(!rendered.contains("坏\n行"));
+        let reparsed = Store::parse(&rendered);
+        assert!(reparsed.file.scopes.iter().any(|x| x == "D:\\资料坏行"));
+        assert!(reparsed.file.excludes.iter().any(|x| x == "*.bak"));
+    }
+
+    #[test]
+    fn translate_settings_round_trip() {
+        let text = concat!(
+            "tr_priority\tedge-web\t80\n",
+            "tr_priority\tgoogle-web\t120\n",
+            "tr_priority\tedge-web\t95\n",
+            "tr_priority\tbad\tnot-a-num\n",
+            "tr_disabled\tmymemory\n",
+            "tr_disabled\tmymemory\n",
+            "tr_notice\t1\n",
+            "tr_deepl_url\thttps://api.deepl.com/v2/translate\n",
+            "tr_openai_url\thttps://api.deepseek.com/v1\n",
+            "tr_openai_model\tdeepseek-chat\n",
+        );
+        let s = Store::parse(text);
+        assert_eq!(
+            s.translate.priorities,
+            vec![
+                ("edge-web".to_string(), 95),
+                ("google-web".to_string(), 120)
+            ]
+        );
+        assert_eq!(s.translate.disabled, vec!["mymemory".to_string()]);
+        assert!(s.translate.notice_seen);
+        assert_eq!(s.translate.deepl_url, "https://api.deepl.com/v2/translate");
+        assert_eq!(s.translate.openai_url, "https://api.deepseek.com/v1");
+        assert_eq!(s.translate.openai_model, "deepseek-chat");
+
+        let rendered = s.render();
+        let again = Store::parse(&rendered);
+        assert_eq!(again.translate, s.translate);
+        assert!(!rendered.contains("DeepL-Auth-Key"));
+        assert!(!rendered.contains("tr_key"));
+    }
+}

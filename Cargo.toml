@@ -1,0 +1,52 @@
+[package]
+name = "rutools"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace]
+
+[dependencies]
+aes = "0.8"
+astro-float = { version = "0.9.6", default-features = false, features = ["std"] }
+bcrypt = "0.17"
+bip39 = "2"
+cbc = "0.1"
+chrono = "0.4"
+cpui = "0.4.0"
+cpui-desktop = "0.4.0"
+des = "0.8"
+hmac = "0.12"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "ico"] }
+md-5 = "0.10"
+nokhwa = { version = "0.10", default-features = false, features = ["input-native"] }
+phonenumber = "0.3"
+pinyin = { version = "0.10", default-features = false, features = ["plain"] }
+pulldown-cmark = "0.12"
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
+quick-xml = "0.37"
+rand = "0.8"
+rc4 = "0.1"
+regex = "1"
+ripemd = "0.1"
+rsa = { version = "0.9", features = ["pem"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha1 = "0.10"
+sha2 = "0.10"
+sha3 = "0.10"
+similar = "2"
+toml = "0.8"
+ulid = "1"
+unicode-normalization = "0.1"
+ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default", "gzip"] }
+url = "2"
+uuid = { version = "1", features = ["v1", "v3", "v4", "v5"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+strip = true
+panic = "abort"

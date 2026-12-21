@@ -1,0 +1,153 @@
+//! 开机自动启动：在当前用户的 Run 启动项里登记 rutools。
+//!
+//! 只写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，不需要管理员权限；
+//! 关闭时删除同名值。读取失败或值不存在都按“未启用”处理。
+
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const VALUE_NAME: &str = "rutools";
+
+/// `HKEY_CURRENT_USER` 在 64 位下是符号扩展后的预定义句柄。
+const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+const KEY_QUERY_VALUE: u32 = 0x0001;
+const KEY_SET_VALUE: u32 = 0x0002;
+const REG_SZ: u32 = 1;
+const ERROR_SUCCESS: i32 = 0;
+const ERROR_FILE_NOT_FOUND: i32 = 2;
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn RegOpenKeyExW(
+        hkey: isize,
+        sub_key: *const u16,
+        options: u32,
+        sam: u32,
+        result: *mut isize,
+    ) -> i32;
+    fn RegQueryValueExW(
+        hkey: isize,
+        value_name: *const u16,
+        reserved: *mut u32,
+        value_type: *mut u32,
+        data: *mut u8,
+        data_size: *mut u32,
+    ) -> i32;
+    fn RegSetValueExW(
+        hkey: isize,
+        value_name: *const u16,
+        reserved: u32,
+        value_type: u32,
+        data: *const u8,
+        data_size: u32,
+    ) -> i32;
+    fn RegDeleteValueW(hkey: isize, value_name: *const u16) -> i32;
+    fn RegCloseKey(hkey: isize) -> i32;
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 当前是否已经登记了开机启动。
+pub fn enabled() -> bool {
+    unsafe {
+        let key_path = wide(RUN_KEY);
+        let mut key = 0isize;
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            key_path.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut key,
+        ) != ERROR_SUCCESS
+        {
+            return false;
+        }
+        let name = wide(VALUE_NAME);
+        let mut size = 0u32;
+        let found = RegQueryValueExW(
+            key,
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut size,
+        ) == ERROR_SUCCESS
+            && size > 0;
+        RegCloseKey(key);
+        found
+    }
+}
+
+/// 打开或关闭开机启动；失败时返回可直接展示的中文原因。
+pub fn set(on: bool) -> Result<(), String> {
+    unsafe {
+        let key_path = wide(RUN_KEY);
+        let mut key = 0isize;
+        let rc = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            key_path.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut key,
+        );
+        if rc != ERROR_SUCCESS {
+            return Err(format!("无法打开启动项注册表（错误码 {rc}）"));
+        }
+        let name = wide(VALUE_NAME);
+        let rc = if on {
+            let Some(command) = command_line() else {
+                RegCloseKey(key);
+                return Err("无法取得当前程序路径".to_string());
+            };
+            let data: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
+            RegSetValueExW(
+                key,
+                name.as_ptr(),
+                0,
+                REG_SZ,
+                data.as_ptr().cast(),
+                (data.len() * 2) as u32,
+            )
+        } else {
+            RegDeleteValueW(key, name.as_ptr())
+        };
+        RegCloseKey(key);
+        if rc == ERROR_SUCCESS || (!on && rc == ERROR_FILE_NOT_FOUND) {
+            Ok(())
+        } else {
+            Err(format!("写入启动项失败（错误码 {rc}）"))
+        }
+    }
+}
+
+/// 写进注册表的命令行：带引号的 exe 绝对路径。
+pub fn command_line() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    Some(quote(&exe.to_string_lossy()))
+}
+
+fn quote(path: &str) -> String {
+    format!("\"{path}\"")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_is_quoted() {
+        assert_eq!(
+            quote(r"C:\Program Files\rutools.exe"),
+            r#""C:\Program Files\rutools.exe""#
+        );
+    }
+
+    #[test]
+    fn current_command_has_quotes() {
+        if let Some(command) = command_line() {
+            assert!(command.starts_with('\"'));
+            assert!(command.ends_with('\"'));
+            assert!(command.len() > 2);
+        }
+    }
+}
