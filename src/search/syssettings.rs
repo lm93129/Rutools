@@ -8,10 +8,12 @@ use crate::search::{self, Pinyin};
 /// 一个设置页。
 pub struct SettingItem {
     pub title: &'static str,
-    pub english: &'static str,
+    title_lower: String,
+    english_lower: String,
     pub uri: &'static str,
+    uri_lower: String,
     pub category: &'static str,
-    pub keywords: &'static str,
+    keywords_lower: String,
     pinyin: Option<Pinyin>,
 }
 
@@ -26,10 +28,12 @@ impl SettingsIndex {
             .iter()
             .map(|(title, english, uri, category, keywords)| SettingItem {
                 title,
-                english,
+                title_lower: title.to_lowercase(),
+                english_lower: english.to_lowercase(),
                 uri,
+                uri_lower: uri.to_lowercase(),
                 category,
-                keywords,
+                keywords_lower: keywords.to_lowercase(),
                 pinyin: search::pinyin_of(title),
             })
             .collect();
@@ -44,12 +48,12 @@ impl SettingsIndex {
         let mut out = Vec::new();
         for (index, item) in self.items.iter().enumerate() {
             let fields = [
-                (item.title, item.pinyin.as_ref(), 100),
-                (item.english, None, 80),
-                (item.keywords, None, 75),
-                (item.uri, None, 30),
+                (item.title_lower.as_str(), item.pinyin.as_ref(), 100),
+                (item.english_lower.as_str(), None, 80),
+                (item.keywords_lower.as_str(), None, 75),
+                (item.uri_lower.as_str(), None, 30),
             ];
-            if let Some(score) = search::best_score(query, &fields) {
+            if let Some(score) = search::best_score_lower(query, &fields) {
                 out.push((index, score));
             }
         }

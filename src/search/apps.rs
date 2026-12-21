@@ -31,6 +31,7 @@ pub enum Target {
 #[derive(Clone, Debug)]
 pub struct App {
     pub name: String,
+    pub name_lower: String,
     pub target: Target,
     pub pinyin: Option<Pinyin>,
     /// 来源，用于结果副标题。
@@ -43,9 +44,11 @@ pub struct App {
 
 impl App {
     fn new(name: String, target: Target, source: &'static str) -> Self {
+        let name_lower = name.to_lowercase();
         let pinyin = search::pinyin_of(&name);
         Self {
             name,
+            name_lower,
             target,
             pinyin,
             source,
@@ -113,7 +116,7 @@ impl AppIndex {
                 self.apps.push(app);
             }
         }
-        self.apps.sort_by_key(|a| a.name.to_lowercase());
+        self.apps.sort_by(|a, b| a.name_lower.cmp(&b.name_lower));
     }
 
     fn spawn_refresh(&mut self) {

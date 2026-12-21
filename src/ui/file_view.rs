@@ -133,7 +133,8 @@ impl State {
         } else {
             format!("~{syntax_text}")
         };
-        let hits = self.cached_search(
+        let composing = !ui.input().preedit.is_empty();
+        let (hits, file_pending) = self.cached_search(
             2,
             &raw,
             launcher::SearchOptions::PALETTE
@@ -155,53 +156,56 @@ impl State {
 
         let mut activate: Option<(Hit, ActionKind)> = None;
         let extend = ui.input().shift;
-        if ui.take_key(Key::Down) && n > 0 {
-            let before = self.file_view_selected;
-            self.file_view_selected = if extend {
-                (before + 1).min(n - 1)
-            } else {
-                (before + 1) % n
-            };
-            if extend {
-                if self.file_selection.is_empty() {
-                    self.file_anchor = before;
+        if !composing {
+            if ui.take_key(Key::Down) && n > 0 {
+                let before = self.file_view_selected;
+                self.file_view_selected = if extend {
+                    (before + 1).min(n - 1)
+                } else {
+                    (before + 1) % n
+                };
+                if extend {
+                    if self.file_selection.is_empty() {
+                        self.file_anchor = before;
+                    }
+                    let anchor = self.file_anchor;
+                    self.select_file_range(&hits, anchor, self.file_view_selected);
+                } else {
+                    self.file_selection.clear();
+                    self.file_anchor = self.file_view_selected;
                 }
-                let anchor = self.file_anchor;
-                self.select_file_range(&hits, anchor, self.file_view_selected);
-            } else {
-                self.file_selection.clear();
-                self.file_anchor = self.file_view_selected;
             }
-        }
-        if ui.take_key(Key::Up) && n > 0 {
-            let before = self.file_view_selected;
-            self.file_view_selected = if extend {
-                before.saturating_sub(1)
-            } else {
-                (before + n - 1) % n
-            };
-            if extend {
-                if self.file_selection.is_empty() {
-                    self.file_anchor = before;
+            if ui.take_key(Key::Up) && n > 0 {
+                let before = self.file_view_selected;
+                self.file_view_selected = if extend {
+                    before.saturating_sub(1)
+                } else {
+                    (before + n - 1) % n
+                };
+                if extend {
+                    if self.file_selection.is_empty() {
+                        self.file_anchor = before;
+                    }
+                    let anchor = self.file_anchor;
+                    self.select_file_range(&hits, anchor, self.file_view_selected);
+                } else {
+                    self.file_selection.clear();
+                    self.file_anchor = self.file_view_selected;
                 }
-                let anchor = self.file_anchor;
-                self.select_file_range(&hits, anchor, self.file_view_selected);
-            } else {
-                self.file_selection.clear();
-                self.file_anchor = self.file_view_selected;
             }
-        }
-        if ui.take_key(Key::Tab) {
-            let backwards = ui.input().shift;
-            self.cycle_file_kind(backwards);
-            self.file_view_selected = 0;
-            ui.request_repaint();
-        }
-        if (ui.take_key(Key::Enter) || submitted)
-            && n > 0
-            && let Some(hit) = hits.get(self.file_view_selected).cloned()
-        {
-            activate = Some((hit, ActionKind::Open));
+            if ui.take_key(Key::Tab) {
+                let backwards = ui.input().shift;
+                self.cycle_file_kind(backwards);
+                self.file_view_selected = 0;
+                ui.request_repaint();
+            }
+            if (ui.take_key(Key::Enter) || submitted)
+                && n > 0
+                && !file_pending
+                && let Some(hit) = hits.get(self.file_view_selected).cloned()
+            {
+                activate = Some((hit, ActionKind::Open));
+            }
         }
         let copy_files_shortcut = Shortcut::parse("ctrl-shift-c")
             .is_some_and(|s| ui.shortcut_pressed(s))
@@ -223,7 +227,8 @@ impl State {
             .items_center()
             .justify_between()
             .children(|ui| {
-                ui.text(format!("{n} 个文件 · {:.1} ms", self.query_ms))
+                let searching = if file_pending { " · 搜索中…" } else { "" };
+                ui.text(format!("{n} 个文件 · {:.1} ms{searching}", self.query_ms))
                     .text_size(font_px(10.0))
                     .text_color(t.muted);
                 ui.text(format!("已选 {} 个", self.file_selection.len()))
@@ -249,12 +254,21 @@ impl State {
                 t.radius,
             )
             .children(|ui| {
-                ui.text("没有找到匹配的文件")
-                    .text_size(font_px(12.0))
-                    .text_color(t.text);
-                ui.text("试试更短的关键词，或检查搜索语法：*.pdf / size:>10M / modified:today / in:下载")
-                    .text_size(font_px(9.0))
-                    .text_color(t.muted);
+                if file_pending {
+                    ui.text("正在搜索文件…")
+                        .text_size(font_px(12.0))
+                        .text_color(t.text);
+                    ui.text("正在检索本地文件索引…")
+                        .text_size(font_px(9.0))
+                        .text_color(t.muted);
+                } else {
+                    ui.text("没有找到匹配的文件")
+                        .text_size(font_px(12.0))
+                        .text_color(t.text);
+                    ui.text("试试更短的关键词，或检查搜索语法：*.pdf / size:>10M / modified:today / in:下载")
+                        .text_size(font_px(9.0))
+                        .text_color(t.muted);
+                }
             });
         } else {
             ui.row().w_fill().h_fill().gap(10).children(|ui| {

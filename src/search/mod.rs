@@ -156,7 +156,7 @@ pub fn pinyin_of(text: &str) -> Option<Pinyin> {
     Some(Pinyin { full, initials })
 }
 
-/// 在一组字段里取最高分。
+/// 在一组字段里取最高分（自动跳过纯 ASCII 小写字段的分配）。
 pub fn best_score(query: &str, fields: &[(&str, Option<&Pinyin>, i32)]) -> Option<i32> {
     if query.is_empty() {
         return Some(0);
@@ -166,13 +166,53 @@ pub fn best_score(query: &str, fields: &[(&str, Option<&Pinyin>, i32)]) -> Optio
         if text.is_empty() {
             continue;
         }
-        let lower = text.to_lowercase();
-        if let Some(score) = score_field(query, &lower, *pin) {
+        let owned;
+        let lower = if text.is_ascii() && !text.bytes().any(|b| b.is_ascii_uppercase()) {
+            *text
+        } else {
+            owned = text.to_lowercase();
+            owned.as_str()
+        };
+        if let Some(score) = score_field(query, lower, *pin) {
             let score = score * weight / 100;
             best = Some(best.map_or(score, |b: i32| b.max(score)));
         }
     }
     best
+}
+
+/// 在一组已转小写的字段里取最高分（零额外堆分配）。
+pub fn best_score_lower(query: &str, fields: &[(&str, Option<&Pinyin>, i32)]) -> Option<i32> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let mut best: Option<i32> = None;
+    for (text_lower, pin, weight) in fields {
+        if text_lower.is_empty() {
+            continue;
+        }
+        if let Some(score) = score_field(query, text_lower, *pin) {
+            let score = score * weight / 100;
+            best = Some(best.map_or(score, |b: i32| b.max(score)));
+        }
+    }
+    best
+}
+
+/// 专供拼音索引匹配（`pin.full` 与 `pin.initials` 均为纯 ASCII 小写，零堆分配）。
+pub fn score_pinyin(query: &str, pin: &Pinyin) -> Option<i32> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    if pin.full == query {
+        Some(940)
+    } else if pin.full.starts_with(query) {
+        Some(900 - (pin.full.len() as i32 - query.len() as i32).max(0))
+    } else if pin.initials == query || pin.initials.starts_with(query) {
+        Some(870)
+    } else {
+        subsequence(query, &pin.full).map(|score| score - 40)
+    }
 }
 
 /// 单字段打分：精确 > 前缀 > 词首 > 子串 > 子序列，拼音按一档略低处理。
@@ -181,39 +221,32 @@ pub fn score_field(query: &str, text_lower: &str, pin: Option<&Pinyin>) -> Optio
         return Some(0);
     }
     let mut best: Option<i32> = None;
-    let mut consider = |score: i32| {
-        best = Some(best.map_or(score, |b: i32| b.max(score)));
-    };
     if let Some(pos) = text_lower.find(query) {
-        if pos == 0 && text_lower.len() == query.len() {
-            consider(1200);
+        let score = if pos == 0 && text_lower.len() == query.len() {
+            1200
         } else if pos == 0 {
-            consider(
-                1000 - (text_lower.chars().count() as i32 - query.chars().count() as i32).max(0),
-            );
+            1000 - (text_lower.chars().count() as i32 - query.chars().count() as i32).max(0)
         } else if is_boundary(text_lower, pos) {
-            consider(880 - pos as i32 / 2);
+            880 - (pos as i32 / 2).min(400)
         } else {
-            consider(700 - pos as i32);
-        }
+            700 - (pos as i32).min(500)
+        };
+        best = Some(score);
     }
-    if let Some(score) = subsequence(query, text_lower) {
+    if best.is_none()
+        && text_lower.len() <= 512
+        && let Some(score) = subsequence(query, text_lower)
+    {
         // 子序列只作为兜底：得分太低说明字符是散落在长句里的，会带来噪音（例如
         // github 匹配到 regedit registry zhucebiao）。
         if score >= 45 {
-            consider(score);
+            best = Some(score);
         }
     }
-    if let Some(pin) = pin {
-        if pin.full == query {
-            consider(940);
-        } else if pin.full.starts_with(query) {
-            consider(900 - (pin.full.chars().count() as i32 - query.chars().count() as i32).max(0));
-        } else if pin.initials == query || pin.initials.starts_with(query) && !query.is_empty() {
-            consider(870);
-        } else if let Some(score) = subsequence(query, &pin.full) {
-            consider(score - 40);
-        }
+    if let Some(pin) = pin
+        && let Some(score) = score_pinyin(query, pin)
+    {
+        best = Some(best.map_or(score, |b: i32| b.max(score)));
     }
     best
 }
@@ -224,36 +257,106 @@ fn is_boundary(text: &str, byte_pos: usize) -> bool {
         return true;
     }
     let prev = text[..byte_pos].chars().next_back().unwrap_or(' ');
-    prev.is_whitespace() || matches!(prev, '-' | '_' | '.' | '/' | '\\' | '(' | '[' | '·')
+    is_boundary_char(prev)
 }
 
-/// 子序列匹配（简化的 fzf 打分）：连续命中、词边界命中加分，跳字扣分。
+#[inline]
+fn is_boundary_char(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '-' | '_' | '.' | '/' | '\\' | '(' | '[' | '·')
+}
+
+#[inline]
+fn is_boundary_byte(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'-' | b'_' | b'.' | b'/' | b'\\' | b'(' | b'[')
+}
+
+/// 子序列匹配（零堆分配，简化的 fzf 打分）：连续命中、词边界命中加分，跳字扣分。
 fn subsequence(query: &str, text: &str) -> Option<i32> {
-    let q: Vec<char> = query.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+    if query.is_empty() || text.len() < query.len() {
+        return None;
+    }
+    if query.is_ascii() && text.is_ascii() {
+        return subsequence_ascii(query.as_bytes(), text.as_bytes());
+    }
+    let mut t_iter = text.chars();
+    let mut idx = 0usize;
+    let mut prev_char: Option<char> = None;
+    let mut last: Option<usize> = None;
+    let mut first_checked = false;
+    let mut q_len = 0usize;
+    let mut score = 0i32;
+
+    for qc in query.chars() {
+        q_len += 1;
+        let mut found = None;
+        for tc in t_iter.by_ref() {
+            let cur_idx = idx;
+            let cur_prev = prev_char;
+            idx += 1;
+            prev_char = Some(tc);
+            if tc == qc {
+                found = Some((cur_idx, cur_prev));
+                break;
+            }
+        }
+        let (hit_idx, hit_prev) = found?;
+        let at_boundary = hit_idx == 0 || hit_prev.is_none_or(is_boundary_char);
+        if !first_checked {
+            // 首个命中必须落在词边界上，否则就是字符散落在单词内部的噪音。
+            if !at_boundary {
+                return None;
+            }
+            first_checked = true;
+        }
+        let mut add = 10;
+        if at_boundary {
+            add += 25;
+        }
+        if let Some(prev) = last {
+            if hit_idx == prev + 1 {
+                add += 20;
+            } else {
+                add -= ((hit_idx - prev - 1) as i32 * 2).min(20);
+            }
+        }
+        score += add;
+        last = Some(hit_idx);
+    }
+    let total_t_len = idx + t_iter.count();
+    // 命中越早越短越好。
+    score -= (total_t_len.saturating_sub(q_len)) as i32 / 2;
+    Some(score.max(1))
+}
+
+#[inline]
+fn subsequence_ascii(q: &[u8], t: &[u8]) -> Option<i32> {
     if q.is_empty() || t.len() < q.len() {
         return None;
     }
     let mut pos = 0usize;
     let mut score = 0i32;
     let mut last: Option<usize> = None;
-    let mut first: Option<usize> = None;
-    for qc in &q {
+    let mut first_checked = false;
+    for &qb in q {
         let mut found = None;
         let mut idx = pos;
         while idx < t.len() {
-            if t[idx] == *qc {
+            if t[idx] == qb {
                 found = Some(idx);
                 break;
             }
             idx += 1;
         }
         let idx = found?;
-        if first.is_none() {
-            first = Some(idx);
+        let at_boundary = idx == 0 || is_boundary_byte(t[idx - 1]);
+        if !first_checked {
+            if !at_boundary {
+                return None;
+            }
+            first_checked = true;
         }
         let mut add = 10;
-        if idx == 0 || is_boundary(text, char_byte_pos(&t, idx)) {
+        if at_boundary {
             add += 25;
         }
         if let Some(prev) = last {
@@ -267,22 +370,8 @@ fn subsequence(query: &str, text: &str) -> Option<i32> {
         pos = idx + 1;
         last = Some(idx);
     }
-    // 首个命中必须落在词边界上，否则就是字符散落在单词内部的噪音。
-    if let Some(first) = first
-        && first != 0
-        && !is_boundary(text, char_byte_pos(&t, first))
-    {
-        return None;
-    }
-    // 命中越早越短越好。
     score -= (t.len() - q.len()) as i32 / 2;
-    score = score.max(1);
-    Some(score)
-}
-
-/// 第 `idx` 个字符在 `chars` 里对应的字节位置。
-fn char_byte_pos(chars: &[char], idx: usize) -> usize {
-    chars[..idx].iter().map(|c| c.len_utf8()).sum()
+    Some(score.max(1))
 }
 
 /// frecency：使用次数取对数，再按 7 天半衰期做时间衰减。
@@ -365,6 +454,36 @@ mod tests {
     fn fuzzy_subsequence() {
         assert!(score_field("cpl", "control panel", None).is_some());
         assert!(score_field("zzz", "control panel", None).is_none());
+        // 非 ASCII UTF-8 子序列路径：首命中在词边界上应命中，不在边界上应返回 None。
+        assert!(subsequence("报汇总", "报告-汇总").is_some());
+        assert!(subsequence("告总", "报告-汇总").is_none());
+        assert_eq!(subsequence("ab", "a·b"), Some(68));
+    }
+
+    #[test]
+    fn score_pinyin_and_best_score_lower_match_expected() {
+        let pin = pinyin_of("控制面板").unwrap();
+        assert_eq!(score_pinyin("kongzhimianban", &pin), Some(940));
+        assert_eq!(score_pinyin("kzmb", &pin), Some(870));
+        assert_eq!(score_pinyin("kongzhi", &pin), Some(893));
+        assert!(score_pinyin("kmb", &pin).is_some());
+        assert!(score_pinyin("xyz", &pin).is_none());
+
+        let fields = [("控制面板", Some(&pin), 100), ("control panel", None, 80)];
+        assert_eq!(best_score_lower("kzmb", &fields), Some(870));
+        assert_eq!(best_score_lower("control", &fields), Some(795));
+    }
+
+    #[test]
+    fn long_text_score_field_is_clamped_positive() {
+        let long = format!("{}needle", "a".repeat(2000));
+        let score = score_field("needle", &long, None).unwrap();
+        assert_eq!(score, 200);
+        let boundary_long = format!("{} needle", "a".repeat(2000));
+        let bscore = score_field("needle", &boundary_long, None).unwrap();
+        assert_eq!(bscore, 480);
+        // 超长文本未 find 命中时不跑子序列兜底。
+        assert!(score_field("aneed", &boundary_long, None).is_none());
     }
 
     #[test]

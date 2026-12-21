@@ -4,6 +4,7 @@
 //! 主线程每帧 `poll()` 一次，把共享列表同步到本地并落盘。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -34,42 +35,31 @@ pub struct Entry {
     pub at: u64,
     pub hash: u64,
     pub payload: Payload,
+    search_lower: String,
+    preview_text: String,
 }
 
 impl Entry {
-    /// 参与搜索的文本。
-    pub fn search_text(&self) -> String {
-        match &self.payload {
-            Payload::Text(text) => text.clone(),
-            Payload::Files(files) => files
-                .iter()
-                .map(|p| p.to_string_lossy().to_string())
-                .collect::<Vec<_>>()
-                .join("\n"),
-            Payload::Image { width, height, .. } => format!("图片 {width}×{height}"),
+    fn new(at: u64, hash: u64, payload: Payload) -> Self {
+        let search_lower = compute_search_text(&payload).to_lowercase();
+        let preview_text = compute_preview(&payload);
+        Self {
+            at,
+            hash,
+            payload,
+            search_lower,
+            preview_text,
         }
+    }
+
+    /// 参与搜索的小写文本（零堆分配借用）。
+    pub fn search_lower(&self) -> &str {
+        &self.search_lower
     }
 
     /// 列表里显示的单行预览。
     pub fn preview(&self) -> String {
-        match &self.payload {
-            Payload::Text(text) => {
-                let line = text.split('\n').next().unwrap_or("").trim();
-                let mut out: String = line.chars().take(120).collect();
-                if out.is_empty() {
-                    out = text.chars().take(120).collect();
-                }
-                out
-            }
-            Payload::Files(files) => {
-                if files.len() == 1 {
-                    files[0].to_string_lossy().to_string()
-                } else {
-                    format!("{} 个文件", files.len())
-                }
-            }
-            Payload::Image { width, height, .. } => format!("图片 {width}×{height}"),
-        }
+        self.preview_text.clone()
     }
 
     /// 类型标签。
@@ -100,8 +90,42 @@ pub struct Clipboard {
     image_dir: PathBuf,
 }
 
+fn compute_search_text(payload: &Payload) -> String {
+    match payload {
+        Payload::Text(text) => text.clone(),
+        Payload::Files(files) => files
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Payload::Image { width, height, .. } => format!("图片 {width}×{height}"),
+    }
+}
+
+fn compute_preview(payload: &Payload) -> String {
+    match payload {
+        Payload::Text(text) => {
+            let line = text.split('\n').next().unwrap_or("").trim();
+            let mut out: String = line.chars().take(120).collect();
+            if out.is_empty() {
+                out = text.chars().take(120).collect();
+            }
+            out
+        }
+        Payload::Files(files) => {
+            if files.len() == 1 {
+                files[0].to_string_lossy().to_string()
+            } else {
+                format!("{} 个文件", files.len())
+            }
+        }
+        Payload::Image { width, height, .. } => format!("图片 {width}×{height}"),
+    }
+}
+
 static SHARED: OnceLock<Arc<Mutex<Vec<Entry>>>> = OnceLock::new();
 static NOTIFY: OnceLock<Mutex<Sender<()>>> = OnceLock::new();
+static DIRTY: AtomicBool = AtomicBool::new(false);
 
 impl Clipboard {
     /// 读取磁盘历史并启动监听线程。
@@ -122,6 +146,7 @@ impl Clipboard {
             list.retain(|e| e.hash != entry.hash);
             list.insert(0, entry);
             list.truncate(MAX_ENTRIES);
+            DIRTY.store(true, Ordering::Release);
         }
         let image_dir_thread = image_dir.clone();
         std::thread::spawn(move || listen(image_dir_thread));
@@ -134,9 +159,12 @@ impl Clipboard {
         }
     }
 
-    /// 每帧调用；共享列表变了就同步并落盘，返回是否变化。
+    /// 每帧调用；无变动时跳过加锁，共享列表变了就同步并落盘。
     pub fn poll(&mut self) -> bool {
-        let _ = self.notify.try_recv();
+        if !DIRTY.swap(false, Ordering::Acquire) {
+            return false;
+        }
+        while self.notify.try_recv().is_ok() {}
         let Ok(shared) = self.shared.lock() else {
             return false;
         };
@@ -313,7 +341,7 @@ fn load(path: &Path) -> Vec<Entry> {
             }
             _ => continue,
         };
-        out.push(Entry { at, hash, payload });
+        out.push(Entry::new(at, hash, payload));
     }
     out.truncate(MAX_ENTRIES);
     out
@@ -337,11 +365,11 @@ fn capture(image_dir: &Path) -> Option<Entry> {
             .map(|p| p.to_string_lossy().to_string())
             .collect::<Vec<_>>()
             .join("\n");
-        return Some(Entry {
-            at: now_secs(),
-            hash: fnv(joined.as_bytes()),
-            payload: Payload::Files(files),
-        });
+        return Some(Entry::new(
+            now_secs(),
+            fnv(joined.as_bytes()),
+            Payload::Files(files),
+        ));
     }
     if let Some(bytes) = platform::clipboard_dib()
         && let Some((width, height)) = platform::clipboard_image_size()
@@ -352,26 +380,26 @@ fn capture(image_dir: &Path) -> Option<Entry> {
         if !path.exists() {
             let _ = std::fs::write(&path, &bytes);
         }
-        return Some(Entry {
-            at: now_secs(),
+        return Some(Entry::new(
+            now_secs(),
             hash,
-            payload: Payload::Image {
+            Payload::Image {
                 width,
                 height,
                 dib: path,
             },
-        });
+        ));
     }
     let text = platform::clipboard_text()?;
     if text.trim().is_empty() {
         return None;
     }
     let text: String = text.chars().take(MAX_TEXT).collect();
-    Some(Entry {
-        at: now_secs(),
-        hash: fnv(text.as_bytes()),
-        payload: Payload::Text(text),
-    })
+    Some(Entry::new(
+        now_secs(),
+        fnv(text.as_bytes()),
+        Payload::Text(text),
+    ))
 }
 
 fn push(entry: Entry) {
@@ -388,6 +416,7 @@ fn push(entry: Entry) {
     list.insert(0, entry);
     list.truncate(MAX_ENTRIES);
     drop(list);
+    DIRTY.store(true, Ordering::Release);
     if let Some(tx) = NOTIFY.get()
         && let Ok(tx) = tx.lock()
     {

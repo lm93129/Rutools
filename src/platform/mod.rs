@@ -28,6 +28,7 @@ pub use clipboard::{
 pub use icons::{apps_folder_icons, file_icon};
 pub use shell::{app_paths, open_path, open_terminal, recycle_path, reveal_path, shell_execute};
 pub use window::{
-    WindowInfo, activate_window, cursor_pos, explorer_folder_for_window, foreground_window,
-    kill_process, list_windows, private_mb, trim_working_set, window_class_name, working_set_mb,
+    WindowInfo, activate_window, begin_alt_space_capture, cursor_pos, end_alt_space_capture,
+    explorer_folder_for_window, foreground_window, kill_process, list_windows, private_mb,
+    take_captured_alt_space, trim_working_set, window_class_name, working_set_mb,
 };

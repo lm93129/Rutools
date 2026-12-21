@@ -3,6 +3,7 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use super::FileEntry;
 use super::scan::is_always_excluded_path;
@@ -16,12 +17,16 @@ pub(super) struct Everything {
     result_path: unsafe extern "system" fn(u32, *mut u16, u32) -> u32,
 }
 
+// SAFETY: Everything64.dll 导出函数均为进程级全局入口，且调用统一受外层 Mutex 串行化保护。
+unsafe impl Send for Everything {}
+
 pub(super) fn everything_search(
-    everything: &Option<Everything>,
+    everything: &Option<Arc<Mutex<Everything>>>,
     query: &str,
     limit: usize,
 ) -> Option<Vec<(FileEntry, i32)>> {
     let everything = everything.as_ref()?;
+    let everything = everything.lock().ok()?;
     if query.trim().chars().count() < 2 {
         return None;
     }

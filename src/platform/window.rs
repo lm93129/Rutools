@@ -1,6 +1,8 @@
 //! 窗口枚举与激活、前台窗口探测、光标位置以及进程管理与内存统计。
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use super::Hwnd;
 
@@ -8,6 +10,21 @@ const SW_RESTORE: i32 = 9;
 const GWL_EXSTYLE: i32 = -20;
 const WS_EX_TOOLWINDOW: i32 = 0x0000_0080;
 const PROCESS_TERMINATE: u32 = 0x0001;
+const WM_NCDESTROY: u32 = 0x0082;
+const WM_SYSKEYDOWN: u32 = 0x0104;
+const WM_SYSCHAR: u32 = 0x0106;
+const WM_SYSCOMMAND: u32 = 0x0112;
+const SC_KEYMENU: usize = 0xF100;
+const VK_SHIFT: i32 = 0x10;
+const VK_CONTROL: i32 = 0x11;
+const VK_MENU: i32 = 0x12;
+const VK_SPACE: usize = 0x20;
+const VK_LWIN: i32 = 0x5B;
+const VK_RWIN: i32 = 0x5C;
+/// 区分本模块安装的子过程，与 cpui 使用的子类 id 错开。
+const ALT_SPACE_SUBCLASS_ID: usize = 0x7275_746B;
+
+type SubclassProc = unsafe extern "system" fn(Hwnd, u32, usize, isize, usize, usize) -> isize;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -32,6 +49,24 @@ unsafe extern "system" {
     fn AttachThreadInput(id_attach: u32, id_attach_to: u32, attach: i32) -> i32;
     fn EnumWindows(callback: extern "system" fn(Hwnd, isize) -> i32, lparam: isize) -> i32;
     fn GetCursorPos(point: *mut Point) -> i32;
+    fn GetKeyState(vk: i32) -> i16;
+}
+
+// 不使用 GetWindowSubclass：它仅由 comctl32 v6 导出，会引入 manifest 强依赖。
+#[link(name = "comctl32")]
+unsafe extern "system" {
+    fn SetWindowSubclass(
+        hwnd: Hwnd,
+        pfn_subclass: Option<SubclassProc>,
+        uid_subclass: usize,
+        ref_data: usize,
+    ) -> i32;
+    fn RemoveWindowSubclass(
+        hwnd: Hwnd,
+        pfn_subclass: Option<SubclassProc>,
+        uid_subclass: usize,
+    ) -> i32;
+    fn DefSubclassProc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
 }
 
 #[link(name = "kernel32")]
@@ -259,4 +294,177 @@ pub fn cursor_pos() -> Option<Point> {
     // SAFETY: point 是本地结构，API 只写它。
     let ok = unsafe { GetCursorPos(&mut point) };
     (ok != 0).then_some(point)
+}
+
+#[derive(Default)]
+struct AltSpaceCapture {
+    hwnd: Hwnd,
+    pending: bool,
+    on_capture: Option<Rc<dyn Fn()>>,
+}
+
+thread_local! {
+    /// 单线程 UI 窗口的 Alt+Space 录制状态；用 thread_local 管理避免裸指针堆分配。
+    static ALT_SPACE_CAPTURE: RefCell<AltSpaceCapture> = RefCell::new(AltSpaceCapture::default());
+}
+
+fn is_alt_only_mods(alt: bool, ctrl: bool, shift: bool, win: bool) -> bool {
+    alt && !ctrl && !shift && !win
+}
+
+fn is_key_repeat(lparam: isize) -> bool {
+    (lparam & (1 << 30)) != 0
+}
+
+fn is_alt_context(lparam: isize) -> bool {
+    (lparam & (1 << 29)) != 0
+}
+
+fn key_down(vk: i32) -> bool {
+    // SAFETY: GetKeyState 无指针参数，仅读取调用线程的消息队列按键状态。
+    (unsafe { GetKeyState(vk) } as u16 & 0x8000) != 0
+}
+
+unsafe extern "system" fn alt_space_subclass(
+    hwnd: Hwnd,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+    _uid: usize,
+    _ref_data: usize,
+) -> isize {
+    if msg == WM_NCDESTROY {
+        // SAFETY: 窗口销毁前卸载本子过程，随后清理匹配句柄的线程局部状态。
+        unsafe {
+            RemoveWindowSubclass(hwnd, Some(alt_space_subclass), ALT_SPACE_SUBCLASS_ID);
+        }
+        ALT_SPACE_CAPTURE.with(|cell| {
+            let mut state = cell.borrow_mut();
+            if state.hwnd == hwnd {
+                state.hwnd = 0;
+                state.pending = false;
+                state.on_capture = None;
+            }
+        });
+        // SAFETY: 将 WM_NCDESTROY 继续沿子类链向下传递。
+        return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+    }
+
+    if msg == WM_SYSKEYDOWN
+        && wparam == VK_SPACE
+        && is_alt_only_mods(
+            is_alt_context(lparam) || key_down(VK_MENU),
+            key_down(VK_CONTROL),
+            key_down(VK_SHIFT),
+            key_down(VK_LWIN) || key_down(VK_RWIN),
+        )
+    {
+        if !is_key_repeat(lparam) {
+            let callback = ALT_SPACE_CAPTURE.with(|cell| {
+                let mut state = cell.borrow_mut();
+                state.pending = true;
+                state.on_capture.clone()
+            });
+            // 在释放 RefCell 借用后再触发回调，避免重入引发 BorrowMutError。
+            if let Some(on_capture) = callback {
+                on_capture();
+            }
+        }
+        // 吞掉纯 Alt+Space（含按住重复），阻止 winit/cpui 弹出系统窗口菜单。
+        return 0;
+    }
+
+    if msg == WM_SYSCHAR && wparam == VK_SPACE {
+        return 0;
+    }
+
+    if msg == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_KEYMENU && lparam == VK_SPACE as isize {
+        return 0;
+    }
+
+    // SAFETY: 其余消息原样交给下一层窗口过程处理。
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+/// 在录制快捷键期间挂载窗口子类，拦截被 cpui/winit 吞掉的纯 Alt+Space。
+pub fn begin_alt_space_capture(hwnd: Hwnd, on_capture: impl Fn() + 'static) {
+    if hwnd == 0 {
+        return;
+    }
+    let old_hwnd = ALT_SPACE_CAPTURE.with(|cell| {
+        let mut state = cell.borrow_mut();
+        let prev = state.hwnd;
+        state.pending = false;
+        state.on_capture = Some(Rc::new(on_capture));
+        prev
+    });
+    if old_hwnd != 0 && old_hwnd != hwnd {
+        // SAFETY: 卸载此前绑定在其他窗口句柄上的本子过程。
+        unsafe {
+            RemoveWindowSubclass(old_hwnd, Some(alt_space_subclass), ALT_SPACE_SUBCLASS_ID);
+        }
+    }
+    if old_hwnd != hwnd {
+        // SAFETY: hwnd 是当前 UI 线程正在运行的窗口；ref_data 为 0，不传递裸指针。
+        let ok =
+            unsafe { SetWindowSubclass(hwnd, Some(alt_space_subclass), ALT_SPACE_SUBCLASS_ID, 0) };
+        ALT_SPACE_CAPTURE.with(|cell| {
+            let mut state = cell.borrow_mut();
+            state.hwnd = if ok != 0 { hwnd } else { 0 };
+        });
+    }
+}
+
+/// 结束录制并卸载 Alt+Space 拦截子类。
+pub fn end_alt_space_capture() {
+    let hwnd = ALT_SPACE_CAPTURE.with(|cell| {
+        let mut state = cell.borrow_mut();
+        state.pending = false;
+        state.on_capture = None;
+        std::mem::take(&mut state.hwnd)
+    });
+    if hwnd != 0 {
+        // SAFETY: 卸载本线程此前成功安装的同 id 子过程。
+        unsafe {
+            RemoveWindowSubclass(hwnd, Some(alt_space_subclass), ALT_SPACE_SUBCLASS_ID);
+        }
+    }
+}
+
+/// 读取并清除一次录制期间捕获到的纯 Alt+Space 事件。
+pub fn take_captured_alt_space() -> bool {
+    ALT_SPACE_CAPTURE.with(|cell| {
+        let mut state = cell.borrow_mut();
+        std::mem::take(&mut state.pending)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alt_only_mods_rejects_extra_modifiers() {
+        assert!(is_alt_only_mods(true, false, false, false));
+        assert!(!is_alt_only_mods(false, false, false, false));
+        assert!(!is_alt_only_mods(true, true, false, false));
+        assert!(!is_alt_only_mods(true, false, true, false));
+        assert!(!is_alt_only_mods(true, false, false, true));
+    }
+
+    #[test]
+    fn lparam_flags_detect_repeat_and_alt_context() {
+        assert!(!is_key_repeat(0));
+        assert!(is_key_repeat(1 << 30));
+        assert!(!is_alt_context(0));
+        assert!(is_alt_context(1 << 29));
+        assert!(is_key_repeat((1 << 30) | (1 << 29)));
+        assert!(is_alt_context((1 << 30) | (1 << 29)));
+    }
+
+    #[test]
+    fn captured_alt_space_starts_empty() {
+        end_alt_space_capture();
+        assert!(!take_captured_alt_space());
+    }
 }

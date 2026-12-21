@@ -1,19 +1,22 @@
 //! 把内置命令、应用、窗口、剪贴板、文件与计算合成统一结果，并负责执行。
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Instant;
 
 use super::apps::AppIndex;
 use super::bookmarks::BookmarkIndex;
 use super::clipboard::Clipboard;
 use super::filequery::FileQuery;
-use super::finder::{FileKind, FileSort, FileStat, Finder, stat_file};
+use super::finder::{FileKind, FileSort, FileStat, Finder, FinderSnapshot, stat_file};
 use super::syssettings::SettingsIndex;
 use super::tools::TOOLS;
 use super::winsearch::ContentSearch;
 use crate::platform;
 use crate::plugins::PLUGINS;
-use crate::search::{self, Mode};
+use crate::search::{self, Mode, Parsed, Pinyin};
 use crate::store::Store;
 
 /// 搜索来源开关：工作台不显示系统设置与系统工具；悬浮条默认不显示系统工具，仅 `>` 前缀按需搜索。
@@ -317,6 +320,246 @@ pub fn actions(hit: &Hit) -> Vec<Action> {
     out
 }
 
+/// 瞬时内存检索结果（不含文件索引与磁盘 metadata），可在 UI 线程亚毫秒完成。
+pub struct InstantSearch {
+    pub parsed: Parsed,
+    calc_hits: Vec<Hit>,
+    scored_non_file: Vec<(i32, Hit)>,
+    translate_hit: Option<Hit>,
+    pub wants_files: bool,
+    pub recent_files_mode: bool,
+    pub file_kind: Option<FileKind>,
+    pub file_sort: FileSort,
+    pub file_limit: usize,
+}
+
+/// 异步文件检索请求键。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileSearchKey {
+    pub query: String,
+    pub recent_mode: bool,
+    pub file_kind: Option<FileKind>,
+    pub file_sort: FileSort,
+    pub file_limit: usize,
+    pub index_version: u64,
+}
+
+/// 异步文件检索的查询状态。
+pub enum FileSearchPoll<'a> {
+    Ready(&'a [(i32, Hit)], f32),
+    Pending,
+}
+
+struct FileSearchJob {
+    generation: u64,
+    key: FileSearchKey,
+    snapshot: FinderSnapshot,
+    usage: HashMap<String, (u32, u64)>,
+    recent_files: Vec<String>,
+    now: u64,
+}
+
+struct FileSearchResult {
+    generation: u64,
+    key: FileSearchKey,
+    hits: Vec<(i32, Hit)>,
+    elapsed_ms: f32,
+}
+
+struct SharedFileSearch {
+    pending: Option<FileSearchJob>,
+    latest: Option<FileSearchResult>,
+    closed: bool,
+}
+
+/// 单一常驻后台文件搜索器：最新请求自动覆盖旧请求，避免连续输入排队堆积。
+pub struct AsyncFileSearch {
+    shared: Arc<(Mutex<SharedFileSearch>, Condvar)>,
+    waker: Arc<OnceLock<cpui::Waker>>,
+    next_gen: u64,
+    submitted_key: Option<FileSearchKey>,
+    cache_key: Option<FileSearchKey>,
+    cache_hits: Vec<(i32, Hit)>,
+    cache_ms: f32,
+}
+
+impl Default for AsyncFileSearch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AsyncFileSearch {
+    pub fn new() -> Self {
+        let shared = Arc::new((
+            Mutex::new(SharedFileSearch {
+                pending: None,
+                latest: None,
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let waker: Arc<OnceLock<cpui::Waker>> = Arc::new(OnceLock::new());
+        let worker_shared = Arc::clone(&shared);
+        let worker_waker = Arc::clone(&waker);
+        let _ = std::thread::Builder::new()
+            .name("rutools-file-search".to_string())
+            .spawn(move || {
+                loop {
+                    let job = {
+                        let (lock, cvar) = &*worker_shared;
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if guard.closed {
+                                return;
+                            }
+                            if let Some(job) = guard.pending.take() {
+                                break job;
+                            }
+                            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    let started = Instant::now();
+                    let hits = if job.key.recent_mode {
+                        recent_file_hits_with_data(
+                            &job.recent_files,
+                            &job.usage,
+                            job.now,
+                            job.key.file_kind,
+                            job.key.file_sort,
+                            job.key.file_limit,
+                        )
+                    } else {
+                        file_hits_with_snapshot(
+                            &job.snapshot,
+                            &job.key.query,
+                            &job.usage,
+                            job.now,
+                            job.key.file_kind,
+                            job.key.file_sort,
+                            job.key.file_limit,
+                        )
+                    };
+                    let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
+                    {
+                        let (lock, _) = &*worker_shared;
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard
+                            .latest
+                            .as_ref()
+                            .is_none_or(|old| job.generation >= old.generation)
+                        {
+                            guard.latest = Some(FileSearchResult {
+                                generation: job.generation,
+                                key: job.key,
+                                hits,
+                                elapsed_ms,
+                            });
+                        }
+                    }
+                    if let Some(w) = worker_waker.get() {
+                        w.wake();
+                    }
+                }
+            });
+        Self {
+            shared,
+            waker,
+            next_gen: 0,
+            submitted_key: None,
+            cache_key: None,
+            cache_hits: Vec::new(),
+            cache_ms: 0.0,
+        }
+    }
+
+    pub fn set_waker(&self, waker: cpui::Waker) {
+        if self.waker.get().is_none() {
+            let _ = self.waker.set(waker);
+        }
+    }
+
+    pub fn invalidate(&mut self) {
+        self.cache_key = None;
+        self.submitted_key = None;
+        self.cache_hits.clear();
+        self.cache_ms = 0.0;
+        let (lock, _) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending = None;
+        guard.latest = None;
+    }
+
+    /// 非阻塞拉取最新完成的文件搜索结果；仅在结果对应当前提交请求时更新缓存并返回 true。
+    pub fn poll(&mut self) -> bool {
+        let taken = {
+            let (lock, _) = &*self.shared;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.latest.take()
+        };
+        let Some(result) = taken else {
+            return false;
+        };
+        if self.submitted_key.as_ref() == Some(&result.key) {
+            self.cache_key = Some(result.key);
+            self.cache_hits = result.hits;
+            self.cache_ms = result.elapsed_ms;
+            return true;
+        }
+        false
+    }
+
+    /// 查缓存命中则立即返回 `Ready`，否则以覆盖语义派发给后台线程并返回 `Pending`。
+    pub fn lookup_or_dispatch(
+        &mut self,
+        key: FileSearchKey,
+        snapshot: FinderSnapshot,
+        store: &Store,
+        now: u64,
+    ) -> FileSearchPoll<'_> {
+        if self.cache_key.as_ref() == Some(&key) {
+            return FileSearchPoll::Ready(&self.cache_hits, self.cache_ms);
+        }
+        if self.submitted_key.as_ref() != Some(&key) {
+            self.next_gen = self.next_gen.wrapping_add(1);
+            let generation = self.next_gen;
+            self.submitted_key = Some(key.clone());
+            let usage = file_usage_map(store);
+            let recent_files = if key.recent_mode {
+                store
+                    .recent
+                    .iter()
+                    .filter_map(|(id, _)| id.strip_prefix("file:").map(str::to_string))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let (lock, cvar) = &*self.shared;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.pending = Some(FileSearchJob {
+                generation,
+                key,
+                snapshot,
+                usage,
+                recent_files,
+                now,
+            });
+            cvar.notify_one();
+        }
+        FileSearchPoll::Pending
+    }
+}
+
+impl Drop for AsyncFileSearch {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut guard) = lock.lock() {
+            guard.closed = true;
+            cvar.notify_all();
+        }
+    }
+}
+
 /// 启动器运行时状态：各来源的索引与最近一次窗口快照。
 pub struct Launcher {
     pub apps: AppIndex,
@@ -326,6 +569,7 @@ pub struct Launcher {
     pub files: Finder,
     content: ContentSearch,
     pub windows: Vec<platform::WindowInfo>,
+    window_meta: Vec<(String, Option<Pinyin>)>,
     windows_at: u64,
 }
 
@@ -340,6 +584,7 @@ impl Launcher {
             files: Finder::build_with(file_settings),
             content: ContentSearch::default(),
             windows: Vec::new(),
+            window_meta: Vec::new(),
             windows_at: 0,
         }
     }
@@ -362,6 +607,10 @@ impl Launcher {
         self.windows_at = now;
         let next = platform::list_windows();
         if next != self.windows {
+            self.window_meta = next
+                .iter()
+                .map(|w| (w.title.to_lowercase(), search::pinyin_of(&w.title)))
+                .collect();
             self.windows = next;
             true
         } else {
@@ -369,24 +618,46 @@ impl Launcher {
         }
     }
 
-    /// 生成结果列表。
-    pub fn search(&self, raw: &str, store: &Store, now: u64, opts: SearchOptions) -> Vec<Hit> {
+    /// 只查询瞬时内存来源（绝不触碰文件索引、Everything 或磁盘 metadata）。
+    pub fn search_instant(
+        &self,
+        raw: &str,
+        store: &Store,
+        now: u64,
+        opts: SearchOptions,
+    ) -> InstantSearch {
         let parsed = search::parse(raw);
         let query = parsed.text.as_str();
         if parsed.mode == Mode::Content {
-            if !store.content_search || query.is_empty() {
-                return Vec::new();
-            }
-            return self.content_hits(query, store, now);
+            return InstantSearch {
+                parsed,
+                calc_hits: Vec::new(),
+                scored_non_file: Vec::new(),
+                translate_hit: None,
+                wants_files: false,
+                recent_files_mode: false,
+                file_kind: None,
+                file_sort: FileSort::Relevance,
+                file_limit: 0,
+            };
         }
-        let mut hits: Vec<(i32, Hit)> = Vec::new();
         let calc_hits = if matches!(parsed.mode, Mode::All | Mode::Calc) {
             calc_candidate_hits(query, parsed.mode)
         } else {
             Vec::new()
         };
         if parsed.mode == Mode::Calc {
-            return calc_hits;
+            return InstantSearch {
+                parsed,
+                calc_hits,
+                scored_non_file: Vec::new(),
+                translate_hit: None,
+                wants_files: false,
+                recent_files_mode: false,
+                file_kind: None,
+                file_sort: FileSort::Relevance,
+                file_limit: 0,
+            };
         }
         let translate_hit = if parsed.mode == Mode::All && !query.is_empty() {
             translate_hint_for(raw)
@@ -415,93 +686,178 @@ impl Launcher {
         } else {
             FileSort::Relevance
         };
+        // Mode::All 只展示 Group::File.limit() (4) 条，避免多请求 3 倍触发 Pass 2/3 与 stat_file。
         let file_limit = if parsed.mode == Mode::Files {
             opts.file_limit.max(1)
         } else {
-            12
+            Group::File.limit()
         };
+
+        let mut scored_non_file: Vec<(i32, Hit)> = Vec::new();
+        let mut wants_files = false;
+        let mut recent_files_mode = false;
 
         if query.is_empty() {
             if want(Group::App) {
-                hits.extend(self.empty_apps(store, now));
+                scored_non_file.extend(self.empty_apps(store, now));
             }
             if want(Group::Command) {
-                hits.extend(command_hits("", store, now, want_tools));
+                scored_non_file.extend(command_hits("", store, now, want_tools));
             }
             if want(Group::Window) {
-                hits.extend(self.window_hits("", store, now));
+                scored_non_file.extend(self.window_hits("", store, now));
             }
             if want(Group::Clip) {
-                hits.extend(self.clip_hits("", store, now));
+                scored_non_file.extend(self.clip_hits("", store, now));
             }
             if want(Group::File) && parsed.mode == Mode::Files {
-                hits.extend(Self::recent_file_hits(
-                    store, now, file_kind, file_sort, file_limit,
-                ));
+                wants_files = true;
+                recent_files_mode = true;
             }
         } else {
             if want(Group::App) {
-                hits.extend(self.app_hits(query, store, now));
+                scored_non_file.extend(self.app_hits(query, store, now));
             }
             if want(Group::Command) {
-                hits.extend(command_hits(query, store, now, want_tools));
+                scored_non_file.extend(command_hits(query, store, now, want_tools));
             }
             if want_settings {
-                hits.extend(self.setting_hits(query, store, now));
+                scored_non_file.extend(self.setting_hits(query, store, now));
             }
             if want(Group::Bookmark) {
-                hits.extend(self.bookmark_hits(query, store, now));
+                scored_non_file.extend(self.bookmark_hits(query, store, now));
             }
             if want(Group::Window) {
-                hits.extend(self.window_hits(query, store, now));
+                scored_non_file.extend(self.window_hits(query, store, now));
             }
             if want(Group::Clip) {
-                hits.extend(self.clip_hits(query, store, now));
+                scored_non_file.extend(self.clip_hits(query, store, now));
             }
             if want(Group::File) {
-                hits.extend(self.file_hits(query, store, now, file_kind, file_sort, file_limit));
+                wants_files = true;
             }
         }
 
-        hits.sort_by(|a, b| {
+        scored_non_file.sort_by(|a, b| {
             a.1.group
                 .rank()
                 .cmp(&b.1.group.rank())
                 .then_with(|| b.0.cmp(&a.0))
         });
-        let result_cap = if parsed.mode == Mode::Files {
-            file_limit
+
+        InstantSearch {
+            parsed,
+            calc_hits,
+            scored_non_file,
+            translate_hit,
+            wants_files,
+            recent_files_mode,
+            file_kind,
+            file_sort,
+            file_limit,
+        }
+    }
+
+    /// 把瞬时结果与文件结果按统一分组和限额合成最终列表。
+    pub fn merge_with_files(
+        instant: &InstantSearch,
+        file_hits: &[(i32, Hit)],
+        _opts: SearchOptions,
+    ) -> Vec<Hit> {
+        if instant.parsed.mode == Mode::Calc {
+            return instant.calc_hits.clone();
+        }
+        let result_cap = if instant.parsed.mode == Mode::Files {
+            instant.file_limit
         } else {
             search::MAX_RESULTS
         };
-        let mut out = Vec::with_capacity(hits.len().min(result_cap));
+        let mut out = Vec::with_capacity(
+            (instant.calc_hits.len() + instant.scored_non_file.len() + file_hits.len())
+                .min(result_cap),
+        );
         let mut per_group: [usize; Group::COUNT] = [0; Group::COUNT];
-        for hit in calc_hits {
+        for hit in &instant.calc_hits {
             if out.len() >= result_cap {
                 break;
             }
             let slot = hit.group as usize;
-            if parsed.mode == Mode::All && per_group[slot] >= hit.group.limit() {
+            if instant.parsed.mode == Mode::All && per_group[slot] >= hit.group.limit() {
                 continue;
             }
             per_group[slot] += 1;
-            out.push(hit);
+            out.push(hit.clone());
         }
-        for (_, hit) in hits {
+        for (_, hit) in &instant.scored_non_file {
             if out.len() >= result_cap {
                 break;
             }
             let slot = hit.group as usize;
-            if parsed.mode == Mode::All && per_group[slot] >= hit.group.limit() {
+            if instant.parsed.mode == Mode::All && per_group[slot] >= hit.group.limit() {
                 continue;
             }
             per_group[slot] += 1;
-            out.push(hit);
+            out.push(hit.clone());
         }
-        if let Some(hit) = translate_hit {
-            out.push(hit);
+        // Group::File 的 rank 为 7（所有非文件分组之后），按传入顺序追加即可保持排序一致。
+        for (_, hit) in file_hits {
+            if out.len() >= result_cap {
+                break;
+            }
+            let slot = hit.group as usize;
+            if instant.parsed.mode == Mode::All && per_group[slot] >= hit.group.limit() {
+                continue;
+            }
+            per_group[slot] += 1;
+            out.push(hit.clone());
+        }
+        if let Some(hit) = &instant.translate_hit {
+            out.push(hit.clone());
         }
         out
+    }
+
+    /// 同步生成完整结果列表（供 `--dump` 与单测直接调用）。
+    pub fn search(&self, raw: &str, store: &Store, now: u64, opts: SearchOptions) -> Vec<Hit> {
+        let instant = self.search_instant(raw, store, now, opts);
+        if instant.parsed.mode == Mode::Content {
+            let query = instant.parsed.text.as_str();
+            if !store.content_search || query.is_empty() {
+                return Vec::new();
+            }
+            return self.content_hits(query, store, now);
+        }
+        let file_hits = if instant.wants_files {
+            let usage = file_usage_map(store);
+            if instant.recent_files_mode {
+                let recent_files: Vec<String> = store
+                    .recent
+                    .iter()
+                    .filter_map(|(id, _)| id.strip_prefix("file:").map(str::to_string))
+                    .collect();
+                recent_file_hits_with_data(
+                    &recent_files,
+                    &usage,
+                    now,
+                    instant.file_kind,
+                    instant.file_sort,
+                    instant.file_limit,
+                )
+            } else {
+                file_hits_with_snapshot(
+                    &self.files.snapshot(),
+                    &instant.parsed.text,
+                    &usage,
+                    now,
+                    instant.file_kind,
+                    instant.file_sort,
+                    instant.file_limit,
+                )
+            }
+        } else {
+            Vec::new()
+        };
+        Self::merge_with_files(&instant, &file_hits, opts)
     }
 
     fn empty_apps(&self, store: &Store, now: u64) -> Vec<(i32, Hit)> {
@@ -528,10 +884,10 @@ impl Launcher {
             // 名字先按 100 分算，PATH 来源只收「精确 / 前缀 / 词首 / 子串」，
             // 再按 60% 计分：否则 mpicalc 这类文件名会在搜 calc 时靠子序列匹配冒出来。
             let fields = [
-                (app.name.as_str(), app.pinyin.as_ref(), 100),
+                (app.name_lower.as_str(), app.pinyin.as_ref(), 100),
                 (app.source, None, 35),
             ];
-            let Some(raw) = search::best_score(query, &fields) else {
+            let Some(raw) = search::best_score_lower(query, &fields) else {
                 continue;
             };
             if from_path && raw < 700 {
@@ -539,7 +895,7 @@ impl Launcher {
             }
             // 应用不做纯子序列匹配：否则搜 calc 会冒出 Epic Games Launcher 这类结果。
             // 前缀、子串、拼音全拼/首字母的分数都远高于 60，不受影响。
-            if !from_path && raw < 60 && !app.name.to_lowercase().contains(query) {
+            if !from_path && raw < 60 && !app.name_lower.contains(query) {
                 continue;
             }
             let base = if from_path { raw * 60 / 100 } else { raw };
@@ -554,11 +910,18 @@ impl Launcher {
 
     fn window_hits(&self, query: &str, store: &Store, now: u64) -> Vec<(i32, Hit)> {
         let mut out = Vec::new();
-        for window in &self.windows {
-            let pin = search::pinyin_of(&window.title);
-            let fields = [(window.title.as_str(), pin.as_ref(), 100)];
+        for (idx, window) in self.windows.iter().enumerate() {
+            let Some((title_lower, pin)) = self.window_meta.get(idx) else {
+                continue;
+            };
+            let fields = [(title_lower.as_str(), pin.as_ref(), 100)];
+            let Some(base) = search::best_score_lower(query, &fields) else {
+                continue;
+            };
+            let id = format!("window:{}", window.hwnd);
+            let (count, last) = store.usage_of(&id);
             let hit = Hit {
-                id: format!("window:{}", window.hwnd),
+                id,
                 group: Group::Window,
                 icon: None,
                 glyph: "窗".to_string(),
@@ -571,10 +934,7 @@ impl Launcher {
                     title: window.title.clone(),
                 },
             };
-            if let Some(base) = search::best_score(query, &fields) {
-                let (count, last) = store.usage_of(&hit.id);
-                out.push((base + search::frecency_bonus(count, last, now), hit));
-            }
+            out.push((base + search::frecency_bonus(count, last, now), hit));
         }
         out.sort_by_key(|a| std::cmp::Reverse(a.0));
         out
@@ -630,9 +990,14 @@ impl Launcher {
     fn clip_hits(&self, query: &str, store: &Store, now: u64) -> Vec<(i32, Hit)> {
         let mut out = Vec::new();
         for entry in self.clips.entries() {
-            let text = entry.search_text();
+            let Some(base) = search::best_score_lower(query, &[(entry.search_lower(), None, 100)])
+            else {
+                continue;
+            };
+            let id = format!("clip:{:x}", entry.hash);
+            let (count, last) = store.usage_of(&id);
             let hit = Hit {
-                id: format!("clip:{:x}", entry.hash),
+                id,
                 group: Group::Clip,
                 icon: None,
                 glyph: entry.glyph().to_string(),
@@ -641,10 +1006,7 @@ impl Launcher {
                 tag: None,
                 target: Target::Clip(entry.hash),
             };
-            if let Some(base) = search::best_score(query, &[(text.as_str(), None, 100)]) {
-                let (count, last) = store.usage_of(&hit.id);
-                out.push((base + search::frecency_bonus(count, last, now), hit));
-            }
+            out.push((base + search::frecency_bonus(count, last, now), hit));
         }
         out.sort_by_key(|a| std::cmp::Reverse(a.0));
         out.truncate(40);
@@ -684,114 +1046,6 @@ impl Launcher {
     /// 内容搜索最近一次缓存的错误信息（若存在）。
     pub fn content_error(&self, query: &str) -> Option<String> {
         self.content.last_error(query)
-    }
-
-    fn file_hits(
-        &self,
-        query: &str,
-        store: &Store,
-        now: u64,
-        kind: Option<FileKind>,
-        sort: FileSort,
-        limit: usize,
-    ) -> Vec<(i32, Hit)> {
-        let fq = FileQuery::parse(query, now);
-        if fq.keywords.is_empty() && !fq.has_filters() {
-            return Vec::new();
-        }
-        // 筛选、语法或排序会丢弃按相关度取的前 12 条，先把候选池放宽。
-        let fetch = if kind.is_some() || fq.has_filters() {
-            FILE_FILTER_CANDIDATE_LIMIT.max(limit * 2)
-        } else if sort != FileSort::Relevance {
-            FILE_CANDIDATE_LIMIT.max(limit * 2)
-        } else {
-            limit
-        };
-        let candidates = match fq.candidate_text() {
-            Some(text) => self.files.search(&text, fetch),
-            None => self.files.browse(FILE_BROWSE_LIMIT),
-        };
-        let mut cards: Vec<FileCard> = candidates
-            .into_iter()
-            .filter_map(|(file, base)| file_card(file, base, store, now, kind, &fq))
-            .collect();
-        // 先按相关度粗排；大小/修改时间排序只对前 80 个候选读 metadata 再精排，
-        // 其余情况只在最后 12 条上读 metadata（≤1ms）。绝不全量 stat。
-        sort_file_cards(&mut cards, FileSort::Relevance);
-        let needs_meta_filter = fq.needs_metadata();
-        let needs_stat_sort =
-            matches!(sort, FileSort::Size | FileSort::Modified) || needs_meta_filter;
-        if needs_stat_sort {
-            let cap = if needs_meta_filter {
-                FILE_SYNTAX_CANDIDATE_LIMIT
-            } else {
-                FILE_STAT_CANDIDATE_LIMIT.max(limit * 2)
-            };
-            cards.truncate(cap);
-            for card in &mut cards {
-                enrich_file_card(card);
-            }
-            if needs_meta_filter {
-                cards.retain(|card| {
-                    card.stat.is_some_and(|stat| {
-                        fq.matches_metadata(stat.size, stat.modified, stat.is_dir)
-                    })
-                });
-            }
-            if matches!(sort, FileSort::Size | FileSort::Modified) {
-                sort_file_cards(&mut cards, sort);
-            }
-        } else if sort == FileSort::Name {
-            sort_file_cards(&mut cards, sort);
-        }
-        cards.truncate(limit);
-        if !needs_stat_sort {
-            for card in &mut cards {
-                enrich_file_card(card);
-            }
-        }
-        cards.into_iter().map(FileCard::into_pair).collect()
-    }
-
-    /// 空查询的「最近文件」：直接读 Store.recent 里 file: 前缀的 id。
-    fn recent_file_hits(
-        store: &Store,
-        now: u64,
-        kind: Option<FileKind>,
-        sort: FileSort,
-        limit: usize,
-    ) -> Vec<(i32, Hit)> {
-        let mut cards: Vec<FileCard> = Vec::new();
-        for (index, (id, _)) in store.recent.iter().enumerate() {
-            let Some(path_text) = id.strip_prefix("file:") else {
-                continue;
-            };
-            let path = PathBuf::from(path_text);
-            let Some(stat) = stat_file(&path) else {
-                continue;
-            };
-            let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else {
-                continue;
-            };
-            let file_kind = FileKind::of(&name, stat.is_dir);
-            if kind.is_some() && file_kind != kind {
-                continue;
-            }
-            let base = 1000 - index as i32 * 10;
-            let id = format!("file:{}", path.to_string_lossy());
-            let (count, last) = store.usage_of(&id);
-            cards.push(FileCard {
-                score: base + search::frecency_bonus(count, last, now),
-                path,
-                name,
-                is_dir: stat.is_dir,
-                kind: file_kind,
-                stat: Some(stat),
-            });
-        }
-        sort_file_cards(&mut cards, sort);
-        cards.truncate(limit);
-        cards.into_iter().map(FileCard::into_pair).collect()
     }
 
     /// 执行一个动作；返回给用户看的结果说明。
@@ -980,10 +1234,119 @@ impl FileCard {
     }
 }
 
+fn file_usage_map(store: &Store) -> HashMap<String, (u32, u64)> {
+    store
+        .usage
+        .iter()
+        .filter(|(id, _, _)| id.starts_with("file:"))
+        .map(|(id, count, last)| (id.clone(), (*count, *last)))
+        .collect()
+}
+
+fn file_hits_with_snapshot(
+    snapshot: &FinderSnapshot,
+    query: &str,
+    usage: &HashMap<String, (u32, u64)>,
+    now: u64,
+    kind: Option<FileKind>,
+    sort: FileSort,
+    limit: usize,
+) -> Vec<(i32, Hit)> {
+    let fq = FileQuery::parse(query, now);
+    if fq.keywords.is_empty() && !fq.has_filters() {
+        return Vec::new();
+    }
+    let fetch = if kind.is_some() || fq.has_filters() {
+        FILE_FILTER_CANDIDATE_LIMIT.max(limit * 2)
+    } else if sort != FileSort::Relevance {
+        FILE_CANDIDATE_LIMIT.max(limit * 2)
+    } else {
+        limit
+    };
+    let candidates = match fq.candidate_text() {
+        Some(text) => snapshot.search(&text, fetch),
+        None => snapshot.browse(FILE_BROWSE_LIMIT),
+    };
+    let mut cards: Vec<FileCard> = candidates
+        .into_iter()
+        .filter_map(|(file, base)| file_card(file, base, usage, now, kind, &fq))
+        .collect();
+    sort_file_cards(&mut cards, FileSort::Relevance);
+    let needs_meta_filter = fq.needs_metadata();
+    let needs_stat_sort = matches!(sort, FileSort::Size | FileSort::Modified) || needs_meta_filter;
+    if needs_stat_sort {
+        let cap = if needs_meta_filter {
+            FILE_SYNTAX_CANDIDATE_LIMIT
+        } else {
+            FILE_STAT_CANDIDATE_LIMIT.max(limit * 2)
+        };
+        cards.truncate(cap);
+        for card in &mut cards {
+            enrich_file_card(card);
+        }
+        if needs_meta_filter {
+            cards.retain(|card| {
+                card.stat
+                    .is_some_and(|stat| fq.matches_metadata(stat.size, stat.modified, stat.is_dir))
+            });
+        }
+        if matches!(sort, FileSort::Size | FileSort::Modified) {
+            sort_file_cards(&mut cards, sort);
+        }
+    } else if sort == FileSort::Name {
+        sort_file_cards(&mut cards, sort);
+    }
+    cards.truncate(limit);
+    if !needs_stat_sort {
+        for card in &mut cards {
+            enrich_file_card(card);
+        }
+    }
+    cards.into_iter().map(FileCard::into_pair).collect()
+}
+
+fn recent_file_hits_with_data(
+    recent_files: &[String],
+    usage: &HashMap<String, (u32, u64)>,
+    now: u64,
+    kind: Option<FileKind>,
+    sort: FileSort,
+    limit: usize,
+) -> Vec<(i32, Hit)> {
+    let mut cards: Vec<FileCard> = Vec::new();
+    for (index, path_text) in recent_files.iter().enumerate() {
+        let path = PathBuf::from(path_text);
+        let Some(stat) = stat_file(&path) else {
+            continue;
+        };
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else {
+            continue;
+        };
+        let file_kind = FileKind::of(&name, stat.is_dir);
+        if kind.is_some() && file_kind != kind {
+            continue;
+        }
+        let base = 1000 - index as i32 * 10;
+        let id = format!("file:{}", path.to_string_lossy());
+        let (count, last) = usage.get(&id).copied().unwrap_or((0, 0));
+        cards.push(FileCard {
+            score: base + search::frecency_bonus(count, last, now),
+            path,
+            name,
+            is_dir: stat.is_dir,
+            kind: file_kind,
+            stat: Some(stat),
+        });
+    }
+    sort_file_cards(&mut cards, sort);
+    cards.truncate(limit);
+    cards.into_iter().map(FileCard::into_pair).collect()
+}
+
 fn file_card(
     file: super::finder::FileEntry,
     base: i32,
-    store: &Store,
+    usage: &HashMap<String, (u32, u64)>,
     now: u64,
     kind: Option<FileKind>,
     fq: &FileQuery,
@@ -996,8 +1359,8 @@ fn file_card(
     if !fq.matches_pre(&file.name, &path_text, file.is_dir) {
         return None;
     }
-    let id = format!("file:{}", file.path.to_string_lossy());
-    let (count, last) = store.usage_of(&id);
+    let id = format!("file:{}", path_text);
+    let (count, last) = usage.get(&id).copied().unwrap_or((0, 0));
     Some(FileCard {
         score: base + search::frecency_bonus(count, last, now),
         path: file.path,
@@ -1136,14 +1499,64 @@ pub(crate) fn sha256_file(path: &std::path::Path) -> Result<String, String> {
     Ok(out)
 }
 
+struct IndexedMeta {
+    title_lower: String,
+    desc_lower: String,
+    keywords_lower: String,
+    category_lower: String,
+    pinyin: Option<search::Pinyin>,
+}
+
+fn tool_meta() -> &'static [IndexedMeta] {
+    static CACHE: OnceLock<Vec<IndexedMeta>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        TOOLS
+            .iter()
+            .map(|tool| IndexedMeta {
+                title_lower: tool.title.to_lowercase(),
+                desc_lower: tool.desc.to_lowercase(),
+                keywords_lower: tool.keywords.to_lowercase(),
+                category_lower: tool.category.to_lowercase(),
+                pinyin: search::pinyin_of(tool.title),
+            })
+            .collect()
+    })
+}
+
+fn plugin_meta() -> &'static [IndexedMeta] {
+    static CACHE: OnceLock<Vec<IndexedMeta>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        PLUGINS
+            .iter()
+            .map(|plugin| IndexedMeta {
+                title_lower: plugin.title.to_lowercase(),
+                desc_lower: plugin.desc.to_lowercase(),
+                keywords_lower: plugin.keywords.to_lowercase(),
+                category_lower: plugin.category.to_lowercase(),
+                pinyin: search::pinyin_of(plugin.title),
+            })
+            .collect()
+    })
+}
+
 fn command_hits(query: &str, store: &Store, now: u64, include_tools: bool) -> Vec<(i32, Hit)> {
     let mut out = Vec::new();
     out.extend(file_search_alias_hits(query, store, now));
     out.extend(file_view_alias_hits(query, store, now));
-    let plugin_pins = plugin_pinyin();
+    let plugins = plugin_meta();
     if include_tools {
-        let tool_pins = tool_pinyin();
+        let tools = tool_meta();
         for (index, tool) in TOOLS.iter().enumerate() {
+            let meta = &tools[index];
+            let fields = [
+                (meta.title_lower.as_str(), meta.pinyin.as_ref(), 100),
+                (meta.desc_lower.as_str(), None, 70),
+                (meta.keywords_lower.as_str(), None, 60),
+                (meta.category_lower.as_str(), None, 50),
+            ];
+            let Some(base) = search::best_score_lower(query, &fields) else {
+                continue;
+            };
             let hit = Hit {
                 id: tool.id.to_string(),
                 group: Group::Command,
@@ -1154,13 +1567,21 @@ fn command_hits(query: &str, store: &Store, now: u64, include_tools: bool) -> Ve
                 tag: None,
                 target: Target::Tool(index),
             };
-            if let Some(base) = score_tool(query, tool, tool_pins[index].as_ref()) {
-                let (count, last) = store.usage_of(&hit.id);
-                out.push((base + search::frecency_bonus(count, last, now), hit));
-            }
+            let (count, last) = store.usage_of(&hit.id);
+            out.push((base + search::frecency_bonus(count, last, now), hit));
         }
     }
     for (index, plugin) in PLUGINS.iter().enumerate() {
+        let meta = &plugins[index];
+        let fields = [
+            (meta.title_lower.as_str(), meta.pinyin.as_ref(), 100),
+            (meta.desc_lower.as_str(), None, 70),
+            (meta.keywords_lower.as_str(), None, 60),
+            (meta.category_lower.as_str(), None, 50),
+        ];
+        let Some(base) = search::best_score_lower(query, &fields) else {
+            continue;
+        };
         let hit = Hit {
             id: plugin.id.to_string(),
             group: Group::Command,
@@ -1171,16 +1592,8 @@ fn command_hits(query: &str, store: &Store, now: u64, include_tools: bool) -> Ve
             tag: None,
             target: Target::Plugin(index),
         };
-        let fields = [
-            (plugin.title, plugin_pins[index].as_ref(), 100),
-            (plugin.desc, None, 70),
-            (plugin.keywords, None, 60),
-            (plugin.category, None, 50),
-        ];
-        if let Some(base) = search::best_score(query, &fields) {
-            let (count, last) = store.usage_of(&hit.id);
-            out.push((base + search::frecency_bonus(count, last, now), hit));
-        }
+        let (count, last) = store.usage_of(&hit.id);
+        out.push((base + search::frecency_bonus(count, last, now), hit));
     }
     out.sort_by_key(|a| std::cmp::Reverse(a.0));
     out
@@ -1191,14 +1604,15 @@ fn file_search_alias_hits(query: &str, store: &Store, now: u64) -> Vec<(i32, Hit
     if query.is_empty() {
         return Vec::new();
     }
-    let pin = search::pinyin_of("本地搜索");
+    static PIN: OnceLock<Option<search::Pinyin>> = OnceLock::new();
+    let pin = PIN.get_or_init(|| search::pinyin_of("本地搜索"));
     let fields = [
         ("本地搜索", pin.as_ref(), 100),
         ("文件搜索", None, 95),
         ("find", None, 100),
         ("local search", None, 85),
     ];
-    let Some(base) = search::best_score(query, &fields) else {
+    let Some(base) = search::best_score_lower(query, &fields) else {
         return Vec::new();
     };
     let hit = Hit {
@@ -1221,14 +1635,15 @@ fn file_view_alias_hits(query: &str, store: &Store, now: u64) -> Vec<(i32, Hit)>
     if query.is_empty() {
         return Vec::new();
     }
-    let pin = search::pinyin_of("文件大视图");
+    static PIN: OnceLock<Option<search::Pinyin>> = OnceLock::new();
+    let pin = PIN.get_or_init(|| search::pinyin_of("文件大视图"));
     let fields = [
-        ("Search Files", None, 100),
+        ("search files", None, 100),
         ("文件大视图", pin.as_ref(), 100),
         ("搜索文件", None, 95),
         ("文件列表", None, 90),
     ];
-    let Some(base) = search::best_score(query, &fields) else {
+    let Some(base) = search::best_score_lower(query, &fields) else {
         return Vec::new();
     };
     let hit = Hit {
@@ -1259,38 +1674,6 @@ fn app_hit(index: usize, app: &super::apps::App) -> Hit {
         tag: None,
         target: Target::App(app.name.clone()),
     }
-}
-
-/// 内置工具的拼音索引（按需生成一次）。
-fn tool_pinyin() -> &'static [Option<search::Pinyin>] {
-    static CACHE: std::sync::OnceLock<Vec<Option<search::Pinyin>>> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| {
-        TOOLS
-            .iter()
-            .map(|tool| search::pinyin_of(tool.title))
-            .collect()
-    })
-}
-
-/// 内置插件的拼音索引（按需生成一次）。
-fn plugin_pinyin() -> &'static [Option<search::Pinyin>] {
-    static CACHE: std::sync::OnceLock<Vec<Option<search::Pinyin>>> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| {
-        PLUGINS
-            .iter()
-            .map(|plugin| search::pinyin_of(plugin.title))
-            .collect()
-    })
-}
-
-fn score_tool(query: &str, tool: &super::tools::Tool, pin: Option<&search::Pinyin>) -> Option<i32> {
-    let fields = [
-        (tool.title, pin, 100),
-        (tool.desc, None, 70),
-        (tool.keywords, None, 60),
-        (tool.category, None, 50),
-    ];
-    search::best_score(query, &fields)
 }
 
 /// 解析单个严格数字 token：可选 `+`/`-`/`−`，整数 1–15 位或千分位分组（首段 1–3 位 + 至少 1 组 `,ddd`），
@@ -1653,7 +2036,20 @@ mod tests {
         std::fs::write(&path, "x").unwrap();
         let mut store = Store::empty();
         store.record(&format!("file:{}", path.to_string_lossy()), 1_800_000_000);
-        let hits = Launcher::recent_file_hits(&store, 1_800_000_000, None, FileSort::Relevance, 12);
+        let recent_files: Vec<String> = store
+            .recent
+            .iter()
+            .filter_map(|(id, _)| id.strip_prefix("file:").map(str::to_string))
+            .collect();
+        let usage = file_usage_map(&store);
+        let hits = recent_file_hits_with_data(
+            &recent_files,
+            &usage,
+            1_800_000_000,
+            None,
+            FileSort::Relevance,
+            12,
+        );
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].1.title, "最近报告.txt");
         assert_eq!(hits[0].1.tag.as_deref(), Some("文档"));

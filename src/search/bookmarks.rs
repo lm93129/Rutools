@@ -14,8 +14,11 @@ use crate::search::{self, Pinyin};
 #[derive(Clone, Debug)]
 pub struct Bookmark {
     pub title: String,
+    title_lower: String,
     pub url: String,
+    url_lower: String,
     pub folder: String,
+    folder_lower: String,
     pub source: &'static str,
     pub pinyin: Option<Pinyin>,
 }
@@ -63,20 +66,23 @@ impl BookmarkIndex {
 
     /// 按标题 / 文件夹 / URL 打分，返回最多 `limit` 条。
     pub fn search(&self, query: &str, limit: usize) -> Vec<(Bookmark, i32)> {
-        let mut out = Vec::new();
-        for item in &self.items {
+        let mut ranked: Vec<(usize, i32)> = Vec::new();
+        for (index, item) in self.items.iter().enumerate() {
             let fields = [
-                (item.title.as_str(), item.pinyin.as_ref(), 100),
-                (item.folder.as_str(), None, 45),
-                (item.url.as_str(), None, 55),
+                (item.title_lower.as_str(), item.pinyin.as_ref(), 100),
+                (item.folder_lower.as_str(), None, 45),
+                (item.url_lower.as_str(), None, 55),
             ];
-            if let Some(score) = search::best_score(query, &fields) {
-                out.push((item.clone(), score));
+            if let Some(score) = search::best_score_lower(query, &fields) {
+                ranked.push((index, score));
             }
         }
-        out.sort_by_key(|a| std::cmp::Reverse(a.1));
-        out.truncate(limit);
-        out
+        ranked.sort_by_key(|a| std::cmp::Reverse(a.1));
+        ranked.truncate(limit);
+        ranked
+            .into_iter()
+            .map(|(index, score)| (self.items[index].clone(), score))
+            .collect()
     }
 }
 
@@ -200,6 +206,9 @@ fn walk(node: &Value, folder: &str, source: &'static str, out: &mut Vec<Bookmark
         };
         out.push(Bookmark {
             pinyin: search::pinyin_of(&title),
+            title_lower: title.to_lowercase(),
+            url_lower: url.to_lowercase(),
+            folder_lower: folder.to_lowercase(),
             title,
             url: url.to_string(),
             folder: folder.to_string(),

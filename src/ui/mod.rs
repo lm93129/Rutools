@@ -9,13 +9,15 @@ mod quick_launch;
 pub mod settings;
 mod workbench;
 
+use std::sync::Arc;
+
 use cpui::{
     App, AppControl, Bitmap, Color, ColorStop, CursorIcon, GradientShape, IconName, Key, KeyCode,
     Options, Rect, Response, Shortcut, Side, Sizing, Ui, Window,
 };
 use cpui_desktop::{
-    Acquired, Event as DesktopEvent, GlobalShortcuts, SingleInstance, Tray, TrayEvent, TrayItem,
-    TrayMenu,
+    Acquired, Error as DesktopError, Event as DesktopEvent, GlobalShortcuts, SingleInstance, Tray,
+    TrayEvent, TrayItem, TrayMenu,
 };
 
 use crate::plugins::{
@@ -208,7 +210,8 @@ struct SearchCacheKey {
 
 struct CachedSearch {
     key: SearchCacheKey,
-    hits: Vec<Hit>,
+    hits: Arc<Vec<Hit>>,
+    file_pending: bool,
     query_ms: f32,
     cached_at: std::time::Instant,
 }
@@ -276,6 +279,12 @@ struct State {
     palette_restore_focus: bool,
     /// 应用 / 剪贴板 / 文件 / 窗口的统一检索。
     launcher: Launcher,
+    /// 后台可覆盖文件搜索器：防止文件扫描与 metadata 阻塞 UI 主线程。
+    file_search: launcher::AsyncFileSearch,
+    /// 剪贴板图片缩略图缓存（按 hash 缓存，避免每帧读盘解码 `.dib`）。
+    clip_thumbs: std::collections::HashMap<u64, Option<Bitmap>>,
+    /// 各搜索界面最近一次的文件模式结果，异步搜索中暂留显示避免闪烁为空。
+    last_file_hits: [Option<Arc<Vec<Hit>>>; 3],
     /// 索引版本：应用、剪贴板、文件、设置或使用记录有更新时自增，用来让结果缓存失效。
     hits_version: u64,
     /// 搜索结果缓存：避免鼠标移动或重绘时每帧重跑检索与数百次 metadata 查询。
@@ -584,12 +593,19 @@ impl State {
     pub(crate) fn invalidate_search_cache(&mut self) {
         self.hits_version = self.hits_version.wrapping_add(1);
         self.search_cache = None;
+        self.file_search.invalidate();
+        self.clip_thumbs.clear();
     }
 
-    /// 带短期缓存的统一检索：索引与条件未变时直接复用上一帧结果。
-    fn cached_search(&mut self, surface: u8, raw: &str, opts: launcher::SearchOptions) -> Vec<Hit> {
+    /// 瞬时检索 + 可覆盖异步文件搜索：绝不在 UI 主线程执行全盘扫描或磁盘 metadata。
+    fn cached_search(
+        &mut self,
+        surface: u8,
+        raw: &str,
+        opts: launcher::SearchOptions,
+    ) -> (Arc<Vec<Hit>>, bool) {
         let parsed = crate::search::parse(raw);
-        let bypass = parsed.mode == crate::search::Mode::Content
+        let content_bypass = parsed.mode == crate::search::Mode::Content
             && self.launcher.content_pending(&parsed.text);
         let key = SearchCacheKey {
             surface,
@@ -599,28 +615,98 @@ impl State {
             hits_version: self.hits_version,
             content_search: self.store.content_search,
         };
-        if !bypass
+        if !content_bypass
             && let Some(cached) = &self.search_cache
             && cached.key == key
+            && !cached.file_pending
             && cached.cached_at.elapsed() < std::time::Duration::from_secs(3)
         {
             self.query_ms = cached.query_ms;
-            return cached.hits.clone();
+            return (Arc::clone(&cached.hits), false);
         }
         let started = std::time::Instant::now();
         let now = crate::store::now_secs();
-        let hits = self.launcher.search(raw, &self.store, now, opts);
-        let ms = started.elapsed().as_secs_f32() * 1000.0;
-        self.query_ms = ms;
-        if !bypass {
+        if parsed.mode == crate::search::Mode::Content {
+            let hits = Arc::new(self.launcher.search(raw, &self.store, now, opts));
+            let ms = started.elapsed().as_secs_f32() * 1000.0;
+            self.query_ms = ms;
+            if !content_bypass {
+                self.search_cache = Some(CachedSearch {
+                    key,
+                    hits: Arc::clone(&hits),
+                    file_pending: false,
+                    query_ms: ms,
+                    cached_at: std::time::Instant::now(),
+                });
+            }
+            return (hits, false);
+        }
+
+        let instant = self.launcher.search_instant(raw, &self.store, now, opts);
+        let instant_ms = started.elapsed().as_secs_f32() * 1000.0;
+        let slot = (surface as usize).min(2);
+        if !instant.wants_files {
+            let hits = Arc::new(Launcher::merge_with_files(&instant, &[], opts));
+            self.query_ms = instant_ms;
             self.search_cache = Some(CachedSearch {
                 key,
-                hits: hits.clone(),
-                query_ms: ms,
+                hits: Arc::clone(&hits),
+                file_pending: false,
+                query_ms: instant_ms,
                 cached_at: std::time::Instant::now(),
             });
+            return (hits, false);
         }
-        hits
+
+        let file_key = launcher::FileSearchKey {
+            query: instant.parsed.text.clone(),
+            recent_mode: instant.recent_files_mode,
+            file_kind: instant.file_kind,
+            file_sort: instant.file_sort,
+            file_limit: instant.file_limit,
+            index_version: self.hits_version,
+        };
+        let snapshot = self.launcher.files.snapshot();
+        match self
+            .file_search
+            .lookup_or_dispatch(file_key, snapshot, &self.store, now)
+        {
+            launcher::FileSearchPoll::Ready(file_hits, file_ms) => {
+                let hits = Arc::new(Launcher::merge_with_files(&instant, file_hits, opts));
+                let ms = instant_ms + file_ms;
+                self.query_ms = ms;
+                if instant.parsed.mode == crate::search::Mode::Files {
+                    self.last_file_hits[slot] = Some(Arc::clone(&hits));
+                }
+                self.search_cache = Some(CachedSearch {
+                    key,
+                    hits: Arc::clone(&hits),
+                    file_pending: false,
+                    query_ms: ms,
+                    cached_at: std::time::Instant::now(),
+                });
+                (hits, false)
+            }
+            launcher::FileSearchPoll::Pending => {
+                self.query_ms = instant_ms;
+                let hits = if instant.parsed.mode == crate::search::Mode::Files {
+                    self.last_file_hits[slot]
+                        .as_ref()
+                        .map(Arc::clone)
+                        .unwrap_or_else(|| Arc::new(Vec::new()))
+                } else {
+                    Arc::new(Launcher::merge_with_files(&instant, &[], opts))
+                };
+                self.search_cache = Some(CachedSearch {
+                    key,
+                    hits: Arc::clone(&hits),
+                    file_pending: true,
+                    query_ms: instant_ms,
+                    cached_at: std::time::Instant::now(),
+                });
+                (hits, true)
+            }
+        }
     }
 
     /// 把焦点还给唤起前的窗口。
@@ -668,21 +754,29 @@ impl State {
         self.hotkey_ok = false;
     }
 
-    /// 注册一个全局唤醒组合键；失败时打印原因并返回 false。
-    fn try_register_summon(&mut self, value: &str) -> bool {
+    /// 同步托盘悬停提示里的全局唤醒快捷键文案。
+    fn sync_tray_tooltip(&self) {
+        if let Some(tray) = &self.tray {
+            let tip = summon_tooltip(&self.store.keys.summon);
+            tray.set_tooltip(&tip);
+        }
+    }
+
+    /// 注册一个全局唤醒组合键；失败时打印原因并返回可读的错误提示。
+    fn try_register_summon(&mut self, value: &str) -> Result<(), String> {
         let Some(shortcut) = Shortcut::parse(value) else {
             self.hotkey_ok = false;
-            return false;
+            return Err("无效的组合键".to_string());
         };
         match self.shortcuts.register(shortcut, "唤起 rutools") {
             Ok(()) => {
                 self.hotkey_ok = true;
-                true
+                Ok(())
             }
             Err(e) => {
                 eprintln!("global shortcut register failed: {e}");
                 self.hotkey_ok = false;
-                false
+                Err(summon_register_error(&e).to_string())
             }
         }
     }
@@ -697,14 +791,21 @@ impl State {
         }
         self.capture = Some(target);
         self.capture_error = None;
+        if let Some(hwnd) = window_hwnd(ui) {
+            let waker = ui.waker();
+            crate::platform::begin_alt_space_capture(hwnd, move || waker.wake());
+        }
         ui.clear_focus();
         ui.request_repaint();
     }
 
     fn cancel_capture(&mut self, ui: &mut Ui<'_>) {
+        crate::platform::end_alt_space_capture();
         if self.capture == Some(Capture::Summon) {
             let value = self.store.keys.summon.clone();
-            self.try_register_summon(&value);
+            if !value.is_empty() {
+                let _ = self.try_register_summon(&value);
+            }
         }
         self.capture = None;
         self.capture_error = None;
@@ -712,10 +813,14 @@ impl State {
     }
 
     fn clear_shortcut(&mut self, target: Capture, ui: &mut Ui<'_>) {
+        crate::platform::end_alt_space_capture();
         if target == Capture::Summon {
             self.unregister_summon();
         }
         self.store.set_key(target.key_name(), "");
+        if target == Capture::Summon {
+            self.sync_tray_tooltip();
+        }
         self.capture = None;
         self.capture_error = None;
         ui.toast(format!("已清除「{}」", target.title()))
@@ -772,19 +877,20 @@ impl State {
         if let Some(name) = self.shortcut_conflict(target, &text) {
             return Err(format!("与「{name}」冲突"));
         }
+        if target != Capture::Summon && is_alt_space(shortcut) {
+            return Err("Alt+Space 仅支持设为全局唤醒快捷键".to_string());
+        }
         match target {
             Capture::Summon => {
-                let old = self.store.keys.summon.clone();
                 self.unregister_summon();
-                if !self.try_register_summon(&text) {
-                    // 新组合被系统拒绝时，恢复旧组合，录制框保持打开。
-                    self.try_register_summon(&old);
-                    return Err("系统拒绝了该组合键，可能已被占用".to_string());
-                }
+                // 失败时不在此恢复旧热键，避免用户随后按取消时重复注册旧热键误报 Taken。
+                self.try_register_summon(&text)?;
                 self.store.set_key("summon", &text);
+                self.sync_tray_tooltip();
             }
             _ => self.store.set_key(target.key_name(), &text),
         }
+        crate::platform::end_alt_space_capture();
         self.capture = None;
         self.capture_error = None;
         ui.toast(format!("已设置「{}」：{}", target.title(), shortcut))
@@ -796,14 +902,17 @@ impl State {
     fn reset_summon_shortcut(&mut self, ui: &mut Ui<'_>) {
         let old = self.store.keys.summon.clone();
         self.unregister_summon();
-        if self.try_register_summon(store::DEFAULT_SUMMON) {
+        if self.try_register_summon(store::DEFAULT_SUMMON).is_ok() {
             self.store.set_key("summon", store::DEFAULT_SUMMON);
             ui.toast("全局唤醒已恢复默认").key("settings-toast");
         } else {
-            self.try_register_summon(&old);
+            if !old.is_empty() {
+                let _ = self.try_register_summon(&old);
+            }
             ui.toast("默认组合键注册失败，已恢复原设置")
                 .key("settings-toast");
         }
+        self.sync_tray_tooltip();
         ui.request_repaint();
     }
 
@@ -812,15 +921,18 @@ impl State {
         self.unregister_summon();
         self.store.reset_all_keys();
         let summon = self.store.keys.summon.clone();
-        if !self.try_register_summon(&summon) {
+        if self.try_register_summon(&summon).is_err() {
             // 默认组合被占用时保留原来的全局热键，其它快捷键仍恢复默认。
             self.store.set_key("summon", &old);
-            self.try_register_summon(&old);
+            if !old.is_empty() {
+                let _ = self.try_register_summon(&old);
+            }
             ui.toast("默认全局热键注册失败，已保留原全局热键")
                 .key("settings-toast");
         } else {
             ui.toast("快捷键已全部恢复默认").key("settings-toast");
         }
+        self.sync_tray_tooltip();
         ui.request_repaint();
     }
 
@@ -1034,20 +1146,42 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+fn summon_tooltip(summon: &str) -> String {
+    Shortcut::parse(summon)
+        .map(|shortcut| format!("rutools · {shortcut} 唤起"))
+        .unwrap_or_else(|| "rutools · 全局唤醒未设置".to_string())
+}
+
+fn summon_register_error(err: &DesktopError) -> &'static str {
+    match err {
+        DesktopError::Taken => "该组合键已被其他程序占用",
+        DesktopError::Unsupported => "系统不支持注册该组合键",
+        _ => "系统拒绝了该组合键，可能已被占用",
+    }
+}
+
+fn is_alt_space(shortcut: Shortcut) -> bool {
+    shortcut == Shortcut::new(Key::Space).alt()
+}
+
+fn window_hwnd(ui: &Ui<'_>) -> Option<isize> {
+    use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let handle = ui.window_handle().ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
+        _ => None,
+    }
+}
+
 /// 把正在绘制的窗口裁成四个圆角（Windows 11 起生效）。
 ///
 /// 同一个窗口只设置一次：`done` 记录处理过的窗口句柄；悬浮条隐藏后再显示、取色浮窗
 /// 关掉再打开都会拿到新句柄，各自还会再设一次。
 fn round_window(ui: &Ui<'_>, done: &mut Vec<isize>) {
-    use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-
-    let Ok(handle) = ui.window_handle() else {
+    let Some(hwnd) = window_hwnd(ui) else {
         return;
     };
-    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
-        return;
-    };
-    let hwnd = win32.hwnd.get();
     if done.contains(&hwnd) {
         return;
     }
@@ -1214,9 +1348,15 @@ pub(crate) fn paint_backdrop(ui: &mut Ui<'_>, t: &Tokens) {
 
 impl App for State {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        self.launcher.files.set_waker(ui.waker());
+        let waker = ui.waker();
+        self.launcher.files.set_waker(waker.clone());
+        self.file_search.set_waker(waker);
         if self.launcher.poll() {
             self.invalidate_search_cache();
+        }
+        // 注意：只清 search_cache，绝不递增 hits_version，否则会导致文件搜索死循环重新派发。
+        if self.file_search.poll() {
+            self.search_cache = None;
         }
         let window = ui.window();
         if window == palette_window() {
@@ -1265,9 +1405,14 @@ impl App for State {
             return;
         }
         self.instance.wake_with(app.waker());
-        self.launcher.files.set_waker(app.waker());
+        let waker = app.waker();
+        self.launcher.files.set_waker(waker.clone());
+        self.file_search.set_waker(waker);
         if self.launcher.poll() {
             self.invalidate_search_cache();
+        }
+        if self.file_search.poll() {
+            self.search_cache = None;
         }
         if self.launcher.refresh_windows(crate::store::now_secs()) {
             self.invalidate_search_cache();
@@ -1383,9 +1528,7 @@ impl App for State {
                 if let Some(icon) = app_icon() {
                     match Tray::new("com.rutools.launcher", &icon) {
                         Ok(tray) => {
-                            let tip = Shortcut::parse(&self.store.keys.summon)
-                                .map(|shortcut| format!("rutools · {shortcut} 唤起"))
-                                .unwrap_or_else(|| "rutools · 全局唤醒未设置".to_string());
+                            let tip = summon_tooltip(&self.store.keys.summon);
                             tray.set_tooltip(&tip);
                             tray.set_menu(
                                 &TrayMenu::new()
@@ -1597,6 +1740,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             close_palette: false,
             palette_restore_focus: false,
             launcher: Launcher::with_file_settings(file_settings),
+            file_search: launcher::AsyncFileSearch::new(),
+            clip_thumbs: std::collections::HashMap::new(),
+            last_file_hits: [None, None, None],
             hits_version: 0,
             search_cache: None,
             action_panel: false,
@@ -1635,7 +1781,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{NAV, SidebarState, View, calc_paper_plugin_index};
+    use super::{
+        DesktopError, Key, NAV, Shortcut, SidebarState, View, calc_paper_plugin_index,
+        is_alt_space, summon_register_error,
+    };
 
     #[test]
     fn nav_shows_only_plugin_categories() {
@@ -1741,5 +1890,33 @@ mod tests {
         s.on_view_change(View::Plugin(0), View::QuickLaunch);
         assert!(s.open);
         assert!(s.nav_open);
+    }
+
+    #[test]
+    fn alt_space_round_trips_and_matches_exact_combo() {
+        let alt_space = Shortcut::new(Key::Space).alt();
+        assert_eq!(Shortcut::parse("alt-space"), Some(alt_space));
+        assert_eq!(alt_space.to_text().as_deref(), Some("alt-space"));
+        assert_eq!(alt_space.to_string(), "Alt+Space");
+        assert!(is_alt_space(alt_space));
+        assert!(!is_alt_space(alt_space.ctrl()));
+        assert!(!is_alt_space(alt_space.shift()));
+        assert!(!is_alt_space(Shortcut::new(Key::Space)));
+    }
+
+    #[test]
+    fn summon_register_error_maps_to_clear_messages() {
+        assert_eq!(
+            summon_register_error(&DesktopError::Taken),
+            "该组合键已被其他程序占用"
+        );
+        assert_eq!(
+            summon_register_error(&DesktopError::Unsupported),
+            "系统不支持注册该组合键"
+        );
+        assert_eq!(
+            summon_register_error(&DesktopError::Unavailable("x".into())),
+            "系统拒绝了该组合键，可能已被占用"
+        );
     }
 }

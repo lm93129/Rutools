@@ -323,9 +323,9 @@ impl State {
         }
 
         let raw_query = self.query.clone();
-        let hits = if empty {
+        let (hits, file_pending) = if empty {
             self.query_ms = 0.0;
-            Vec::new()
+            (std::sync::Arc::new(Vec::new()), false)
         } else {
             self.cached_search(
                 1,
@@ -341,6 +341,7 @@ impl State {
             self.selected = n - 1;
         }
         let parsed = search::parse(&self.query);
+        let composing = !ui.input().preedit.is_empty();
         let content_pending =
             parsed.mode == search::Mode::Content && self.launcher.content_pending(&parsed.text);
         if content_pending {
@@ -360,7 +361,9 @@ impl State {
         let mut activate: Option<(Hit, ActionKind)> = None;
         let mut capture_text = false;
 
-        if empty {
+        if composing {
+            // IME 组合期间保留 Escape / 方向键 / Tab / Enter 给输入法处理，避免选词或取消被吞。
+        } else if empty {
             self.action_panel = false;
             if ui.take_key(Key::Escape) {
                 self.hide_palette(ui);
@@ -383,6 +386,7 @@ impl State {
                 self.action_panel = false;
             }
             if ui.take_key(Key::Enter)
+                && !(parsed.mode == search::Mode::Files && file_pending)
                 && let Some(hit) = hits.get(self.selected).cloned()
                 && let Some(action) = actions.get(self.action_index)
             {
@@ -451,7 +455,7 @@ impl State {
                 self.action_index = 0;
             }
             let enter = ui.take_key(Key::Enter);
-            if enter && n > 0 {
+            if enter && n > 0 && !(parsed.mode == search::Mode::Files && file_pending) {
                 let ctrl = ui.input().command;
                 if let Some(hit) = hits.get(self.selected).cloned() {
                     let kind = if ctrl {
@@ -582,7 +586,12 @@ impl State {
                         .items_center()
                         .gap(4)
                         .children(|ui| {
-                            ui.text("没有找到匹配的结果")
+                            let empty_title = if parsed.mode == search::Mode::Files && file_pending {
+                                "正在搜索文件…"
+                            } else {
+                                "没有找到匹配的结果"
+                            };
+                            ui.text(empty_title)
                                 .text_size(font_px(12.0))
                                 .text_color(tokens.text);
                             let empty_hint = if parsed.mode == search::Mode::Content {
@@ -596,6 +605,8 @@ impl State {
                                 } else {
                                     "Windows Search 索引中没有匹配内容".to_string()
                                 }
+                            } else if parsed.mode == search::Mode::Files && file_pending {
+                                "正在检索本地文件索引…".to_string()
                             } else {
                                 parsed.mode.empty_hint().to_string()
                             };
@@ -677,8 +688,9 @@ impl State {
                             .note()
                             .map(|note| format!(" · {note}"))
                             .unwrap_or_default();
+                        let searching = if file_pending { " · 搜索中…" } else { "" };
                         ui.text(format!(
-                            "{} 个结果{mode} · {:.1} ms · 唤起 {:.0} ms{note}",
+                            "{} 个结果{mode} · {:.1} ms · 唤起 {:.0} ms{note}{searching}",
                             n, self.query_ms, self.summon_ms
                         ))
                         .text_size(font_px(10.0))

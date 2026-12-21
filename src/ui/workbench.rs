@@ -21,7 +21,14 @@ impl State {
         let tokens = self.tokens();
         let Some(target) = self.capture else { return };
         ui.clear_focus();
-        if let Some(shortcut) = ui.input().shortcuts.first().copied() {
+        let alt_space = platform::take_captured_alt_space();
+        let captured = ui
+            .input()
+            .shortcuts
+            .first()
+            .copied()
+            .or_else(|| alt_space.then(|| Shortcut::new(Key::Space).alt()));
+        if let Some(shortcut) = captured {
             let plain = shortcut.mods == Mods::default();
             if plain && shortcut.key == KeyCode::Named(Key::Escape) {
                 self.cancel_capture(ui);
@@ -109,16 +116,21 @@ impl State {
         }
     }
 
-    /// 剪贴板图片的缩略图（按 hash 查）。
-    pub(super) fn clip_thumb(&self, hash: u64) -> Option<Bitmap> {
-        let index = self
+    /// 剪贴板图片的缩略图（按 hash 缓存，避免每帧读盘解码 `.dib`）。
+    pub(super) fn clip_thumb(&mut self, hash: u64) -> Option<Bitmap> {
+        if let Some(cached) = self.clip_thumbs.get(&hash) {
+            return cached.clone();
+        }
+        let thumb = self
             .launcher
             .clips
             .entries()
             .iter()
-            .position(|entry| entry.hash == hash)?;
-        let (width, height, rgba) = self.launcher.clips.thumbnail(index, 28)?;
-        Bitmap::from_rgba(width, height, rgba)
+            .position(|entry| entry.hash == hash)
+            .and_then(|index| self.launcher.clips.thumbnail(index, 28))
+            .and_then(|(width, height, rgba)| Bitmap::from_rgba(width, height, rgba));
+        self.clip_thumbs.insert(hash, thumb.clone());
+        thumb
     }
 
     pub(super) fn open_item(&mut self, ui: &mut Ui<'_>, item: &Item) {
@@ -189,7 +201,13 @@ impl State {
         }
         let page_blocks_escape = matches!(self.view, View::Plugin(i)
             if self.pages.get(i).and_then(|p| p.as_deref()).is_some_and(|p| p.blocks_escape()));
-        if !self.quit_ask && !self.clear_ask && !page_blocks_escape && ui.take_key(Key::Escape) {
+        let composing = !ui.input().preedit.is_empty();
+        if !composing
+            && !self.quit_ask
+            && !self.clear_ask
+            && !page_blocks_escape
+            && ui.take_key(Key::Escape)
+        {
             if !self.dropped.is_empty() {
                 self.dropped.clear();
             } else if self.action_panel {
@@ -820,7 +838,8 @@ impl State {
     pub(super) fn search_ui(&mut self, ui: &mut Ui<'_>, submitted: bool, t: &Tokens) {
         let raw = self.search.clone();
         let parsed = search::parse(&raw);
-        let hits = self.cached_search(
+        let composing = !ui.input().preedit.is_empty();
+        let (hits, file_pending) = self.cached_search(
             0,
             &raw,
             launcher::SearchOptions::WORKBENCH
@@ -846,7 +865,9 @@ impl State {
         let mut action_click: Option<ActionKind> = None;
         let mut close_actions = false;
 
-        if self.action_panel {
+        if composing {
+            // IME 组合期间不抢占方向键 / Tab / Enter / Escape。
+        } else if self.action_panel {
             let actions = hits
                 .get(self.selected)
                 .map(launcher::actions)
@@ -864,6 +885,7 @@ impl State {
                 close_actions = true;
             }
             if ui.take_key(Key::Enter)
+                && !(parsed.mode == search::Mode::Files && file_pending)
                 && let Some(hit) = hits.get(self.selected).cloned()
                 && let Some(action) = actions.get(self.action_index)
             {
@@ -930,7 +952,7 @@ impl State {
                 self.action_index = 0;
             }
             let enter = ui.take_key(Key::Enter) || submitted;
-            if enter && n > 0 {
+            if enter && n > 0 && !(parsed.mode == search::Mode::Files && file_pending) {
                 let ctrl = ui.input().command;
                 if let Some(hit) = hits.get(self.selected).cloned() {
                     let kind = if ctrl {
@@ -996,6 +1018,8 @@ impl State {
                     .unwrap_or_default();
                 let pending = if content_pending {
                     " · 内容搜索中…"
+                } else if file_pending {
+                    " · 文件搜索中…"
                 } else {
                     ""
                 };
@@ -1024,7 +1048,12 @@ impl State {
                 t.radius,
             )
             .children(|ui| {
-                ui.text("没有找到匹配的结果")
+                let empty_title = if parsed.mode == search::Mode::Files && file_pending {
+                    "正在搜索文件…"
+                } else {
+                    "没有找到匹配的结果"
+                };
+                ui.text(empty_title)
                     .text_size(font_px(12.0))
                     .text_color(t.text);
                 let empty_hint = if parsed.mode == search::Mode::Content {
@@ -1037,6 +1066,8 @@ impl State {
                     } else {
                         "Windows Search 索引中没有匹配的文件内容".to_string()
                     }
+                } else if parsed.mode == search::Mode::Files && file_pending {
+                    "正在检索本地文件索引…".to_string()
                 } else if parsed.mode == search::Mode::Files && self.file_kind != 0 {
                     "当前类型没有匹配；按 Tab 切换类型".to_string()
                 } else {

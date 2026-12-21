@@ -3,8 +3,9 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::search::{self, Pinyin};
 use crate::store::FileSettings;
@@ -66,8 +67,221 @@ pub struct FileIndex {
     names: String,
     entries: Vec<u64>,
     pub(super) built_at: u64,
-    /// 按需生成的文件名拼音缓存；Vec 内仅存指针，汉字文件名才分配 Pinyin。
-    pinyin: OnceLock<Vec<Option<Box<Pinyin>>>>,
+    /// 紧凑拼音缓存：仅存含汉字的条目 `(entry_index, Pinyin)`，按 `entry_index` 严格升序。
+    pinyin: OnceLock<Vec<(u32, Box<Pinyin>)>>,
+}
+
+const PARALLEL_THRESHOLD: usize = 32_768;
+
+/// 预编译查询：无 ASCII 字母时直走标准库 `str::find`（Two-Way + SIMD），
+/// 含 ASCII 字母时用首尾字节预过滤 + `(b | 0x20)` 大小写不敏感匹配。
+struct PreparedQuery {
+    raw: String,
+    lower_bytes: Vec<u8>,
+    has_ascii_alpha: bool,
+    first: u8,
+    first_is_alpha: bool,
+    last: u8,
+    last_is_alpha: bool,
+}
+
+impl PreparedQuery {
+    fn new(query: &str) -> Self {
+        let lower = query.to_lowercase();
+        let lower_bytes = lower.into_bytes();
+        let has_ascii_alpha = lower_bytes.iter().any(u8::is_ascii_lowercase);
+        let first = lower_bytes.first().copied().unwrap_or(0);
+        let first_is_alpha = first.is_ascii_lowercase();
+        let last = lower_bytes.last().copied().unwrap_or(0);
+        let last_is_alpha = last.is_ascii_lowercase();
+        Self {
+            raw: query.to_string(),
+            lower_bytes,
+            has_ascii_alpha,
+            first,
+            first_is_alpha,
+            last,
+            last_is_alpha,
+        }
+    }
+
+    #[inline]
+    fn find_in(&self, hay: &str) -> Option<usize> {
+        let n = self.lower_bytes.as_slice();
+        if n.is_empty() || n.len() > hay.len() {
+            return None;
+        }
+        if !self.has_ascii_alpha {
+            return hay.find(&self.raw);
+        }
+        let h = hay.as_bytes();
+        let nlen = n.len();
+        let max_start = h.len() - nlen;
+        let last_off = nlen - 1;
+        let mut start = 0usize;
+        while start <= max_start {
+            let hb = h[start];
+            let first_ok = if self.first_is_alpha {
+                (hb | 0x20) == self.first
+            } else {
+                hb == self.first
+            };
+            if first_ok {
+                let h_last = h[start + last_off];
+                let last_ok = if self.last_is_alpha {
+                    (h_last | 0x20) == self.last
+                } else {
+                    h_last == self.last
+                };
+                if last_ok {
+                    let mut matched = true;
+                    for offset in 1..last_off {
+                        let nb = n[offset];
+                        let mb = h[start + offset];
+                        let ok = if nb.is_ascii_lowercase() {
+                            (mb | 0x20) == nb
+                        } else {
+                            mb == nb
+                        };
+                        if !ok {
+                            matched = false;
+                            break;
+                        }
+                    }
+                    if matched {
+                        return Some(start);
+                    }
+                }
+            }
+            start += 1;
+        }
+        None
+    }
+}
+
+struct SearchTask {
+    index: Arc<FileIndex>,
+    query: Arc<PreparedQuery>,
+    start: usize,
+    end: usize,
+    cap: usize,
+    tx: Sender<Vec<(i32, usize)>>,
+}
+
+struct SearchPool {
+    workers: usize,
+    /// 串行化并发并行检索请求，防止多方同时抢占队列。
+    run_lock: Mutex<()>,
+    queue: Arc<(Mutex<Vec<SearchTask>>, Condvar)>,
+}
+
+impl SearchPool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<SearchPool> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(1, 8);
+            let queue = Arc::new((Mutex::new(Vec::<SearchTask>::new()), Condvar::new()));
+            for id in 0..workers {
+                let shared = Arc::clone(&queue);
+                let _ = std::thread::Builder::new()
+                    .name(format!("rutools-search-{id}"))
+                    .spawn(move || {
+                        loop {
+                            let task = {
+                                let (lock, cvar) = &*shared;
+                                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                while guard.is_empty() {
+                                    guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                                }
+                                guard.pop()
+                            };
+                            if let Some(task) = task {
+                                let items = scan_name_range(
+                                    &task.index,
+                                    &task.query,
+                                    task.start,
+                                    task.end,
+                                    task.cap,
+                                );
+                                let _ = task.tx.send(items);
+                            }
+                        }
+                    });
+            }
+            SearchPool {
+                workers,
+                run_lock: Mutex::new(()),
+                queue,
+            }
+        })
+    }
+
+    fn search_names(
+        &self,
+        index: &Arc<FileIndex>,
+        query: &Arc<PreparedQuery>,
+        cap: usize,
+    ) -> Vec<(i32, usize)> {
+        let _guard = self.run_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let len = index.entries.len();
+        let worker_count = self.workers.min(len.max(1));
+        let chunk = len.div_ceil(worker_count);
+        let (tx, rx) = mpsc::channel();
+        let mut dispatched = 0usize;
+        {
+            let (lock, cvar) = &*self.queue;
+            let mut tasks = lock.lock().unwrap_or_else(|e| e.into_inner());
+            for worker in 0..worker_count {
+                let start = worker * chunk;
+                let end = (start + chunk).min(len);
+                if start >= end {
+                    continue;
+                }
+                tasks.push(SearchTask {
+                    index: Arc::clone(index),
+                    query: Arc::clone(query),
+                    start,
+                    end,
+                    cap,
+                    tx: tx.clone(),
+                });
+                dispatched += 1;
+            }
+            cvar.notify_all();
+        }
+        drop(tx);
+        let mut merged = Vec::with_capacity(dispatched * cap.min(32));
+        for _ in 0..dispatched {
+            if let Ok(items) = rx.recv() {
+                merged.extend(items);
+            }
+        }
+        merged
+    }
+}
+
+fn scan_name_range(
+    index: &FileIndex,
+    pq: &PreparedQuery,
+    start: usize,
+    end: usize,
+    cap: usize,
+) -> Vec<(i32, usize)> {
+    let mut heap: BinaryHeap<Reverse<(i32, usize)>> = BinaryHeap::with_capacity(cap + 1);
+    for idx in start..end {
+        let entry = index.entries[idx];
+        let name = index.name(entry);
+        if let Some(score) = score_name_prepared(pq, name, entry_is_dir(entry)) {
+            heap.push(Reverse((score, idx)));
+            if heap.len() > cap {
+                heap.pop();
+            }
+        }
+    }
+    heap.into_iter().map(|Reverse(item)| item).collect()
 }
 
 impl FileIndex {
@@ -99,57 +313,52 @@ impl FileIndex {
         ))
     }
 
-    /// 在内存里并行扫一遍名字；返回按分数排序的条目。
-    pub fn search(&self, query: &str, limit: usize) -> Vec<(FileEntry, i32)> {
+    /// 复用常驻线程池搜索（条目数少于阈值时直接单线程扫描，无线程开销）。
+    pub fn search_arc(index: &Arc<FileIndex>, query: &str, limit: usize) -> Vec<(FileEntry, i32)> {
         let query = query.trim();
-        if query.chars().count() < 2 || self.entries.is_empty() {
+        if query.chars().count() < 2 || index.entries.is_empty() || limit == 0 {
             return Vec::new();
         }
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(1, 8)
-            .min(self.entries.len().max(1));
-        let chunk = self.entries.len().div_ceil(workers);
+        let pq = Arc::new(PreparedQuery::new(query));
         let cap = limit.saturating_mul(3).max(16);
-        let mut merged: Vec<(i32, usize)> = Vec::new();
-        std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for worker in 0..workers {
-                let start = worker * chunk;
-                let end = (start + chunk).min(self.entries.len());
-                if start >= end {
-                    continue;
-                }
-                handles.push(scope.spawn(move || {
-                    let mut heap: BinaryHeap<Reverse<(i32, usize)>> =
-                        BinaryHeap::with_capacity(cap + 1);
-                    for index in start..end {
-                        let entry = self.entries[index];
-                        let name = self.name(entry);
-                        let score = score_name(query, name, entry_is_dir(entry));
-                        if let Some(score) = score {
-                            heap.push(Reverse((score, index)));
-                            if heap.len() > cap {
-                                heap.pop();
-                            }
-                        }
-                    }
-                    heap.into_iter()
-                        .map(|Reverse(item)| item)
-                        .collect::<Vec<_>>()
-                }));
-            }
-            for handle in handles {
-                if let Ok(items) = handle.join() {
-                    merged.extend(items);
-                }
-            }
-        });
+        let merged = if index.entries.len() >= PARALLEL_THRESHOLD {
+            SearchPool::global().search_names(index, &pq, cap)
+        } else {
+            scan_name_range(index, &pq, 0, index.entries.len(), cap)
+        };
+        index.finish_search(query, &pq, merged, limit, cap)
+    }
+
+    /// 在内存里扫一遍名字（单线程路径，供无 `Arc` 的单测直接调用）。
+    #[cfg(test)]
+    pub fn search(&self, query: &str, limit: usize) -> Vec<(FileEntry, i32)> {
+        let query = query.trim();
+        if query.chars().count() < 2 || self.entries.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let pq = PreparedQuery::new(query);
+        let cap = limit.saturating_mul(3).max(16);
+        let merged = scan_name_range(self, &pq, 0, self.entries.len(), cap);
+        self.finish_search(query, &pq, merged, limit, cap)
+    }
+
+    fn finish_search(
+        &self,
+        query: &str,
+        pq: &PreparedQuery,
+        mut merged: Vec<(i32, usize)>,
+        limit: usize,
+        cap: usize,
+    ) -> Vec<(FileEntry, i32)> {
         merged.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         let mut seen = HashSet::new();
+        let mut name_hit_indices = HashSet::with_capacity(merged.len());
         let mut out = Vec::with_capacity(limit);
         for (score, index) in merged {
+            name_hit_indices.insert(index);
+            if out.len() >= limit {
+                continue;
+            }
             let Some(&entry) = self.entries.get(index) else {
                 continue;
             };
@@ -166,69 +375,93 @@ impl FileIndex {
                 },
                 score,
             ));
-            if out.len() >= limit {
-                break;
-            }
         }
-        // 路径匹配只在文件名命中不足 limit 时补扫：使用有界最小堆避免全量收集排序。
+        // 路径补扫：先扫唯一目录（远少于总条目数），无匹配目录直接跳过条目遍历。
         if out.len() < limit {
-            let mut path_heap: BinaryHeap<Reverse<(i32, usize)>> =
-                BinaryHeap::with_capacity(cap + 1);
-            for index in 0..self.entries.len() {
-                let entry = self.entries[index];
-                let is_dir = entry_is_dir(entry);
-                if score_name(query, self.name(entry), is_dir).is_some() {
-                    continue;
+            let mut matched_dirs: Vec<(u32, i32)> = Vec::new();
+            for dir_id in 0..self.dir_meta.len() {
+                if let Some(base) = score_path_prepared(pq, self.dir(dir_id as u32)) {
+                    matched_dirs.push((dir_id as u32, base));
                 }
-                if let Some(score) = score_path(query, self.dir(entry_dir_id(entry)), is_dir) {
-                    path_heap.push(Reverse((score, index)));
-                    if path_heap.len() > cap {
-                        path_heap.pop();
+            }
+            if !matched_dirs.is_empty() {
+                let mut path_heap: BinaryHeap<Reverse<(i32, usize)>> =
+                    BinaryHeap::with_capacity(cap + 1);
+                if matched_dirs.len() == 1 {
+                    let (target_dir, base) = matched_dirs[0];
+                    for (index, &entry) in self.entries.iter().enumerate() {
+                        if entry_dir_id(entry) != target_dir || name_hit_indices.contains(&index) {
+                            continue;
+                        }
+                        if pq.find_in(self.name(entry)).is_some() {
+                            continue;
+                        }
+                        let score = if entry_is_dir(entry) { base + 5 } else { base };
+                        path_heap.push(Reverse((score, index)));
+                        if path_heap.len() > cap {
+                            path_heap.pop();
+                        }
+                    }
+                } else {
+                    let mut dir_scores = vec![0i32; self.dir_meta.len()];
+                    for (dir_id, base) in matched_dirs {
+                        dir_scores[dir_id as usize] = base;
+                    }
+                    for (index, &entry) in self.entries.iter().enumerate() {
+                        let base = dir_scores[entry_dir_id(entry) as usize];
+                        if base == 0 || name_hit_indices.contains(&index) {
+                            continue;
+                        }
+                        if pq.find_in(self.name(entry)).is_some() {
+                            continue;
+                        }
+                        let score = if entry_is_dir(entry) { base + 5 } else { base };
+                        path_heap.push(Reverse((score, index)));
+                        if path_heap.len() > cap {
+                            path_heap.pop();
+                        }
                     }
                 }
-            }
-            let mut path_hits: Vec<(i32, usize)> =
-                path_heap.into_iter().map(|Reverse(item)| item).collect();
-            path_hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            for (score, index) in path_hits {
-                if out.len() >= limit {
-                    break;
+                let mut path_hits: Vec<(i32, usize)> =
+                    path_heap.into_iter().map(|Reverse(item)| item).collect();
+                path_hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                for (score, index) in path_hits {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    let entry = self.entries[index];
+                    let path = self.path_of(entry);
+                    if !seen.insert(path.clone()) {
+                        continue;
+                    }
+                    out.push((
+                        FileEntry {
+                            name: self.name(entry).to_string(),
+                            path,
+                            pinyin: None,
+                            is_dir: entry_is_dir(entry),
+                        },
+                        score,
+                    ));
                 }
-                let entry = self.entries[index];
-                let path = self.path_of(entry);
-                if !seen.insert(path.clone()) {
-                    continue;
-                }
-                out.push((
-                    FileEntry {
-                        name: self.name(entry).to_string(),
-                        path,
-                        pinyin: None,
-                        is_dir: entry_is_dir(entry),
-                    },
-                    score,
-                ));
             }
         }
-        // 拼音同样只在文件名/路径命中不足时补扫；ASCII 查询才需要。
-        // 缓存已在后台建索引/加载缓存阶段预热，并随增量刷新同步维护。
+        // 拼音补扫：只遍历紧凑拼音切片（仅含汉字的条目），零堆分配直呼 `score_pinyin`。
         if out.len() < limit
             && query
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == ' ')
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b' ')
         {
             let pinyins = self.pinyin.get_or_init(|| build_pinyin_vec(self));
+            let query_lower = query.to_ascii_lowercase();
             let mut pinyin_heap: BinaryHeap<Reverse<(i32, usize)>> =
                 BinaryHeap::with_capacity(cap + 1);
-            for (index, pin_opt) in pinyins.iter().enumerate() {
-                let Some(pin) = pin_opt.as_deref() else {
+            for (entry_idx, pin) in pinyins {
+                let index = *entry_idx as usize;
+                if index >= self.entries.len() || name_hit_indices.contains(&index) {
                     continue;
-                };
-                let Some(&entry) = self.entries.get(index) else {
-                    break;
-                };
-                let name_lower = self.name(entry).to_lowercase();
-                if let Some(score) = search::score_field(query, &name_lower, Some(pin)) {
+                }
+                if let Some(score) = search::score_pinyin(&query_lower, pin) {
                     pinyin_heap.push(Reverse((score - 120, index)));
                     if pinyin_heap.len() > cap {
                         pinyin_heap.pop();
@@ -268,24 +501,31 @@ impl FileIndex {
 
     fn retain_entries(&mut self, mut keep: impl FnMut(u64) -> bool) -> bool {
         let before = self.entries.len();
-        if let Some(pinyins) = self.pinyin.get_mut()
-            && pinyins.len() == self.entries.len()
-        {
+        if let Some(pinyins) = self.pinyin.get_mut() {
+            let mut old_pins = std::mem::take(pinyins).into_iter().peekable();
             let mut write = 0usize;
             for read in 0..self.entries.len() {
+                let matched_pin = if old_pins
+                    .peek()
+                    .is_some_and(|(idx, _)| *idx as usize == read)
+                {
+                    old_pins.next().map(|(_, pin)| pin)
+                } else {
+                    None
+                };
                 if keep(self.entries[read]) {
                     if write != read {
                         self.entries[write] = self.entries[read];
-                        pinyins.swap(write, read);
+                    }
+                    if let Some(pin) = matched_pin {
+                        pinyins.push((write as u32, pin));
                     }
                     write += 1;
                 }
             }
             self.entries.truncate(write);
-            pinyins.truncate(write);
         } else {
             self.entries.retain(|entry| keep(*entry));
-            self.pinyin.take();
         }
         self.entries.len() != before
     }
@@ -336,16 +576,6 @@ impl FileIndex {
         self.entries = new_entries;
     }
 
-    pub(super) fn snapshot(&self) -> IndexSnapshot {
-        IndexSnapshot {
-            dir_names: self.dir_names.clone(),
-            dir_meta: self.dir_meta.clone(),
-            names: self.names.clone(),
-            entries: self.entries.clone(),
-            built_at: self.built_at,
-        }
-    }
-
     fn intern_dir(&mut self, path: &Path) -> Option<(u32, bool)> {
         let key = dir_key_text(path);
         if let Some(&id) = self.dir_ids.get(key.as_str()) {
@@ -386,18 +616,17 @@ impl FileIndex {
             return false;
         }
         self.names.push_str(name);
+        let new_index = self.entries.len();
         self.entries.push(pack_entry(
             name_off as u32,
             name.len() as u16,
             dir_id,
             is_dir,
         ));
-        if let Some(pinyins) = self.pinyin.get_mut() {
-            if pinyins.len() + 1 == self.entries.len() {
-                pinyins.push(pinyin_for_name(name));
-            } else {
-                self.pinyin.take();
-            }
+        if let Some(pinyins) = self.pinyin.get_mut()
+            && let Some(pin) = pinyin_for_name(name)
+        {
+            pinyins.push((new_index as u32, pin));
         }
         true
     }
@@ -669,14 +898,6 @@ impl FileIndex {
     }
 }
 
-pub(super) struct IndexSnapshot {
-    pub(super) dir_names: String,
-    pub(super) dir_meta: Vec<(u32, u16)>,
-    pub(super) names: String,
-    pub(super) entries: Vec<u64>,
-    pub(super) built_at: u64,
-}
-
 static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn save_index_parts(
@@ -732,12 +953,14 @@ fn pinyin_for_name(name: &str) -> Option<Box<Pinyin>> {
     }
 }
 
-fn build_pinyin_vec(index: &FileIndex) -> Vec<Option<Box<Pinyin>>> {
-    index
-        .entries
-        .iter()
-        .map(|entry| pinyin_for_name(index.name(*entry)))
-        .collect()
+fn build_pinyin_vec(index: &FileIndex) -> Vec<(u32, Box<Pinyin>)> {
+    let mut out = Vec::new();
+    for (idx, &entry) in index.entries.iter().enumerate() {
+        if let Some(pin) = pinyin_for_name(index.name(entry)) {
+            out.push((idx as u32, pin));
+        }
+    }
+    out
 }
 
 fn read_u16_reader<R: std::io::Read>(reader: &mut R) -> Option<u16> {
@@ -851,12 +1074,12 @@ impl IndexBuilder {
     }
 }
 
-fn score_name(query: &str, name: &str, is_dir: bool) -> Option<i32> {
-    if name.len() < query.len() {
+fn score_name_prepared(pq: &PreparedQuery, name: &str, is_dir: bool) -> Option<i32> {
+    if name.len() < pq.lower_bytes.len() {
         return None;
     }
-    let pos = find_ci(name, query)?;
-    let qlen = query.len() as i32;
+    let pos = pq.find_in(name)?;
+    let qlen = pq.lower_bytes.len() as i32;
     let nlen = name.len() as i32;
     let mut score = if pos == 0 {
         if nlen == qlen {
@@ -875,22 +1098,24 @@ fn score_name(query: &str, name: &str, is_dir: bool) -> Option<i32> {
     Some(score.max(1))
 }
 
+#[cfg(test)]
+fn score_name(query: &str, name: &str, is_dir: bool) -> Option<i32> {
+    score_name_prepared(&PreparedQuery::new(query), name, is_dir)
+}
+
 /// 路径片段匹配：文件名不中时再看所在目录。分值刻意低于文件名命中。
-fn score_path(query: &str, dir: &str, is_dir: bool) -> Option<i32> {
-    if query.is_empty() || dir.is_empty() {
+fn score_path_prepared(pq: &PreparedQuery, dir: &str) -> Option<i32> {
+    if pq.lower_bytes.is_empty() || dir.is_empty() {
         return None;
     }
-    let pos = find_ci(dir, query)?;
-    let mut score = if pos == 0 {
-        520 - ((dir.len() as i32 - query.len() as i32).clamp(0, 100))
+    let pos = pq.find_in(dir)?;
+    let score = if pos == 0 {
+        520 - ((dir.len() as i32 - pq.lower_bytes.len() as i32).clamp(0, 100))
     } else if is_boundary(dir, pos) {
         450 - (pos as i32 / 4)
     } else {
         320 - (pos as i32 / 8)
     };
-    if is_dir {
-        score += 5;
-    }
     Some(score.max(1))
 }
 
@@ -902,26 +1127,10 @@ fn is_boundary(text: &str, byte_pos: usize) -> bool {
     prev.is_whitespace() || matches!(prev, '-' | '_' | '.' | '/' | '\\' | '(' | '[' | '·')
 }
 
-/// 不分大小写的字节查找；非 ASCII 字节按原样比较。
+/// 不分大小写的字节查找（供单测调用）。
+#[cfg(test)]
 fn find_ci(hay: &str, needle: &str) -> Option<usize> {
-    let h = hay.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() || n.len() > h.len() {
-        return None;
-    }
-    'outer: for start in 0..=h.len() - n.len() {
-        for (offset, byte) in n.iter().enumerate() {
-            if !eq_byte_ci(h[start + offset], *byte) {
-                continue 'outer;
-            }
-        }
-        return Some(start);
-    }
-    None
-}
-
-fn eq_byte_ci(a: u8, b: u8) -> bool {
-    a == b || (a.is_ascii_alphabetic() && b.is_ascii_alphabetic() && a.eq_ignore_ascii_case(&b))
+    PreparedQuery::new(needle).find_in(hay)
 }
 
 #[cfg(test)]
@@ -1075,5 +1284,34 @@ mod tests {
         save_index_parts(&path, "C:", &[(0, 2)], "报", &[bad_entry], 1).unwrap();
         assert!(FileIndex::load(&path).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_arc_and_compact_pinyin_stay_aligned_after_retain() {
+        let mut builder = IndexBuilder::new();
+        builder.push(Path::new("C:\\Users\\me\\Documents\\alpha.txt"), false);
+        builder.push(Path::new("C:\\Users\\me\\Documents\\预算报告.xlsx"), false);
+        builder.push(Path::new("C:\\Users\\me\\Documents\\beta.txt"), false);
+        builder.push(Path::new("C:\\Users\\me\\ProjectX\\方案汇总.docx"), false);
+        let mut index = builder.finish();
+        index.warm_pinyin();
+        // 删除第 1 条 ASCII 文件（alpha.txt）与第 2 条中文文件（预算报告.xlsx），保留方案汇总.docx。
+        let dropped: HashSet<String> = ["alpha.txt", "预算报告.xlsx"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let names_copy = index.names.clone();
+        assert!(index.retain_entries(|entry| {
+            let start = entry_name_off(entry) as usize;
+            let end = start + entry_name_len(entry) as usize;
+            !dropped.contains(&names_copy[start..end])
+        }));
+        let arc = Arc::new(index);
+        let py_hits = FileIndex::search_arc(&arc, "fahz", 5);
+        assert!(py_hits.iter().any(|(f, _)| f.name == "方案汇总.docx"));
+        assert!(!py_hits.iter().any(|(f, _)| f.name == "预算报告.xlsx"));
+        let path_hits = FileIndex::search_arc(&arc, "projectx", 5);
+        assert_eq!(path_hits.len(), 1);
+        assert_eq!(path_hits[0].0.name, "方案汇总.docx");
     }
 }
