@@ -391,35 +391,35 @@ fn hit_row(
         t,
     );
     let (_, resp) = row.children_with_response(|ui| {
-            if let Some(bitmap) = thumb {
-                ui.image(bitmap).size(28, 28);
-            } else {
-                t.card(ui.row().size(28, 28).justify_center().items_center(), 8.0)
-                    .children(|ui| {
-                        ui.text(hit.glyph.as_str())
-                            .text_size(font_px(11.0))
-                            .text_color(t.accent);
-                    });
-            }
-            ui.column().w_fill().gap(1).children(|ui| {
-                ui.text(hit.title.as_str())
-                    .text_size(font_px(12.0))
-                    .font_weight(t.title_weight())
-                    .letter_spacing(t.title_tracking())
-                    .text_color(t.text)
-                    .truncate();
-                ui.text(hit.subtitle.as_str())
-                    .text_size(font_px(9.0))
-                    .text_color(t.muted)
-                    .truncate();
-            });
-            if selected_multi {
-                ui.text("✓").text_size(font_px(10.0)).text_color(t.accent);
-            }
-            ui.text(hit.tag.as_deref().unwrap_or(hit.group.label()))
+        if let Some(bitmap) = thumb {
+            ui.image(bitmap).size(28, 28);
+        } else {
+            t.card(ui.row().size(28, 28).justify_center().items_center(), 8.0)
+                .children(|ui| {
+                    ui.text(hit.glyph.as_str())
+                        .text_size(font_px(11.0))
+                        .text_color(t.accent);
+                });
+        }
+        ui.column().w_fill().gap(1).children(|ui| {
+            ui.text(hit.title.as_str())
+                .text_size(font_px(12.0))
+                .font_weight(t.title_weight())
+                .letter_spacing(t.title_tracking())
+                .text_color(t.text)
+                .truncate();
+            ui.text(hit.subtitle.as_str())
                 .text_size(font_px(9.0))
-                .text_color(t.muted);
+                .text_color(t.muted)
+                .truncate();
         });
+        if selected_multi {
+            ui.text("✓").text_size(font_px(10.0)).text_color(t.accent);
+        }
+        ui.text(hit.tag.as_deref().unwrap_or(hit.group.label()))
+            .text_size(font_px(9.0))
+            .text_color(t.muted);
+    });
     resp
 }
 
@@ -1868,19 +1868,15 @@ mod tests {
             let tokens = at(self.theme).tokens;
             self.rects.clear();
             self.hovered.clear();
-            ui.column()
-                .fill()
-                .p(8)
-                .bg(tokens.card)
-                .children(|ui| {
-                    ui.column().w_fill().gap(OPTION_ROW_GAP).children(|ui| {
-                        for (pos, hit) in self.hits.iter().enumerate() {
-                            let resp = hit_row(ui, hit, pos == self.active, false, &tokens, None);
-                            self.rects.push(resp.rect());
-                            self.hovered.push(resp.hovered());
-                        }
-                    });
+            ui.column().fill().p(8).bg(tokens.card).children(|ui| {
+                ui.column().w_fill().gap(OPTION_ROW_GAP).children(|ui| {
+                    for (pos, hit) in self.hits.iter().enumerate() {
+                        let resp = hit_row(ui, hit, pos == self.active, false, &tokens, None);
+                        self.rects.push(resp.rect());
+                        self.hovered.push(resp.hovered());
+                    }
                 });
+            });
         }
     }
 
@@ -1968,8 +1964,16 @@ mod tests {
             let _ = step_hit_list(&mut ctx, &mut target, &mut app, now);
 
             let sample_pos = |rect: Rect| (rect.x + rect.w - 60.0, rect.y + 4.0);
-            let base_active = rgb_at(&target, sample_pos(app.rects[0]).0, sample_pos(app.rects[0]).1);
-            let base_card = rgb_at(&target, sample_pos(app.rects[1]).0, sample_pos(app.rects[1]).1);
+            let base_active = rgb_at(
+                &target,
+                sample_pos(app.rects[0]).0,
+                sample_pos(app.rects[0]).1,
+            );
+            let base_card = rgb_at(
+                &target,
+                sample_pos(app.rects[1]).0,
+                sample_pos(app.rects[1]).1,
+            );
 
             // 悬停到第 1 项并完成过渡：亮色主题不得经黑色插值发灰，且悬停态必须与背景可区分。
             let p1 = sample_pos(app.rects[1]);
@@ -2004,8 +2008,12 @@ mod tests {
                     let c1 = rgb_at(&target, p1.0, p1.1);
                     let c2 = rgb_at(&target, p2.0, p2.1);
                     assert!(
-                        c1.0 >= 230 && c1.1 >= 230 && c1.2 >= 230
-                            && c2.0 >= 230 && c2.1 >= 230 && c2.2 >= 230,
+                        c1.0 >= 230
+                            && c1.1 >= 230
+                            && c1.2 >= 230
+                            && c2.0 >= 230
+                            && c2.1 >= 230
+                            && c2.2 >= 230,
                         "{} 跨行移动过渡期间出现异常灰黑底色: row1={c1:?}, row2={c2:?}",
                         pack.id
                     );

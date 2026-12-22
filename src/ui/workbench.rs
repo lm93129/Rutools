@@ -1216,12 +1216,12 @@ impl State {
                                     .text_size(font_px(10.0))
                                     .text_color(if active { t.text } else { t.muted });
                             });
-                                if resp.clicked() {
-                                    self.action_index = index;
-                                    action_click = Some(action.kind);
-                                }
+                            if resp.clicked() {
+                                self.action_index = index;
+                                action_click = Some(action.kind);
                             }
-                        });
+                        }
+                    });
                 }
             });
         }
