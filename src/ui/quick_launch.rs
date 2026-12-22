@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 
 use cpui::{Bitmap, CursorIcon, FileDialog, FileDialogOutcome, Response, Ui};
 
-use super::State;
+use super::{State, items};
 use crate::platform;
+use crate::plugins::PLUGINS;
 use crate::store::{self, QuickLaunchEntry};
 use crate::theme::{Tokens, font_px};
 
@@ -47,8 +48,36 @@ impl State {
         ui.request_repaint();
     }
 
+    /// 把一个内置应用/插件加入快捷启动并给出提示。
+    pub(super) fn add_quick_launch_plugin(&mut self, plugin_index: usize, ui: &mut Ui<'_>) -> bool {
+        let Some(plugin) = PLUGINS.get(plugin_index) else {
+            let msg = "未找到对应的内置应用".to_string();
+            self.last_launch = Some(msg.clone());
+            ui.toast(msg).key(TOAST_KEY);
+            ui.request_repaint();
+            return false;
+        };
+        let entry = QuickLaunchEntry {
+            name: plugin.title.to_string(),
+            path: store::quick_plugin_path(plugin.id),
+        };
+        let added = self.store.add_quick_launch([entry]);
+        let msg = if added == 0 {
+            format!("「{}」已在快捷启动中", plugin.title)
+        } else {
+            format!("已将「{}」添加到快捷启动", plugin.title)
+        };
+        self.last_launch = Some(msg.clone());
+        ui.toast(msg).key(TOAST_KEY);
+        ui.request_repaint();
+        true
+    }
+
     /// 读取并缓存快捷启动条目的系统图标，避免每帧调用 SHGetFileInfoW。
-    fn quick_launch_icon(&mut self, path: &str) -> Option<Bitmap> {
+    pub(super) fn quick_launch_icon(&mut self, path: &str) -> Option<Bitmap> {
+        if store::quick_plugin_id(path).is_some() {
+            return None;
+        }
         let key = path.to_ascii_lowercase();
         if let Some(cached) = self.quick_icons.get(&key) {
             return cached.clone();
@@ -130,7 +159,7 @@ impl State {
                 .font_weight(t.title_weight())
                 .letter_spacing(t.title_tracking())
                 .text_color(if hovering { t.primary } else { t.text });
-                ui.text("支持桌面 .lnk 快捷方式、.exe 程序、.url 或文件夹，添加后点击即可快速启动")
+                ui.text("支持拖入 .lnk / .exe / .url / 文件夹，或右键内置应用添加到快捷启动")
                     .text_size(font_px(10.0))
                     .text_color(t.muted);
                 if ui.button("选择文件…").outline().small().clicked() {
@@ -171,12 +200,8 @@ impl State {
                 ui.grid(195).w_fill().gap(10).children(|ui| {
                     for (entry, icon) in entries.into_iter().zip(icons) {
                         let subtitle = quick_subtitle(&entry.path);
-                        let placeholder = entry
-                            .name
-                            .chars()
-                            .next()
-                            .map(|c| c.to_uppercase().to_string())
-                            .unwrap_or_else(|| "▸".to_string());
+                        let placeholder = quick_glyph(&entry);
+                        let is_plugin = entry.plugin_id().is_some();
                         let (remove_resp, card) = t
                             .card(ui.row().w_fill().items_center().gap(10).p(10), t.radius_md)
                             .hover(|s| s.border(1, t.primary.alpha(0.45)))
@@ -230,20 +255,30 @@ impl State {
                         } else if card.clicked() {
                             to_launch = Some((entry.name.clone(), entry.path.clone(), false));
                         }
-                        ui.context_menu(&card).children(|ui| {
-                            if ui.menu_item("启动").clicked() {
-                                to_launch = Some((entry.name.clone(), entry.path.clone(), false));
-                            }
-                            if ui.menu_item("以管理员身份运行").clicked() {
-                                to_launch = Some((entry.name.clone(), entry.path.clone(), true));
-                            }
-                            if ui.menu_item("打开所在位置").clicked() {
-                                to_reveal = Some(entry.path.clone());
+                        let shown = ui.context_menu(&card).children(|ui| {
+                            if is_plugin {
+                                if ui.menu_item("打开").clicked() {
+                                    to_launch =
+                                        Some((entry.name.clone(), entry.path.clone(), false));
+                                }
+                            } else {
+                                if ui.menu_item("启动").clicked() {
+                                    to_launch =
+                                        Some((entry.name.clone(), entry.path.clone(), false));
+                                }
+                                if ui.menu_item("以管理员身份运行").clicked() {
+                                    to_launch =
+                                        Some((entry.name.clone(), entry.path.clone(), true));
+                                }
+                                if ui.menu_item("打开所在位置").clicked() {
+                                    to_reveal = Some(entry.path.clone());
+                                }
                             }
                             if ui.menu_item("移除").danger().clicked() {
                                 to_remove = Some((entry.name.clone(), entry.path.clone()));
                             }
                         });
+                        self.context_menu_open |= shown.is_some();
                     }
                 });
             });
@@ -253,14 +288,22 @@ impl State {
                 .text_color(t.muted);
 
             if let Some((name, path, as_admin)) = to_launch {
-                if platform::shell_execute(Path::new(&path).as_os_str(), None, as_admin) {
+                if let Some(plugin_id) = store::quick_plugin_id(&path) {
+                    if let Some(item) = items::resolve(plugin_id) {
+                        self.open_item(ui, &item);
+                    } else {
+                        ui.toast(format!("内置应用不可用：{name}")).key(TOAST_KEY);
+                        ui.request_repaint();
+                    }
+                } else if platform::shell_execute(Path::new(&path).as_os_str(), None, as_admin) {
                     let msg = format!("已启动 {name}");
                     self.last_launch = Some(msg.clone());
                     ui.toast(msg).key(TOAST_KEY);
+                    ui.request_repaint();
                 } else {
                     ui.toast(format!("启动失败：{name}")).key(TOAST_KEY);
+                    ui.request_repaint();
                 }
-                ui.request_repaint();
             } else if let Some(path) = to_reveal {
                 if !platform::reveal_path(Path::new(&path).as_os_str()) {
                     ui.toast("找不到文件位置").key(TOAST_KEY);
@@ -300,8 +343,30 @@ impl State {
     }
 }
 
-/// 生成卡片副标题：按扩展名标注类型，并附带所在目录名。
-fn quick_subtitle(path_str: &str) -> String {
+/// 提取快捷启动条目的首字符占位符（无图标时显示）。
+pub(super) fn quick_placeholder(name: &str) -> String {
+    name.chars()
+        .next()
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "▸".to_string())
+}
+
+/// 解析快捷启动条目的无图标占位字形：内置插件优先使用插件字形。
+pub(super) fn quick_glyph(entry: &QuickLaunchEntry) -> String {
+    if let Some(item) = entry.plugin_id().and_then(items::resolve) {
+        return item.glyph.to_string();
+    }
+    quick_placeholder(&entry.name)
+}
+
+/// 生成卡片副标题：内置插件显示分类，本地路径按扩展名标注类型并附带所在目录名。
+pub(super) fn quick_subtitle(path_str: &str) -> String {
+    if let Some(plugin_id) = store::quick_plugin_id(path_str) {
+        return match items::resolve(plugin_id) {
+            Some(item) => format!("内置应用 · {}", item.category),
+            None => "内置应用".to_string(),
+        };
+    }
     let path = Path::new(path_str);
     let kind = match path
         .extension()
@@ -326,5 +391,49 @@ fn quick_subtitle(path_str: &str) -> String {
     match parent {
         Some(dir) => format!("{kind} · {dir}"),
         None => kind.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_glyph_and_subtitle_handle_builtin_plugins_and_paths() {
+        let hosts = QuickLaunchEntry {
+            name: "Hosts 管理".to_string(),
+            path: store::quick_plugin_path("hosts"),
+        };
+        let hosts_item = items::resolve("hosts").expect("应存在 hosts 插件");
+        assert_eq!(quick_glyph(&hosts), hosts_item.glyph);
+        assert_eq!(
+            quick_subtitle(&hosts.path),
+            format!("内置应用 · {}", hosts_item.category)
+        );
+
+        let calc = QuickLaunchEntry {
+            name: "计算稿纸".to_string(),
+            path: store::quick_plugin_path("math-evaluator"),
+        };
+        let calc_item = items::resolve("math-evaluator").expect("应存在计算稿纸插件");
+        assert_eq!(quick_glyph(&calc), calc_item.glyph);
+        assert_eq!(
+            quick_subtitle(&calc.path),
+            format!("内置应用 · {}", calc_item.category)
+        );
+
+        let unknown = QuickLaunchEntry {
+            name: "未知插件".to_string(),
+            path: store::quick_plugin_path("no-such-plugin"),
+        };
+        assert_eq!(quick_glyph(&unknown), "未");
+        assert_eq!(quick_subtitle(&unknown.path), "内置应用");
+
+        let exe = QuickLaunchEntry {
+            name: "demo".to_string(),
+            path: "D:\\Tools\\demo.exe".to_string(),
+        };
+        assert_eq!(quick_glyph(&exe), "D");
+        assert_eq!(quick_subtitle(&exe.path), "程序 · Tools");
     }
 }

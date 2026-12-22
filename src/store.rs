@@ -10,11 +10,33 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// 快捷启动条目：用户拖入或添加的快捷方式 / 应用 / 路径。
+/// 内置插件在快捷启动列表中的 URI 前缀（与文件路径共存在 `quick\t<name>\t<path>` 记录中）。
+pub const QUICK_PLUGIN_PREFIX: &str = "rutools://plugin/";
+
+/// 快捷启动条目：用户拖入或添加的快捷方式 / 应用 / 路径 / 内置插件 URI。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuickLaunchEntry {
     pub name: String,
     pub path: String,
+}
+
+impl QuickLaunchEntry {
+    /// 若该条目指向内置插件，返回插件 id；否则返回 `None`。
+    pub fn plugin_id(&self) -> Option<&str> {
+        quick_plugin_id(&self.path)
+    }
+}
+
+/// 构造内置插件的快捷启动路径 URI。
+pub fn quick_plugin_path(plugin_id: &str) -> String {
+    format!("{QUICK_PLUGIN_PREFIX}{}", clean_tsv_field(plugin_id))
+}
+
+/// 从快捷启动路径中提取内置插件 id；非内置插件 URI 返回 `None`。
+pub fn quick_plugin_id(path: &str) -> Option<&str> {
+    path.strip_prefix(QUICK_PLUGIN_PREFIX)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 fn clean_tsv_field(value: &str) -> String {
@@ -634,6 +656,16 @@ impl Store {
         added
     }
 
+    /// 判断指定路径或内置插件 URI 是否已在快捷启动中（大小写不敏感）。
+    pub fn has_quick_launch(&self, path: &str) -> bool {
+        let target = clean_tsv_field(path);
+        !target.is_empty()
+            && self
+                .quick_launch
+                .iter()
+                .any(|e| e.path.eq_ignore_ascii_case(&target))
+    }
+
     /// 按路径（大小写不敏感）移除一个快捷启动条目。
     pub fn remove_quick_launch(&mut self, path: &str) -> bool {
         let target = clean_tsv_field(path);
@@ -1024,5 +1056,50 @@ mod tests {
         assert!(s.remove_quick_launch("c:\\apps\\vscode.lnk"));
         assert!(!s.remove_quick_launch("C:\\Apps\\VSCode.lnk"));
         assert_eq!(s.quick_launch.len(), 2);
+    }
+
+    #[test]
+    fn quick_launch_supports_builtin_plugin_uris() {
+        let hosts_uri = quick_plugin_path("hosts");
+        let calc_uri = quick_plugin_path(" math-evaluator\t\n");
+        assert_eq!(hosts_uri, "rutools://plugin/hosts");
+        assert_eq!(calc_uri, "rutools://plugin/math-evaluator");
+        assert_eq!(quick_plugin_id(&hosts_uri), Some("hosts"));
+        assert_eq!(quick_plugin_id(&calc_uri), Some("math-evaluator"));
+        assert_eq!(quick_plugin_id("rutools://plugin/  "), None);
+        assert_eq!(quick_plugin_id("C:\\Apps\\demo.exe"), None);
+
+        let mut s = Store::empty();
+        assert!(!s.has_quick_launch(&hosts_uri));
+        let added = s.add_quick_launch([
+            QuickLaunchEntry {
+                name: "Hosts 管理".to_string(),
+                path: hosts_uri.clone(),
+            },
+            QuickLaunchEntry {
+                name: "Hosts 重复".to_string(),
+                path: "RUTOOLS://PLUGIN/HOSTS".to_string(),
+            },
+            QuickLaunchEntry {
+                name: "计算稿纸".to_string(),
+                path: calc_uri.clone(),
+            },
+        ]);
+        assert_eq!(added, 2);
+        assert!(s.has_quick_launch(&hosts_uri));
+        assert!(s.has_quick_launch("rutools://plugin/HOSTS"));
+        assert_eq!(s.quick_launch[0].plugin_id(), Some("hosts"));
+        assert_eq!(s.quick_launch[1].plugin_id(), Some("math-evaluator"));
+
+        // 渲染与解析往返
+        let rendered = s.render();
+        assert!(rendered.contains("quick\tHosts 管理\trutools://plugin/hosts\n"));
+        let again = Store::parse(&rendered);
+        assert_eq!(again.quick_launch, s.quick_launch);
+
+        // 移除
+        assert!(s.remove_quick_launch(&hosts_uri));
+        assert!(!s.has_quick_launch(&hosts_uri));
+        assert!(s.has_quick_launch(&calc_uri));
     }
 }

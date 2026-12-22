@@ -1,19 +1,206 @@
-//! 悬浮搜索条（Palette）：查询栏、上下文条、文件筛选控件、结果列表与动作执行。
+//! 悬浮搜索条（Palette）：查询栏、快捷启动区、上下文条、文件筛选控件、结果列表与动作执行。
 
-use cpui::{Align, CursorIcon, DragOut, Key, Shortcut, Side, Ui};
+use std::path::Path;
 
+use cpui::{Align, Bitmap, CursorIcon, DragOut, Key, Shortcut, Side, Ui};
+
+use super::quick_launch::{quick_glyph, quick_subtitle};
 use super::{
     FILE_FILTER_LABELS, OPTION_ROW_GAP, PALETTE_COMPACT_H, PALETTE_EXPANDED_H, PALETTE_TOP,
     PALETTE_W, ResultRow, State, View, apply_option_row_bg, brand_logo, calc_paper_plugin_index,
-    file_filter_glyph, file_kind_at, hint, hit_context_menu, hit_file_path, hit_row,
+    file_filter_glyph, file_kind_at, hint, hit_context_menu, hit_file_path, hit_row, items,
     option_hover_bg, palette_window, place_window_at, result_count_label, row_index_of_hit,
 };
 use crate::platform;
 use crate::plugins::PLUGINS;
 use crate::search::launcher::{ActionKind, Hit};
 use crate::search::{self, filequery, finder, launcher};
-use crate::store;
+use crate::store::{self, QuickLaunchEntry};
 use crate::theme::{Tokens, font_px};
+
+/// 悬浮条快捷启动区每行图标列数。
+pub(super) const PALETTE_QUICK_COLS: usize = 8;
+/// 悬浮条快捷启动区最多展示的行数。
+pub(super) const PALETTE_QUICK_MAX_ROWS: usize = 2;
+/// 悬浮条快捷启动区最多展示的条目数。
+pub(super) const PALETTE_QUICK_MAX: usize = PALETTE_QUICK_COLS * PALETTE_QUICK_MAX_ROWS;
+const PALETTE_QUICK_TILE_H: f32 = 72.0;
+const PALETTE_QUICK_ROW_GAP: f32 = 6.0;
+/// 1 行快捷启动时的悬浮条高度（逻辑像素）。
+pub(super) const PALETTE_QUICK_1ROW_H: f32 = 184.0;
+/// 2 行快捷启动时的悬浮条高度（逻辑像素）。
+pub(super) const PALETTE_QUICK_2ROW_H: f32 = 262.0;
+
+/// 计算悬浮条空查询态下快捷启动区应显示的行数（0..=PALETTE_QUICK_MAX_ROWS）。
+pub(super) fn palette_quick_rows(count: usize) -> usize {
+    if count == 0 {
+        0
+    } else {
+        count
+            .min(PALETTE_QUICK_MAX)
+            .div_ceil(PALETTE_QUICK_COLS)
+            .min(PALETTE_QUICK_MAX_ROWS)
+    }
+}
+
+/// 根据快捷启动条目数量计算悬浮条空查询态的窗口逻辑高度。
+pub(super) fn palette_idle_height(quick_count: usize) -> f32 {
+    match palette_quick_rows(quick_count) {
+        0 => PALETTE_COMPACT_H,
+        1 => PALETTE_QUICK_1ROW_H,
+        _ => PALETTE_QUICK_2ROW_H,
+    }
+}
+
+#[derive(Default)]
+struct PaletteQuickOutcome {
+    launch: Option<(String, String, bool)>,
+    reveal: Option<String>,
+    remove: Option<(String, String)>,
+    open_manage: bool,
+    menu_open: bool,
+}
+
+/// 悬浮条下方的快捷启动图标网格（调用方保证 `entries` 非空且不超过 `PALETTE_QUICK_MAX`）。
+fn palette_quick_launch_ui(
+    ui: &mut Ui<'_>,
+    entries: &[QuickLaunchEntry],
+    icons: &[Option<Bitmap>],
+    total: usize,
+    tokens: &Tokens,
+) -> PaletteQuickOutcome {
+    let mut outcome = PaletteQuickOutcome::default();
+    let rows = palette_quick_rows(entries.len());
+    ui.column()
+        .w_fill()
+        .px(8)
+        .pt(8)
+        .pb(8)
+        .gap(PALETTE_QUICK_ROW_GAP)
+        .children(|ui| {
+            ui.row()
+                .w_fill()
+                .h(20.0)
+                .items_center()
+                .justify_between()
+                .px(4)
+                .children(|ui| {
+                    ui.text("快捷启动")
+                        .text_size(font_px(9.0))
+                        .text_color(tokens.muted);
+                    let manage_label = if total > PALETTE_QUICK_MAX {
+                        format!("全部 {total} 项 ›")
+                    } else {
+                        "管理 ›".to_string()
+                    };
+                    let (_, manage_resp) = ui
+                        .row()
+                        .px(6)
+                        .py(2)
+                        .rounded(tokens.radius_sm)
+                        .hover(|s| s.bg(option_hover_bg(tokens)))
+                        .children_with_response(|ui| {
+                            ui.text(manage_label)
+                                .text_size(font_px(9.0))
+                                .text_color(tokens.link);
+                        });
+                    if manage_resp.hovered() {
+                        ui.set_cursor(CursorIcon::Pointer);
+                    }
+                    if manage_resp.clicked() {
+                        outcome.open_manage = true;
+                    }
+                });
+
+            for row_idx in 0..rows {
+                let start = row_idx * PALETTE_QUICK_COLS;
+                ui.row().w_fill().gap(4).children(|ui| {
+                    for col_idx in 0..PALETTE_QUICK_COLS {
+                        let idx = start + col_idx;
+                        let Some(entry) = entries.get(idx) else {
+                            // 末行不足列数时用等宽空槽占位，保证图标左对齐。
+                            ui.column().w_fill().h(PALETTE_QUICK_TILE_H);
+                            continue;
+                        };
+                        let icon = icons.get(idx).and_then(|b| b.as_ref());
+                        let placeholder = quick_glyph(entry);
+                        let subtitle = quick_subtitle(&entry.path);
+                        let is_plugin = entry.plugin_id().is_some();
+                        let (_, tile) = ui
+                            .column()
+                            .w_fill()
+                            .h(PALETTE_QUICK_TILE_H)
+                            .justify_center()
+                            .items_center()
+                            .gap(4)
+                            .px(4)
+                            .py(6)
+                            .rounded(tokens.radius_md)
+                            .hover(|s| s.bg(option_hover_bg(tokens)))
+                            .children_with_response(|ui| {
+                                ui.row()
+                                    .size(34, 34)
+                                    .rounded(tokens.radius_sm)
+                                    .bg(tokens.icon_plugin_bg)
+                                    .justify_center()
+                                    .items_center()
+                                    .children(|ui| {
+                                        if let Some(bmp) = icon {
+                                            ui.image(bmp).size(26, 26);
+                                        } else {
+                                            ui.text(placeholder.as_str())
+                                                .text_size(font_px(13.0))
+                                                .font_weight(tokens.title_weight())
+                                                .text_color(tokens.icon_plugin_fg);
+                                        }
+                                    });
+                                ui.text(entry.name.as_str())
+                                    .text_size(font_px(10.0))
+                                    .text_color(tokens.text)
+                                    .w_fill()
+                                    .text_align(Align::Center)
+                                    .truncate();
+                            });
+                        if tile.hovered() {
+                            ui.set_cursor(CursorIcon::Pointer);
+                        }
+                        ui.tooltip_with(&tile, format!("{} · {subtitle}", entry.name))
+                            .side(Side::Bottom)
+                            .align(Align::Center);
+                        if tile.clicked() {
+                            outcome.launch =
+                                Some((entry.name.clone(), entry.path.clone(), ui.input().command));
+                        }
+                        let shown = ui.context_menu(&tile).children(|ui| {
+                            if is_plugin {
+                                if ui.menu_item("打开").clicked() {
+                                    outcome.launch =
+                                        Some((entry.name.clone(), entry.path.clone(), false));
+                                }
+                            } else {
+                                if ui.menu_item("启动").clicked() {
+                                    outcome.launch =
+                                        Some((entry.name.clone(), entry.path.clone(), false));
+                                }
+                                if ui.menu_item("以管理员身份运行").clicked() {
+                                    outcome.launch =
+                                        Some((entry.name.clone(), entry.path.clone(), true));
+                                }
+                                if ui.menu_item("打开所在位置").clicked() {
+                                    outcome.reveal = Some(entry.path.clone());
+                                }
+                            }
+                            if ui.menu_item("移除").danger().clicked() {
+                                outcome.remove = Some((entry.name.clone(), entry.path.clone()));
+                            }
+                        });
+                        outcome.menu_open |= shown.is_some();
+                    }
+                });
+            }
+        });
+    outcome
+}
 
 struct PaletteHeaderOutcome {
     enter_workbench: bool,
@@ -307,6 +494,10 @@ impl State {
             return true;
         }
         if action == ActionKind::AddToQuickLaunch {
+            if let launcher::Target::Plugin(index) = &hit.target {
+                self.action_panel = false;
+                return self.add_quick_launch_plugin(*index, ui);
+            }
             let path = match &hit.target {
                 launcher::Target::File { path, .. } => Some(path.clone()),
                 launcher::Target::App(name) => self.launcher.app_path(name),
@@ -514,8 +705,10 @@ impl State {
             ui.toast(toast);
         }
         let empty = self.query.trim().is_empty();
+        let quick_total = self.store.quick_launch.len();
+        let show_quick = empty && quick_total > 0;
         let target_h = if empty {
-            PALETTE_COMPACT_H
+            palette_idle_height(quick_total)
         } else {
             PALETTE_EXPANDED_H
         };
@@ -523,6 +716,22 @@ impl State {
             self.palette_height = target_h;
             ui.set_window_size(PALETTE_W, target_h);
         }
+        let (quick_entries, quick_icons) = if show_quick {
+            let entries: Vec<QuickLaunchEntry> = self
+                .store
+                .quick_launch
+                .iter()
+                .take(PALETTE_QUICK_MAX)
+                .cloned()
+                .collect();
+            let icons: Vec<Option<Bitmap>> = entries
+                .iter()
+                .map(|entry| self.quick_launch_icon(&entry.path))
+                .collect();
+            (entries, icons)
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         let raw_query = self.query.clone();
         let (hits, rows, file_pending) = if empty {
@@ -583,14 +792,13 @@ impl State {
 
         if composing {
             // IME 组合期间保留 Escape / 方向键 / Tab / Enter 给输入法处理，避免选词或取消被吞。
+        } else if menu_open_before {
+            // 右键菜单打开期间保留 Escape / 方向键 / Enter 给菜单处理。
         } else if empty {
             self.action_panel = false;
-            self.context_menu_open = false;
             if ui.take_key(Key::Escape) {
                 self.hide_palette(ui);
             }
-        } else if menu_open_before {
-            // 右键菜单打开期间保留 Escape / 方向键 / Enter 给菜单处理。
         } else if self.action_panel {
             let actions = hits
                 .get(self.selected)
@@ -724,7 +932,7 @@ impl State {
             self.copy_file_selection(ui);
         }
 
-        let panel = if empty {
+        let panel = if empty && !show_quick {
             ui.column().w_fill().p(6).gap(0)
         } else {
             ui.column().fill().p(6).gap(0)
@@ -735,6 +943,7 @@ impl State {
             tokens.line
         };
         let mut enter_workbench = false;
+        let mut quick_outcome = PaletteQuickOutcome::default();
         panel
             .rounded(tokens.radius)
             .bg(tokens.card)
@@ -744,6 +953,16 @@ impl State {
                 enter_workbench = header.enter_workbench;
                 capture_text = header.capture_text;
                 if empty {
+                    if show_quick {
+                        ui.separator();
+                        quick_outcome = palette_quick_launch_ui(
+                            ui,
+                            &quick_entries,
+                            &quick_icons,
+                            quick_total,
+                            &tokens,
+                        );
+                    }
                     return;
                 }
                 ui.separator();
@@ -1174,9 +1393,60 @@ impl State {
                     });
             });
 
-        self.context_menu_open = menu_open_now;
+        self.context_menu_open = menu_open_now || quick_outcome.menu_open;
         if enter_workbench {
             self.enter_workbench(ui);
+            return;
+        }
+        if quick_outcome.open_manage {
+            self.set_view(View::QuickLaunch);
+            self.search.clear();
+            self.enter_workbench(ui);
+            return;
+        }
+        if let Some((name, path, as_admin)) = quick_outcome.launch {
+            if let Some(plugin_id) = store::quick_plugin_id(&path) {
+                if let Some(item) = items::resolve(plugin_id) {
+                    self.set_view(View::Plugin(item.plugin));
+                    self.search.clear();
+                    self.query.clear();
+                    self.store.record(item.id, store::now_secs());
+                    self.invalidate_search_cache();
+                    self.last_launch = Some(format!("已打开 {}", item.title));
+                    self.focus_return = None;
+                    self.want_main = true;
+                    self.want_palette = false;
+                    ui.waker().wake();
+                    ui.request_repaint();
+                } else {
+                    ui.toast(format!("内置应用不可用：{name}"));
+                    ui.request_repaint();
+                }
+            } else if platform::shell_execute(Path::new(&path).as_os_str(), None, as_admin) {
+                let msg = format!("已启动 {name}");
+                self.last_launch = Some(msg);
+                self.hide_palette_after_launch(ui);
+            } else {
+                ui.toast(format!("启动失败：{name}"));
+                ui.request_repaint();
+            }
+            return;
+        }
+        if let Some(path) = quick_outcome.reveal {
+            if platform::reveal_path(Path::new(&path).as_os_str()) {
+                self.hide_palette_after_launch(ui);
+            } else {
+                ui.toast("找不到文件位置");
+                ui.request_repaint();
+            }
+            return;
+        }
+        if let Some((name, path)) = quick_outcome.remove {
+            if self.store.remove_quick_launch(&path) {
+                self.quick_icons.remove(&path.to_ascii_lowercase());
+                ui.toast(format!("已移除 {name}"));
+                ui.request_repaint();
+            }
             return;
         }
         if copy_multi {
@@ -1233,10 +1503,15 @@ impl State {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use cpui::{App, Context, FrameOutput, Offscreen, Ui};
+    use cpui::{App, Context, FrameOutput, Key, Offscreen, Rect, Ui};
 
-    use super::{PALETTE_COMPACT_H, PALETTE_W, palette_header_ui};
-    use crate::theme::{DEFAULT_THEME, at};
+    use super::{
+        PALETTE_COMPACT_H, PALETTE_QUICK_1ROW_H, PALETTE_QUICK_2ROW_H, PALETTE_QUICK_MAX,
+        PALETTE_W, PaletteQuickOutcome, palette_header_ui, palette_idle_height,
+        palette_quick_launch_ui, palette_quick_rows,
+    };
+    use crate::store::QuickLaunchEntry;
+    use crate::theme::{DEFAULT_THEME, FONT_BANDS, at, font_scale, set_font_scale};
 
     struct PaletteHeaderHarness {
         query: String,
@@ -1351,5 +1626,354 @@ mod tests {
             t5 + Duration::from_millis(16),
         );
         assert!(!input_drag.drag_window);
+    }
+
+    #[test]
+    fn palette_idle_height_scales_by_quick_launch_count() {
+        assert_eq!(palette_quick_rows(0), 0);
+        assert_eq!(palette_quick_rows(1), 1);
+        assert_eq!(palette_quick_rows(8), 1);
+        assert_eq!(palette_quick_rows(9), 2);
+        assert_eq!(palette_quick_rows(16), 2);
+        assert_eq!(palette_quick_rows(20), 2);
+
+        assert_eq!(palette_idle_height(0), PALETTE_COMPACT_H);
+        assert_eq!(palette_idle_height(1), PALETTE_QUICK_1ROW_H);
+        assert_eq!(palette_idle_height(8), PALETTE_QUICK_1ROW_H);
+        assert_eq!(palette_idle_height(9), PALETTE_QUICK_2ROW_H);
+        assert_eq!(palette_idle_height(16), PALETTE_QUICK_2ROW_H);
+        assert_eq!(palette_idle_height(20), PALETTE_QUICK_2ROW_H);
+    }
+
+    #[test]
+    fn palette_quick_launch_layout_clicks_and_context_menu() {
+        struct QuickHarness {
+            query: String,
+            entries: Vec<QuickLaunchEntry>,
+            total: usize,
+            outcome: PaletteQuickOutcome,
+            header_rect: Rect,
+            quick_rect: Rect,
+        }
+
+        impl App for QuickHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let tokens = at(DEFAULT_THEME).tokens;
+                let border = tokens.line;
+                let icons = vec![None; self.entries.len()];
+                ui.column()
+                    .fill()
+                    .p(6)
+                    .gap(0)
+                    .rounded(tokens.radius)
+                    .bg(tokens.card)
+                    .border(1.0, border)
+                    .children(|ui| {
+                        let (_, header_resp) = ui.column().w_fill().children_with_response(|ui| {
+                            let _ = palette_header_ui(ui, &mut self.query, false, &tokens);
+                        });
+                        self.header_rect = header_resp.rect();
+                        ui.separator();
+                        let (outcome, quick_resp) =
+                            ui.column().w_fill().children_with_response(|ui| {
+                                palette_quick_launch_ui(
+                                    ui,
+                                    &self.entries,
+                                    &icons,
+                                    self.total,
+                                    &tokens,
+                                )
+                            });
+                        if outcome.launch.is_some() {
+                            self.outcome.launch = outcome.launch;
+                        }
+                        if outcome.reveal.is_some() {
+                            self.outcome.reveal = outcome.reveal;
+                        }
+                        if outcome.remove.is_some() {
+                            self.outcome.remove = outcome.remove;
+                        }
+                        self.outcome.open_manage |= outcome.open_manage;
+                        self.outcome.menu_open = outcome.menu_open;
+                        self.quick_rect = quick_resp.rect();
+                    });
+            }
+        }
+
+        fn make_entries(count: usize) -> Vec<QuickLaunchEntry> {
+            (0..count)
+                .map(|i| QuickLaunchEntry {
+                    name: format!("应用{i}"),
+                    path: format!("C:\\Apps\\app_{i}.exe"),
+                })
+                .collect()
+        }
+
+        fn frame(
+            ctx: &mut Context,
+            target: &mut Offscreen,
+            app: &mut QuickHarness,
+            now: Instant,
+        ) -> FrameOutput {
+            ctx.input.time = Some(now);
+            ctx.frame(target, app)
+        }
+
+        let prev_scale = font_scale();
+        let tokens = at(DEFAULT_THEME).tokens;
+
+        // 1) 在全部 3 档字号下校验 3/10/20 项的底部边界均不溢出窗口。
+        for scale in 0..FONT_BANDS.len() {
+            set_font_scale(scale);
+            for total in [3usize, 10, 20] {
+                let h = palette_idle_height(total);
+                let visible = total.min(PALETTE_QUICK_MAX);
+                let mut target = Offscreen::new(PALETTE_W, h, 1.0).unwrap();
+                let mut ctx = Context::new(tokens.cpui());
+                let mut app = QuickHarness {
+                    query: String::new(),
+                    entries: make_entries(visible),
+                    total,
+                    outcome: PaletteQuickOutcome::default(),
+                    header_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+                    quick_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+                };
+                let _ = frame(&mut ctx, &mut target, &mut app, Instant::now());
+                let bottom = app.quick_rect.bottom();
+                assert!(
+                    bottom <= h - 6.0 + 0.5,
+                    "字号档位 {scale} / {total} 项溢出：content_bottom={bottom:.1}, limit={:.1}",
+                    h - 6.0
+                );
+            }
+        }
+        set_font_scale(prev_scale);
+
+        // 2) 交互验证：左键启动、command+左键管理员启动、右上角管理跳转、右键菜单移除。
+        let h = palette_idle_height(3);
+        let mut target = Offscreen::new(PALETTE_W, h, 1.0).unwrap();
+        let mut ctx = Context::new(tokens.cpui());
+        let mut app = QuickHarness {
+            query: String::new(),
+            entries: make_entries(3),
+            total: 3,
+            outcome: PaletteQuickOutcome::default(),
+            header_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+            quick_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+        };
+        let mut now = Instant::now();
+        let _ = frame(&mut ctx, &mut target, &mut app, now);
+
+        // 第 1 个卡片坐标（左内边距 6 + 8 = 14，8 列均分）。
+        let tile_x = 14.0 + ((PALETTE_W - 28.0 - 4.0 * 7.0) / 8.0) * 0.5;
+        let tile_y = app.quick_rect.y + 8.0 + 20.0 + 6.0 + 36.0;
+
+        // 普通左键点击。
+        app.outcome = PaletteQuickOutcome::default();
+        now += Duration::from_millis(40);
+        ctx.input.pointer = Some((tile_x, tile_y));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        let _ = frame(&mut ctx, &mut target, &mut app, now);
+        now += Duration::from_millis(16);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        let _ = frame(&mut ctx, &mut target, &mut app, now);
+        assert_eq!(
+            app.outcome.launch,
+            Some((
+                "应用0".to_string(),
+                "C:\\Apps\\app_0.exe".to_string(),
+                false
+            ))
+        );
+
+        // 按住 command 点击 -> 管理员启动。
+        app.outcome = PaletteQuickOutcome::default();
+        now += Duration::from_millis(40);
+        ctx.input.command = true;
+        ctx.input.pointer = Some((tile_x, tile_y));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        let _ = frame(&mut ctx, &mut target, &mut app, now);
+        now += Duration::from_millis(16);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        let _ = frame(&mut ctx, &mut target, &mut app, now);
+        ctx.input.command = false;
+        assert_eq!(
+            app.outcome.launch,
+            Some(("应用0".to_string(), "C:\\Apps\\app_0.exe".to_string(), true))
+        );
+
+        // 点击右上角「管理 ›」。
+        app.outcome = PaletteQuickOutcome::default();
+        let manage_x = PALETTE_W - 36.0;
+        let manage_y = app.quick_rect.y + 18.0;
+        now += Duration::from_millis(40);
+        ctx.input.pointer = Some((manage_x, manage_y));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        let _ = frame(&mut ctx, &mut target, &mut app, now);
+        now += Duration::from_millis(16);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        let _ = frame(&mut ctx, &mut target, &mut app, now);
+        assert!(app.outcome.open_manage, "点击右上角管理链接应触发跳转");
+
+        // 右键展开菜单，连续按 Down 4 次到「移除」，按 Enter 触发。
+        app.outcome = PaletteQuickOutcome::default();
+        now += Duration::from_millis(40);
+        ctx.input.pointer = Some((tile_x, tile_y));
+        ctx.input.secondary = true;
+        let _ = frame(&mut ctx, &mut target, &mut app, now);
+        assert!(app.outcome.menu_open, "右键卡片后应展开上下文菜单");
+
+        for _ in 0..4 {
+            now += Duration::from_millis(24);
+            ctx.input.keys.push(Key::Down);
+            let _ = frame(&mut ctx, &mut target, &mut app, now);
+        }
+        now += Duration::from_millis(24);
+        ctx.input.keys.push(Key::Enter);
+        let _ = frame(&mut ctx, &mut target, &mut app, now);
+        assert_eq!(
+            app.outcome.remove,
+            Some(("应用0".to_string(), "C:\\Apps\\app_0.exe".to_string()))
+        );
+    }
+
+    #[test]
+    fn palette_quick_launch_plugin_entry_menu_and_click() {
+        struct PluginQuickHarness {
+            entries: Vec<QuickLaunchEntry>,
+            outcome: PaletteQuickOutcome,
+            quick_rect: Rect,
+        }
+
+        impl App for PluginQuickHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let tokens = at(DEFAULT_THEME).tokens;
+                let icons = vec![None; self.entries.len()];
+                ui.column()
+                    .fill()
+                    .p(6)
+                    .gap(0)
+                    .bg(tokens.card)
+                    .children(|ui| {
+                        let (outcome, quick_resp) =
+                            ui.column().w_fill().children_with_response(|ui| {
+                                palette_quick_launch_ui(
+                                    ui,
+                                    &self.entries,
+                                    &icons,
+                                    self.entries.len(),
+                                    &tokens,
+                                )
+                            });
+                        if outcome.launch.is_some() {
+                            self.outcome.launch = outcome.launch;
+                        }
+                        if outcome.reveal.is_some() {
+                            self.outcome.reveal = outcome.reveal;
+                        }
+                        if outcome.remove.is_some() {
+                            self.outcome.remove = outcome.remove;
+                        }
+                        self.outcome.open_manage |= outcome.open_manage;
+                        self.outcome.menu_open = outcome.menu_open;
+                        self.quick_rect = quick_resp.rect();
+                    });
+            }
+        }
+
+        let hosts_path = crate::store::quick_plugin_path("hosts");
+        let calc_path = crate::store::quick_plugin_path("math-evaluator");
+        let entries = vec![
+            QuickLaunchEntry {
+                name: "Hosts 管理".to_string(),
+                path: hosts_path.clone(),
+            },
+            QuickLaunchEntry {
+                name: "计算稿纸".to_string(),
+                path: calc_path,
+            },
+        ];
+        let tokens = at(DEFAULT_THEME).tokens;
+        let mut target = Offscreen::new(PALETTE_W, palette_idle_height(2), 1.0).unwrap();
+        let mut ctx = Context::new(tokens.cpui());
+        let mut app = PluginQuickHarness {
+            entries,
+            outcome: PaletteQuickOutcome::default(),
+            quick_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+        };
+        let mut now = Instant::now();
+        ctx.input.time = Some(now);
+        let _ = ctx.frame(&mut target, &mut app);
+
+        let tile_x = 14.0 + ((PALETTE_W - 28.0 - 4.0 * 7.0) / 8.0) * 0.5;
+        let tile_y = app.quick_rect.y + 8.0 + 20.0 + 6.0 + 36.0;
+
+        // 左键点击触发内置应用启动。
+        now += Duration::from_millis(40);
+        ctx.input.time = Some(now);
+        ctx.input.pointer = Some((tile_x, tile_y));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        let _ = ctx.frame(&mut target, &mut app);
+        now += Duration::from_millis(16);
+        ctx.input.time = Some(now);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        let _ = ctx.frame(&mut target, &mut app);
+        assert_eq!(
+            app.outcome.launch,
+            Some(("Hosts 管理".to_string(), hosts_path.clone(), false))
+        );
+
+        // 右键菜单只有 2 项：Down×1 为「打开」，Down×2 为「移除」。
+        app.outcome = PaletteQuickOutcome::default();
+        now += Duration::from_millis(40);
+        ctx.input.time = Some(now);
+        ctx.input.pointer = Some((tile_x, tile_y));
+        ctx.input.secondary = true;
+        let _ = ctx.frame(&mut target, &mut app);
+        assert!(app.outcome.menu_open);
+
+        now += Duration::from_millis(24);
+        ctx.input.time = Some(now);
+        ctx.input.keys.push(Key::Down);
+        let _ = ctx.frame(&mut target, &mut app);
+        now += Duration::from_millis(24);
+        ctx.input.time = Some(now);
+        ctx.input.keys.push(Key::Enter);
+        let _ = ctx.frame(&mut target, &mut app);
+        assert_eq!(
+            app.outcome.launch,
+            Some(("Hosts 管理".to_string(), hosts_path.clone(), false))
+        );
+
+        app.outcome = PaletteQuickOutcome::default();
+        now += Duration::from_millis(40);
+        ctx.input.time = Some(now);
+        ctx.input.pointer = Some((tile_x, tile_y));
+        ctx.input.secondary = true;
+        let _ = ctx.frame(&mut target, &mut app);
+        assert!(app.outcome.menu_open);
+
+        for _ in 0..2 {
+            now += Duration::from_millis(24);
+            ctx.input.time = Some(now);
+            ctx.input.keys.push(Key::Down);
+            let _ = ctx.frame(&mut target, &mut app);
+        }
+        now += Duration::from_millis(24);
+        ctx.input.time = Some(now);
+        ctx.input.keys.push(Key::Enter);
+        let _ = ctx.frame(&mut target, &mut app);
+        assert_eq!(
+            app.outcome.remove,
+            Some(("Hosts 管理".to_string(), hosts_path))
+        );
     }
 }

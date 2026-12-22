@@ -347,6 +347,7 @@ pub fn actions_with(hit: &Hit, ctx: ActionContext) -> Vec<Action> {
                 "收藏"
             };
             out.push(Action::new(fav_label, ActionKind::ToggleFavorite));
+            out.push(Action::new("添加到快捷启动", ActionKind::AddToQuickLaunch));
             out.push(Action::new("复制名称", ActionKind::Copy).separated());
         }
         Target::Tool(_) => {
@@ -1623,6 +1624,9 @@ impl Launcher {
             }
             (Target::Plugin(_), ActionKind::ToggleFavorite) => {
                 Err("收藏切换由界面处理".to_string())
+            }
+            (Target::Plugin(_), ActionKind::AddToQuickLaunch) => {
+                Err("添加到快捷启动由界面处理".to_string())
             }
             (Target::FileSearch { .. }, _) => Err("由主界面进入文件搜索".to_string()),
             (Target::FileSearchView { .. }, _) => Err("由主界面打开大视图".to_string()),
@@ -3043,15 +3047,17 @@ mod tests {
         let plugin = dummy_hit("hosts", Group::Command);
         let p_unfav = actions_with(&plugin, ActionContext::default());
         assert_eq!(p_unfav[1].label, "收藏");
+        assert_eq!(p_unfav[2].label, "添加到快捷启动");
         assert_eq!(
             p_unfav.iter().map(|a| a.kind).collect::<Vec<_>>(),
             vec![
                 ActionKind::Open,
                 ActionKind::ToggleFavorite,
+                ActionKind::AddToQuickLaunch,
                 ActionKind::Copy
             ]
         );
-        assert!(p_unfav[2].separator_before);
+        assert!(p_unfav[3].separator_before);
         let p_fav = actions_with(
             &plugin,
             ActionContext {

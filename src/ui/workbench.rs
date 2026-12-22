@@ -92,6 +92,53 @@ fn workbench_topbar_ui(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PluginMenuAction {
+    Open,
+    ToggleFavorite,
+    AddToQuickLaunch,
+    RemoveFromQuickLaunch,
+}
+
+struct PluginMenuOutcome {
+    open: bool,
+    action: Option<PluginMenuAction>,
+}
+
+/// 工作台内置应用卡片/列表行的右键菜单。
+fn plugin_item_context_menu(
+    ui: &mut Ui<'_>,
+    target: &Response,
+    is_favorite: bool,
+    in_quick_launch: bool,
+) -> PluginMenuOutcome {
+    let mut action = None;
+    let shown = ui.context_menu(target).children(|ui| {
+        if ui.menu_item("打开").clicked() {
+            action = Some(PluginMenuAction::Open);
+        }
+        let fav_label = if is_favorite {
+            "取消收藏"
+        } else {
+            "收藏"
+        };
+        if ui.menu_item(fav_label).clicked() {
+            action = Some(PluginMenuAction::ToggleFavorite);
+        }
+        if in_quick_launch {
+            if ui.menu_item("从快捷启动移除").clicked() {
+                action = Some(PluginMenuAction::RemoveFromQuickLaunch);
+            }
+        } else if ui.menu_item("添加到快捷启动").clicked() {
+            action = Some(PluginMenuAction::AddToQuickLaunch);
+        }
+    });
+    PluginMenuOutcome {
+        open: shown.is_some(),
+        action,
+    }
+}
+
 impl State {
     /// 录制快捷键覆盖层：只绘制它，不画主界面，避免输入被搜索框等控件吃掉。
     pub(super) fn capture_ui(&mut self, ui: &mut Ui<'_>) {
@@ -765,6 +812,46 @@ impl State {
         });
     }
 
+    /// 统一挂载并处理工作台内置应用卡片/列表行的右键菜单。
+    fn handle_plugin_context_menu(&mut self, ui: &mut Ui<'_>, resp: &Response, item: &items::Item) {
+        let is_favorite = self.store.is_favorite(item.id);
+        let quick_path = store::quick_plugin_path(item.id);
+        let in_quick = self.store.has_quick_launch(&quick_path);
+        let menu = plugin_item_context_menu(ui, resp, is_favorite, in_quick);
+        self.context_menu_open |= menu.open;
+        if let Some(action) = menu.action {
+            match action {
+                PluginMenuAction::Open => {
+                    let item = *item;
+                    self.open_item(ui, &item);
+                }
+                PluginMenuAction::ToggleFavorite => {
+                    self.store.toggle_favorite(item.id);
+                    let notice = if self.store.is_favorite(item.id) {
+                        format!("已收藏 {}", item.title)
+                    } else {
+                        format!("已取消收藏 {}", item.title)
+                    };
+                    self.invalidate_search_cache();
+                    self.last_launch = Some(notice.clone());
+                    ui.toast(notice);
+                    ui.request_repaint();
+                }
+                PluginMenuAction::AddToQuickLaunch => {
+                    self.add_quick_launch_plugin(item.plugin, ui);
+                }
+                PluginMenuAction::RemoveFromQuickLaunch => {
+                    if self.store.remove_quick_launch(&quick_path) {
+                        let notice = format!("已从快捷启动移除「{}」", item.title);
+                        self.last_launch = Some(notice.clone());
+                        ui.toast(notice);
+                        ui.request_repaint();
+                    }
+                }
+            }
+        }
+    }
+
     /// 通用条目行：图标 + 标题/描述 + 分类 + 右侧动作文字。
     pub(super) fn item_row(
         &mut self,
@@ -805,6 +892,7 @@ impl State {
             let item = *item;
             self.open_item(ui, &item);
         }
+        self.handle_plugin_context_menu(ui, &resp, item);
     }
 
     pub(super) fn plugin_card(&mut self, ui: &mut Ui<'_>, i: usize, t: &Tokens) {
@@ -851,12 +939,16 @@ impl State {
                     });
                 star
             });
+        if card.hovered() || star.hovered() {
+            ui.set_cursor(CursorIcon::Pointer);
+        }
         if star.clicked() {
             self.store.toggle_favorite(item.id);
             ui.request_repaint();
         } else if card.clicked() {
             self.open_item(ui, &item);
         }
+        self.handle_plugin_context_menu(ui, &card, &item);
     }
 
     pub(super) fn category_ui(&mut self, ui: &mut Ui<'_>, cat: &'static str, t: &Tokens) {
@@ -1637,5 +1729,95 @@ mod tests {
             t6 + Duration::from_millis(16),
         );
         assert!(!input_drag.drag_window);
+    }
+
+    #[test]
+    fn plugin_item_context_menu_supports_add_and_remove_quick_launch() {
+        use super::{PluginMenuAction, plugin_item_context_menu};
+        use cpui::Key;
+
+        struct MenuHarness {
+            is_favorite: bool,
+            in_quick_launch: bool,
+            menu_open: bool,
+            action: Option<PluginMenuAction>,
+        }
+
+        impl App for MenuHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let tokens = at(DEFAULT_THEME).tokens;
+                ui.column().fill().p(12).children(|ui| {
+                    let (_, card) = tokens
+                        .card(ui.row().w(240).h(56).items_center().px(12), tokens.radius)
+                        .children_with_response(|ui| {
+                            ui.text("Hosts 管理").text_color(tokens.text);
+                        });
+                    let menu =
+                        plugin_item_context_menu(ui, &card, self.is_favorite, self.in_quick_launch);
+                    self.menu_open = menu.open;
+                    if menu.action.is_some() {
+                        self.action = menu.action;
+                    }
+                });
+            }
+        }
+
+        let tokens = at(DEFAULT_THEME).tokens;
+        let mut target = Offscreen::new(360.0, 240.0, 1.0).unwrap();
+        let mut ctx = Context::new(tokens.cpui());
+        let mut app = MenuHarness {
+            is_favorite: false,
+            in_quick_launch: false,
+            menu_open: false,
+            action: None,
+        };
+        let mut now = Instant::now();
+        ctx.input.time = Some(now);
+        let _ = ctx.frame(&mut target, &mut app);
+        assert!(!app.menu_open);
+
+        // 右键卡片弹出菜单，Down×3 到「添加到快捷启动」，Enter 触发。
+        now += Duration::from_millis(40);
+        ctx.input.time = Some(now);
+        ctx.input.pointer = Some((100.0, 36.0));
+        ctx.input.secondary = true;
+        let _ = ctx.frame(&mut target, &mut app);
+        assert!(app.menu_open, "右键内置应用卡片后应展开菜单");
+
+        for _ in 0..3 {
+            now += Duration::from_millis(24);
+            ctx.input.time = Some(now);
+            ctx.input.keys.push(Key::Down);
+            let _ = ctx.frame(&mut target, &mut app);
+        }
+        now += Duration::from_millis(24);
+        ctx.input.time = Some(now);
+        ctx.input.keys.push(Key::Enter);
+        let _ = ctx.frame(&mut target, &mut app);
+        assert_eq!(app.action, Some(PluginMenuAction::AddToQuickLaunch));
+        assert!(!app.menu_open);
+
+        // 已加入快捷启动后再右键：第 3 项变为「从快捷启动移除」。
+        app.in_quick_launch = true;
+        app.action = None;
+        now += Duration::from_millis(40);
+        ctx.input.time = Some(now);
+        ctx.input.pointer = Some((100.0, 36.0));
+        ctx.input.secondary = true;
+        let _ = ctx.frame(&mut target, &mut app);
+        assert!(app.menu_open);
+
+        for _ in 0..3 {
+            now += Duration::from_millis(24);
+            ctx.input.time = Some(now);
+            ctx.input.keys.push(Key::Down);
+            let _ = ctx.frame(&mut target, &mut app);
+        }
+        now += Duration::from_millis(24);
+        ctx.input.time = Some(now);
+        ctx.input.keys.push(Key::Enter);
+        let _ = ctx.frame(&mut target, &mut app);
+        assert_eq!(app.action, Some(PluginMenuAction::RemoveFromQuickLaunch));
+        assert!(!app.menu_open);
     }
 }

@@ -758,14 +758,15 @@ impl State {
             self.action_panel = false;
             app.hide_window(Window::MAIN);
         }
+        let idle_h = palette::palette_idle_height(self.store.quick_launch.len());
         self.close_palette = false;
         self.palette_restore_focus = false;
         self.palette_reset = true;
-        self.palette_height = PALETTE_COMPACT_H;
+        self.palette_height = idle_h;
         self.palette_visible = true;
         if !app.windows().contains(&palette_window()) {
             self.place_palette = true;
-            app.open_window(palette_window(), palette_options(PALETTE_COMPACT_H));
+            app.open_window(palette_window(), palette_options(idle_h));
         } else {
             app.show_window(palette_window());
         }
