@@ -7,7 +7,7 @@
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -16,9 +16,12 @@ use crate::search::clipboard::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, Msg, RegisterClassW,
     TranslateMessage, WndClassW,
 };
+use crate::search::filequery::{FileQuery, SizeOp, in_term_aliases};
 
-use super::FileEntry;
-use super::scan::is_always_excluded_path;
+use super::matcher::fold_search;
+use super::nameindex::score_launcher_name;
+use super::scan::{ExcludeRules, is_always_excluded_path};
+use super::{FileEntry, FileKind};
 
 const WM_COPYDATA: u32 = 74;
 const HWND_MESSAGE: isize = -3;
@@ -418,25 +421,278 @@ pub(super) fn search(pattern: &str, dirs_only: bool, max: usize) -> Vec<(PathBuf
     out
 }
 
-/// 供 `FinderSnapshot` 兜底使用的 Everything 查询（自建索引未就绪时调用）。
-pub(super) fn search_entries(query: &str, limit: usize) -> Option<Vec<(FileEntry, i32)>> {
+fn path_in_scopes(path: &Path, scopes: &[PathBuf]) -> bool {
+    if scopes.is_empty() {
+        return true;
+    }
+    let path_norm = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    scopes.iter().any(|scope| {
+        let base = scope
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        if base.is_empty() {
+            return true;
+        }
+        path_norm == base
+            || path_norm
+                .strip_prefix(&base)
+                .is_some_and(|rest| rest.starts_with('\\'))
+    })
+}
+
+fn path_excluded_by_rules(path: &Path, name: &str, rules: &ExcludeRules) -> bool {
+    if is_always_excluded_path(path) {
+        return true;
+    }
+    if rules.patterns.is_empty() {
+        return false;
+    }
+    if rules.excluded_file(path, name) {
+        return true;
+    }
+    for anc in path.ancestors().skip(1) {
+        let Some(anc_name) = anc.file_name().and_then(|s| s.to_str()) else {
+            break;
+        };
+        if rules.excluded_file(anc, anc_name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn path_depth(path: &Path) -> i32 {
+    path.components().count().saturating_sub(2) as i32
+}
+
+fn quote_everything_term(term: &str) -> String {
+    if term.contains(char::is_whitespace) && !term.starts_with('"') {
+        format!("\"{term}\"")
+    } else {
+        term.to_string()
+    }
+}
+
+/// 构造完整 `FileQuery` + `FileKind` 对应的 Everything 查询表达式（纯函数）。
+fn build_file_query_expr(fq: &FileQuery, kind: Option<FileKind>) -> Option<(String, u32)> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut flags = MATCHDIACRITICS;
+
+    if let Some(k) = kind {
+        if k == FileKind::Folder {
+            parts.push("folder:".to_string());
+        } else {
+            let exts = k.extensions();
+            if !exts.is_empty() {
+                parts.push(format!("ext:{}", exts.join(";")));
+            }
+        }
+    }
+    if !fq.ext_filter.exts.is_empty() {
+        parts.push(format!("ext:{}", fq.ext_filter.exts.join(";")));
+    }
+    if !fq.ext_filter.not_exts.is_empty() {
+        parts.push(format!("!ext:{}", fq.ext_filter.not_exts.join(";")));
+    }
+    for glob in &fq.globs {
+        if glob.contains('\\') {
+            flags |= MATCHPATH;
+            parts.push(format!("path:{}", quote_everything_term(glob)));
+        } else {
+            parts.push(quote_everything_term(glob));
+        }
+    }
+    for term in &fq.in_terms {
+        let mut opts = vec![format!("path:\"{term}\"")];
+        for &alias in in_term_aliases(term) {
+            opts.push(format!("path:\"{alias}\""));
+        }
+        if opts.len() == 1 {
+            parts.push(opts.pop().unwrap_or_default());
+        } else {
+            parts.push(format!("<{}>", opts.join("|")));
+        }
+    }
+    for kw in &fq.keywords {
+        if kw.contains(['\\', '/']) {
+            flags |= MATCHPATH;
+        }
+        parts.push(quote_everything_term(kw));
+    }
+    if let Some(sz) = fq.size {
+        let op = match sz.op {
+            SizeOp::Lt => "<",
+            SizeOp::Le => "<=",
+            SizeOp::Gt => ">",
+            SizeOp::Ge => ">=",
+            SizeOp::Eq => "",
+        };
+        parts.push(format!("size:{op}{}", sz.bytes));
+    }
+    if parts.is_empty() {
+        let mod_filter = fq.modified?;
+        let date_of = |secs: u64| -> Option<String> {
+            use chrono::{Local, TimeZone};
+            Local
+                .timestamp_opt(secs as i64, 0)
+                .single()
+                .map(|dt| dt.format("%Y-%m-%d").to_string())
+        };
+        match (
+            mod_filter.after.and_then(date_of),
+            mod_filter.before.and_then(date_of),
+        ) {
+            (Some(a), Some(b)) => parts.push(format!("dm:{a}..{b}")),
+            (Some(a), None) => parts.push(format!("dm:>={a}")),
+            (None, Some(b)) => parts.push(format!("dm:<{b}")),
+            (None, None) => parts.push("*".to_string()),
+        }
+    }
+    Some((parts.join(" "), flags))
+}
+
+/// 供 `FinderSnapshot` 使用的 Everything 完整语法检索。
+pub(super) fn search_query(
+    fq: &FileQuery,
+    kind: Option<FileKind>,
+    include_hidden: bool,
+    rules: &ExcludeRules,
+    scopes: &[PathBuf],
+    limit: usize,
+) -> Option<Vec<(FileEntry, i32)>> {
+    if limit == 0 || !available() {
+        return None;
+    }
+    let (expr, flags) = build_file_query_expr(fq, kind)?;
+    let cap = limit.min(50_000) as u32;
+    let found = query_with(
+        &expr,
+        REQUEST_FULL_PATH_AND_NAME,
+        flags,
+        cap,
+        SORT_PATH_ASCENDING,
+    )?;
+    let primary_folded = fq
+        .keywords
+        .iter()
+        .max_by_key(|w| w.chars().count())
+        .map(|w| fold_search(w));
+    let mut out = Vec::with_capacity(found.len().min(limit));
+    for item in found {
+        if out.len() >= limit {
+            break;
+        }
+        if item.name.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(&item.name);
+        if !path_in_scopes(&path, scopes) {
+            continue;
+        }
+        let Some(entry) = FileEntry::new_with_hidden(path, item.dir, include_hidden) else {
+            continue;
+        };
+        if path_excluded_by_rules(&entry.path, &entry.name, rules) {
+            continue;
+        }
+        if kind.is_some() && FileKind::of(&entry.name, entry.is_dir) != kind {
+            continue;
+        }
+        let path_text = entry.path.to_string_lossy();
+        if !fq.matches_pre(&entry.name, &path_text, entry.is_dir) {
+            continue;
+        }
+        let depth = path_depth(&entry.path);
+        let raw = match primary_folded.as_deref() {
+            Some(kw) => score_launcher_name(&entry.name, kw).unwrap_or(420),
+            None => 500,
+        };
+        let score = (raw + if entry.is_dir { 15 } else { 0 } - depth * 4).max(1);
+        out.push((entry, score));
+    }
+    Some(out)
+}
+
+/// 供 `FinderSnapshot` 使用的 Everything 检索（优先模式或自建索引未就绪兜底）。
+pub(super) fn search_entries(
+    query: &str,
+    include_hidden: bool,
+    rules: &ExcludeRules,
+    scopes: &[PathBuf],
+    limit: usize,
+) -> Option<Vec<(FileEntry, i32)>> {
     let trimmed = query.trim();
     if trimmed.chars().count() < 2 || limit == 0 || !available() {
         return None;
     }
     let raw_limit = limit.saturating_mul(3).min(50_000);
     let raw = search(trimmed, false, raw_limit);
+    let folded_q = fold_search(trimmed);
     let mut out = Vec::with_capacity(limit.min(raw.len()));
     for (path, is_dir) in raw {
         if out.len() >= limit {
             break;
         }
-        if is_always_excluded_path(&path) {
+        if !path_in_scopes(&path, scopes) {
             continue;
         }
-        if let Some(entry) = FileEntry::new(path, is_dir) {
-            out.push((entry, 1000 - out.len() as i32));
+        let Some(entry) = FileEntry::new_with_hidden(path, is_dir, include_hidden) else {
+            continue;
+        };
+        if path_excluded_by_rules(&entry.path, &entry.name, rules) {
+            continue;
         }
+        let depth = path_depth(&entry.path);
+        let raw_score = score_launcher_name(&entry.name, &folded_q).unwrap_or(420);
+        let score = (raw_score + if entry.is_dir { 15 } else { 0 } - depth * 4).max(1);
+        out.push((entry, score));
+    }
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.name.cmp(&b.0.name)));
+    Some(out)
+}
+
+/// 无关键词纯语法采样兜底。
+pub(super) fn browse_entries(
+    include_hidden: bool,
+    rules: &ExcludeRules,
+    scopes: &[PathBuf],
+    limit: usize,
+) -> Option<Vec<(FileEntry, i32)>> {
+    if limit == 0 || !available() {
+        return None;
+    }
+    let cap = limit.saturating_mul(3).min(10_000) as u32;
+    let found = query_with(
+        "*",
+        REQUEST_FULL_PATH_AND_NAME,
+        MATCHDIACRITICS,
+        cap,
+        SORT_PATH_ASCENDING,
+    )?;
+    let mut out = Vec::with_capacity(limit.min(found.len()));
+    for item in found {
+        if out.len() >= limit {
+            break;
+        }
+        if item.name.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(item.name);
+        if !path_in_scopes(&path, scopes) {
+            continue;
+        }
+        let Some(entry) = FileEntry::new_with_hidden(path, item.dir, include_hidden) else {
+            continue;
+        };
+        if path_excluded_by_rules(&entry.path, &entry.name, rules) {
+            continue;
+        }
+        out.push((entry, 0));
     }
     Some(out)
 }
@@ -501,5 +757,51 @@ mod tests {
             build_search_expr(r"ai\rustyfiles", false),
             (r"ai\rustyfiles".into(), MATCHDIACRITICS | MATCHPATH)
         );
+    }
+
+    #[test]
+    fn build_file_query_expr_covers_common_syntax() {
+        let (expr, flags) =
+            build_file_query_expr(&FileQuery::parse("*.pdf 报告", 0), None).unwrap();
+        assert!(expr.contains("*.pdf") && expr.contains("报告"), "{expr}");
+        assert_eq!(flags, MATCHDIACRITICS);
+
+        let (expr, _) = build_file_query_expr(&FileQuery::parse("in:下载", 0), None).unwrap();
+        assert!(
+            expr.contains(r#"<path:"下载"|path:"downloads">"#),
+            "expr={expr}"
+        );
+
+        let (expr, _) =
+            build_file_query_expr(&FileQuery::parse("ext:rs -ext:bak", 0), None).unwrap();
+        assert!(
+            expr.contains("ext:rs") && expr.contains("!ext:bak"),
+            "{expr}"
+        );
+
+        let (expr, _) =
+            build_file_query_expr(&FileQuery::parse("foo", 0), Some(FileKind::Folder)).unwrap();
+        assert!(expr.starts_with("folder:"), "{expr}");
+
+        let (expr, _) =
+            build_file_query_expr(&FileQuery::parse("foo", 0), Some(FileKind::Document)).unwrap();
+        assert!(
+            expr.contains("ext:doc;docx;") && expr.contains("foo"),
+            "{expr}"
+        );
+
+        let (expr, _) = build_file_query_expr(&FileQuery::parse("size:>10M", 0), None).unwrap();
+        assert_eq!(expr, "size:>10485760");
+
+        assert!(build_file_query_expr(&FileQuery::parse("", 0), None).is_none());
+    }
+
+    #[test]
+    fn path_in_scopes_checks_directory_boundaries() {
+        let scopes = vec![PathBuf::from(r"D:\work")];
+        assert!(path_in_scopes(Path::new(r"d:\work\a.txt"), &scopes));
+        assert!(path_in_scopes(Path::new(r"D:\work"), &scopes));
+        assert!(!path_in_scopes(Path::new(r"D:\workspace\a.txt"), &scopes));
+        assert!(path_in_scopes(Path::new(r"C:\any.txt"), &[]));
     }
 }

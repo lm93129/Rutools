@@ -756,6 +756,8 @@ fn storage_page(ui: &mut Ui<'_>, state: &mut State, t: &Tokens) {
         .unwrap_or(0);
     let file_count = state.launcher.files.len();
     let file_building = state.launcher.files.building();
+    let file_using_ev = state.launcher.files.using_everything();
+    let ev_running = cached_everything_available();
     let file_elapsed = state.launcher.files.build_elapsed_ms();
     let file_updated = state.launcher.files.updated_at();
     let file_cache = state.launcher.files.cache_size_bytes();
@@ -805,13 +807,31 @@ fn storage_page(ui: &mut Ui<'_>, state: &mut State, t: &Tokens) {
                     "文件索引",
                     "目录索引缓存在数据目录；重建期间旧索引仍可搜，文件变化会监听后增量刷新。",
                 );
-                let suffix = if file_building { " · 重建中" } else { "" };
-                ui.text(format!("{file_count} 项{suffix}"))
+                let status_label = if file_using_ev {
+                    if ev_running {
+                        "Everything 优先".to_string()
+                    } else {
+                        "Everything 未运行".to_string()
+                    }
+                } else {
+                    let suffix = if file_building { " · 重建中" } else { "" };
+                    format!("{file_count} 项{suffix}")
+                };
+                ui.text(status_label)
                     .text_size(font_px(9.0))
                     .text_color(t.text);
-                if ui.button("立即重建").outline().small().clicked() {
+                if ui
+                    .button("立即重建")
+                    .outline()
+                    .small()
+                    .disabled(file_using_ev && ev_running)
+                    .clicked()
+                {
                     if file_building {
                         ui.toast("文件索引正在重建").key("settings-file-index");
+                    } else if file_using_ev && ev_running {
+                        ui.toast("Everything 优先模式下无需重建本地索引")
+                            .key("settings-file-index");
                     } else {
                         state.launcher.files.rebuild();
                         ui.request_repaint();
@@ -822,7 +842,14 @@ fn storage_page(ui: &mut Ui<'_>, state: &mut State, t: &Tokens) {
             let file_building = state.launcher.files.building();
             let file_progress = state.launcher.files.build_progress();
             let file_stats = state.launcher.files.build_stats();
-            if file_building {
+            if file_using_ev {
+                let line = if ev_running {
+                    "当前通过 Everything IPC 实时查询，未加载本地常驻索引（零索引内存占用）。"
+                } else {
+                    "未检测到 Everything 运行，请启动 Everything 或取消勾选下方优先开关。"
+                };
+                ui.text(line).text_size(font_px(9.0)).text_color(t.muted);
+            } else if file_building {
                 ui.request_repaint_after(Duration::from_millis(100));
                 ui.progress(file_progress.map(f64::from));
                 let entries = file_stats.map_or(0, |stats| stats.entries);
@@ -907,10 +934,25 @@ struct FileSettingsUi {
     extra_draft: Option<String>,
     excludes_draft: Option<String>,
     drives_cache: Option<(Instant, Vec<String>)>,
+    everything_cache: Option<(Instant, bool)>,
 }
 
 thread_local! {
     static FILE_SETTINGS_UI: RefCell<FileSettingsUi> = RefCell::new(FileSettingsUi::default());
+}
+
+fn cached_everything_available() -> bool {
+    FILE_SETTINGS_UI.with(|cell| {
+        let mut local = cell.borrow_mut();
+        if let Some((at, avail)) = local.everything_cache
+            && at.elapsed() < Duration::from_secs(3)
+        {
+            return avail;
+        }
+        let avail = crate::search::finder::everything_available();
+        local.everything_cache = Some((Instant::now(), avail));
+        avail
+    })
 }
 
 fn cached_drives() -> Vec<String> {
@@ -1014,7 +1056,7 @@ fn file_search_settings(ui: &mut Ui<'_>, state: &mut State, t: &Tokens) {
             ui,
             t,
             "排除规则",
-            "每行一条 glob，匹配文件名或完整路径；例如 *.tmp、*\\cache\\*。AppData、node_modules、.git、$Recycle.Bin、System Volume Information、__pycache__、.cargo、.rustup、.gradle、.nuget 等系统与开发缓存目录已内置始终排除。",
+            "每行一条 glob，匹配文件名或完整路径；例如 *.tmp、*\\cache\\*。AppData、node_modules、.git、.pnpm-store、.bun、target、dist、build、cache、site-packages、go\\pkg\\mod、$Recycle.Bin、System Volume Information、__pycache__、.cargo、.rustup、.gradle、.nuget 等系统与开发缓存目录已内置始终排除。",
         );
         ui.text_input(&mut excludes)
             .multiline(3)
@@ -1062,7 +1104,24 @@ fn file_search_settings(ui: &mut Ui<'_>, state: &mut State, t: &Tokens) {
         {
             draft.index_hard_drives = hdd;
         }
-        ui.text("索引按卷保存为 .rfidx 并使用免提权 USN 日志增量追赶；范围、排除与 HDD 改动点上方「立即重建」后生效，隐藏开关即时生效。内容搜索开关在「隐私与权限」页。")
+        let mut prefer_ev = draft.prefer_everything;
+        if ui
+            .checkbox(
+                &mut prefer_ev,
+                "优先使用 Everything（检测到 Everything 运行时不常驻内置索引，可显著降低内存；即时生效）",
+            )
+            .changed()
+        {
+            draft.prefer_everything = prefer_ev;
+        }
+        let ev_running = cached_everything_available();
+        let ev_hint = if ev_running {
+            "Everything 检测：已运行"
+        } else {
+            "Everything 检测：未检测到运行（开启后将等待检测到时自动切换，此前回退内置索引）"
+        };
+        ui.text(ev_hint).text_size(font_px(9.0)).text_color(t.muted);
+        ui.text("索引按卷保存为 .rfidx 并使用免提权 USN 日志增量追赶；范围、排除与 HDD 改动点上方「立即重建」后生效，隐藏与 Everything 优先开关即时生效。内容搜索开关在「隐私与权限」页。")
             .text_size(font_px(9.0))
             .text_color(t.muted);
     });
@@ -1101,13 +1160,26 @@ fn file_search_settings(ui: &mut Ui<'_>, state: &mut State, t: &Tokens) {
         local.excludes_draft = Some(excludes);
     });
     if draft != state.store.file {
-        let needs_rebuild = draft.scopes != state.store.file.scopes
-            || draft.excludes != state.store.file.excludes
-            || draft.index_hard_drives != state.store.file.index_hard_drives;
+        let ev_toggled = draft.prefer_everything != state.store.file.prefer_everything;
+        let ev_on = draft.prefer_everything;
+        let needs_rebuild = !state.launcher.files.using_everything()
+            && (draft.scopes != state.store.file.scopes
+                || draft.excludes != state.store.file.excludes
+                || draft.index_hard_drives != state.store.file.index_hard_drives);
         state.launcher.files.set_scan_settings(draft.clone());
         state.store.set_file_settings(draft);
         state.invalidate_search_cache();
-        let msg = if needs_rebuild {
+        let msg = if ev_toggled {
+            if ev_on {
+                if state.launcher.files.using_everything() {
+                    "已切换至 Everything 优先模式并释放内置索引"
+                } else {
+                    "已开启 Everything 优先模式（未检测到 Everything，暂用内置索引）"
+                }
+            } else {
+                "已关闭 Everything 优先模式，正在恢复内置文件索引"
+            }
+        } else if needs_rebuild {
             "已保存文件搜索设置，点「立即重建」后生效"
         } else {
             "已保存文件搜索设置并即时生效"

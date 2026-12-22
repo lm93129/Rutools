@@ -60,14 +60,24 @@ impl ExcludeRules {
         if rel.as_os_str().is_empty() {
             return false;
         }
+        let mut rel_wrapped = String::from("\\");
         for comp in rel.components() {
             let Component::Normal(os_name) = comp else {
                 continue;
             };
-            let name = os_name.to_string_lossy().to_lowercase();
-            if SKIP_NAMES.contains(&name.as_str()) {
+            let seg = os_name.to_string_lossy().to_lowercase();
+            if is_always_excluded_dir_for_index(&seg) || is_noise_dir(&seg) {
                 return true;
             }
+            rel_wrapped.push_str(&seg);
+            rel_wrapped.push('\\');
+        }
+        if rel_wrapped.contains("\\go\\pkg\\mod\\")
+            || rel_wrapped.contains("\\package cache\\")
+            || rel_wrapped.contains("\\programdata\\microsoft\\windows defender\\")
+            || rel_wrapped.contains("\\program files\\windowsapps\\")
+        {
+            return true;
         }
         let Some(name) = dir.file_name().map(|n| n.to_string_lossy().to_lowercase()) else {
             return false;
@@ -152,12 +162,15 @@ pub(super) fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// 供 `winsearch.rs`、`everything.rs` 与兜底扫描使用的内置排除目录名判定。
-pub(crate) fn is_always_excluded_dir(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    SKIP_NAMES.contains(&lower.as_str())
+/// 供索引扫描使用的内置排除目录名判定：排除单纯 `"windows"`（由 `%WINDIR%` 精确比对处理，避免误伤项目子目录）。
+fn is_always_excluded_dir_for_index(lower: &str) -> bool {
+    lower != "windows" && is_always_excluded_dir_lower(lower)
+}
+
+fn is_always_excluded_dir_lower(lower: &str) -> bool {
+    SKIP_NAMES.contains(&lower)
         || matches!(
-            lower.as_str(),
+            lower,
             "windows"
                 | "windows.old"
                 | "winsxs"
@@ -178,18 +191,29 @@ pub(crate) fn is_always_excluded_dir(name: &str) -> bool {
                 | ".turbo"
                 | ".svelte-kit"
                 | ".pnpm-store"
+                | ".pnpm"
+                | ".bun"
                 | ".npm"
+                | ".npm-cache"
                 | ".yarn"
+                | ".yarn-cache"
                 | ".m2"
                 | ".ivy2"
                 | ".sbt"
                 | ".cache"
+                | "site-packages"
+                | "bower_components"
                 | "recovery"
                 | "perflogs"
                 | "config.msi"
                 | "msocache"
                 | "windows defender"
         )
+}
+
+/// 供 `winsearch.rs`、`everything.rs` 与兜底扫描使用的内置排除目录名判定。
+pub(crate) fn is_always_excluded_dir(name: &str) -> bool {
+    is_always_excluded_dir_lower(&name.to_ascii_lowercase())
 }
 
 fn is_noise_dir(name: &str) -> bool {
@@ -311,13 +335,42 @@ mod tests {
     fn cachedir_tag_marks_directory_as_skipped() {
         let root = std::env::temp_dir().join(format!("rt-cachedir-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let target = root.join("target");
-        std::fs::create_dir_all(&target).unwrap();
-        std::fs::write(target.join("CACHEDIR.TAG"), b"Signature: 8a477f59").unwrap();
+        let custom = root.join("custom_cache_dir");
+        std::fs::create_dir_all(&custom).unwrap();
         let rules = ExcludeRules::default();
-        assert!(rules.skipped_dir(&root, &target));
+        assert!(!rules.skipped_dir(&root, &custom));
+        std::fs::write(custom.join("CACHEDIR.TAG"), b"Signature: 8a477f59").unwrap();
+        assert!(rules.skipped_dir(&root, &custom));
         assert!(!rules.skipped_dir(&root, &root));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skipped_dir_by_rule_excludes_package_and_build_caches_without_blocking_root() {
+        let rules = ExcludeRules::default();
+        let root = Path::new(r"C:\Users\me\AppData\Local\Temp\rt-root");
+        assert!(!rules.skipped_dir_by_rule(root, &root.join("docs")));
+        assert!(!rules.skipped_dir_by_rule(root, &root.join(r"projects\windows")));
+
+        let drive = Path::new(r"D:\");
+        for rel in [
+            r".pnpm-store",
+            r".pnpm-store\v10",
+            r".bun\install",
+            r"proj\target",
+            r"proj\dist",
+            r"proj\build",
+            r"proj\cache",
+            r"proj\logs",
+            r"python\Lib\site-packages",
+            r"go\pkg\mod",
+            r"Program Files\WindowsApps",
+        ] {
+            assert!(
+                rules.skipped_dir_by_rule(drive, &drive.join(rel)),
+                "目录应被排除: {rel}"
+            );
+        }
     }
 
     #[test]

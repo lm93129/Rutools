@@ -554,9 +554,6 @@ fn save_slot(slot: &Slot) {
 }
 
 fn finish_walk(slot: &Slot, fresh: NameIndex, notify: &SharedNotify, started: Instant) {
-    if !fresh.is_empty() {
-        fresh.warm_pinyin();
-    }
     *slot.index.write().unwrap_or_else(|e| e.into_inner()) = Some(fresh);
     slot.changed_since_save.store(true, Ordering::Relaxed);
     // 先落盘再置 Ready/initial_done，确保 `--scan` 与测试退出时 `.rfidx` 已就绪。
@@ -574,7 +571,6 @@ fn run_slot(slot: Arc<Slot>, cancel: Arc<AtomicBool>, notify: SharedNotify) {
     // 1. 先加载已有缓存，即刻可搜。
     let loaded = match NameIndex::load(&slot.file, Arc::clone(&slot.rules)) {
         Ok(ix) if ix.root() == slot.root => {
-            ix.warm_pinyin();
             *slot.index.write().unwrap_or_else(|e| e.into_inner()) = Some(ix);
             slot.state.store(State::Ready as u8, Ordering::Release);
             notify.bump();
@@ -772,7 +768,6 @@ fn follow(slot: Arc<Slot>, cancel: &Arc<AtomicBool>, notify: &SharedNotify) {
                         || {},
                     );
                     if !c2.load(Ordering::Relaxed) && !fresh.is_empty() {
-                        fresh.warm_pinyin();
                         *s2.index.write().unwrap_or_else(|e| e.into_inner()) = Some(fresh);
                         s2.changed_since_save.store(true, Ordering::Relaxed);
                         save_slot(&s2);
@@ -817,7 +812,6 @@ fn follow_journal(slot: &Slot, cancel: &AtomicBool, notify: &SharedNotify) {
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                fresh.warm_pinyin();
                 *slot.index.write().unwrap_or_else(|e| e.into_inner()) = Some(fresh);
                 slot.changed_since_save.store(true, Ordering::Relaxed);
                 unreadable = 0;

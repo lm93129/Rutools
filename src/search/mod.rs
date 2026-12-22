@@ -127,10 +127,10 @@ pub struct Pinyin {
     pub initials: String,
 }
 
-/// 为标题生成拼音索引；没有汉字时返回 `None`。
-pub fn pinyin_of(text: &str) -> Option<Pinyin> {
-    let mut full = String::new();
-    let mut initials = String::new();
+/// 将标题的拼音索引写入复用缓冲区（零额外堆分配）；没有汉字或结果为空时返回 `false`。
+pub fn write_pinyin_into(text: &str, full: &mut String, initials: &mut String) -> bool {
+    full.clear();
+    initials.clear();
     let mut has_han = false;
     for ch in text.chars() {
         if ch.is_ascii_alphanumeric() {
@@ -150,10 +150,14 @@ pub fn pinyin_of(text: &str) -> Option<Pinyin> {
             full.push(' ');
         }
     }
-    if !has_han || full.trim().is_empty() {
-        return None;
-    }
-    Some(Pinyin { full, initials })
+    has_han && !full.trim().is_empty()
+}
+
+/// 为标题生成拼音索引；没有汉字时返回 `None`。
+pub fn pinyin_of(text: &str) -> Option<Pinyin> {
+    let mut full = String::new();
+    let mut initials = String::new();
+    write_pinyin_into(text, &mut full, &mut initials).then_some(Pinyin { full, initials })
 }
 
 /// 在一组字段里取最高分（自动跳过纯 ASCII 小写字段的分配）。
@@ -199,20 +203,25 @@ pub fn best_score_lower(query: &str, fields: &[(&str, Option<&Pinyin>, i32)]) ->
     best
 }
 
-/// 专供拼音索引匹配（`pin.full` 与 `pin.initials` 均为纯 ASCII 小写，零堆分配）。
-pub fn score_pinyin(query: &str, pin: &Pinyin) -> Option<i32> {
+/// 专供拼音切片匹配（`full` 与 `initials` 均为纯 ASCII 小写，零堆分配）。
+pub fn score_pinyin_parts(query: &str, full: &str, initials: &str) -> Option<i32> {
     if query.is_empty() {
         return Some(0);
     }
-    if pin.full == query {
+    if full == query {
         Some(940)
-    } else if pin.full.starts_with(query) {
-        Some(900 - (pin.full.len() as i32 - query.len() as i32).max(0))
-    } else if pin.initials == query || pin.initials.starts_with(query) {
+    } else if full.starts_with(query) {
+        Some(900 - (full.len() as i32 - query.len() as i32).max(0))
+    } else if initials == query || initials.starts_with(query) {
         Some(870)
     } else {
-        subsequence(query, &pin.full).map(|score| score - 40)
+        subsequence(query, full).map(|score| score - 40)
     }
+}
+
+/// 专供拼音索引匹配（`pin.full` 与 `pin.initials` 均为纯 ASCII 小写，零堆分配）。
+pub fn score_pinyin(query: &str, pin: &Pinyin) -> Option<i32> {
+    score_pinyin_parts(query, &pin.full, &pin.initials)
 }
 
 /// 单字段打分：精确 > 前缀 > 词首 > 子串 > 子序列，拼音按一档略低处理。

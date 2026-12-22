@@ -62,14 +62,16 @@ impl Default for Toggles {
 ///
 /// scopes 为空表示全部固定磁盘；每项可以是盘符或目录。
 /// excludes 是大小写不敏感的 glob（文件名或完整路径）。
-/// AppData、node_modules、.git、$Recycle.Bin、System Volume Information、
-/// __pycache__、.cargo、.rustup、.gradle、.nuget 等系统与开发缓存目录始终排除。
+/// AppData、node_modules、.git、.pnpm-store、.bun、target、dist、build、
+/// $Recycle.Bin、System Volume Information、__pycache__、.cargo、.rustup、
+/// .gradle、.nuget、site-packages、go\pkg\mod 等系统与开发缓存目录始终排除。
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct FileSettings {
     pub scopes: Vec<String>,
     pub excludes: Vec<String>,
     pub include_hidden: bool,
     pub index_hard_drives: bool,
+    pub prefer_everything: bool,
 }
 
 /// 翻译插件设置：优先级覆盖、禁用源、首次提示确认与可选端点/模型。
@@ -263,6 +265,7 @@ impl Store {
                         Some("fullscreen_guard") => store.keys.fullscreen_guard = on,
                         Some("file_hidden") => store.file.include_hidden = on,
                         Some("file_hdd") => store.file.index_hard_drives = on,
+                        Some("file_everything") => store.file.prefer_everything = on,
                         Some("file_appdata") => {}
                         Some("content_search") => store.content_search = on,
                         _ => {}
@@ -384,9 +387,10 @@ impl Store {
             u8::from(self.keys.fullscreen_guard),
         ));
         out.push_str(&format!(
-            "pref\tfile_hidden\t{}\npref\tfile_hdd\t{}\n",
+            "pref\tfile_hidden\t{}\npref\tfile_hdd\t{}\npref\tfile_everything\t{}\n",
             u8::from(self.file.include_hidden),
             u8::from(self.file.index_hard_drives),
+            u8::from(self.file.prefer_everything),
         ));
         out.push_str(&format!(
             "pref\tcontent_search\t{}\n",
@@ -911,6 +915,7 @@ mod tests {
         let text = concat!(
             "pref\tfile_hidden\t1\n",
             "pref\tfile_hdd\t1\n",
+            "pref\tfile_everything\t1\n",
             "pref\tfile_appdata\t1\n",
             "pref\tcontent_search\t1\n",
             "file_scope\tC:\\\\\n",
@@ -922,6 +927,7 @@ mod tests {
         let mut s = Store::parse(text);
         assert!(s.file.include_hidden);
         assert!(s.file.index_hard_drives);
+        assert!(s.file.prefer_everything);
         assert!(s.content_search);
         assert_eq!(s.file.scopes, vec!["C:\\\\", "D:\\\\"]);
         assert_eq!(s.file.excludes, vec!["*.tmp", "node_modules"]);

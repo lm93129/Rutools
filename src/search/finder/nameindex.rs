@@ -1,5 +1,5 @@
 //! 紧凑名称索引（SoA + 全局唯一文件名驻留池 + 目录 FRN 映射 + 双阶段位图搜索 +
-//! 唯一名拼音缓存 + 三段式无锁刷新 + `.rfidx` v2 / 56B `.rfpos` 持久化）。
+//! 唯一名拼音缓存 + 三段式无锁刷新 + `.rfidx` v3 / 56B `.rfpos` 持久化）。
 //!
 //! 架构与算法对照 `rustyfiles/crates/rf-win/src/nameindex.rs` 实现：
 //! - 每个节点固定 9 字节：`parent: u32`、`name_id: u32`、`flags: u8`；
@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Instant, UNIX_EPOCH};
 
-use crate::search::{self, Pinyin};
+use crate::search;
 
 use super::drives::{self, long_path};
 use super::matcher::{Matcher, fold_search};
@@ -49,7 +49,7 @@ const FIND_FIRST_EX_LARGE_FETCH: u32 = 2;
 const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
 const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
 
-const INDEX_MAGIC: &[u8; 8] = b"RFNIX\0\0\x02";
+const INDEX_MAGIC: &[u8; 8] = b"RFNIX\0\0\x03";
 const POS_MAGIC: &[u8; 8] = b"RFPOS\0\0\x01";
 const POS_BYTES: usize = 56;
 const PARALLEL_NAMES_THRESHOLD: usize = 4_096;
@@ -254,11 +254,133 @@ impl IdTable {
     }
 }
 
-/// 唯一文件名表上的增量拼音缓存（`Names` 只追加不删除，因此 `name_id` 永久稳定）。
+/// 唯一文件名表上的增量扁平拼音缓存（`Names` 只追加不删除，因此 `name_id` 永久稳定）。
+///
+/// 采用连续字节池 + 偏移表存储，避免每条 `Box<Pinyin>` 产生多次小对象堆分配。
 #[derive(Default)]
 struct PinyinCache {
     built_for_names: usize,
-    items: Vec<(u32, Box<Pinyin>)>,
+    name_ids: Vec<u32>,
+    /// 长度 = `2 * name_ids.len() + 1`（空时为空或 `[0]`）。
+    /// 第 `i` 项 `full = &bytes[offsets[2*i]..offsets[2*i+1]]`，
+    /// `initials = &bytes[offsets[2*i+1]..offsets[2*i+2]]`。
+    offsets: Vec<u32>,
+    bytes: Vec<u8>,
+}
+
+impl PinyinCache {
+    fn iter(&self) -> impl Iterator<Item = (u32, &str, &str)> + '_ {
+        self.name_ids.iter().enumerate().map(|(i, &id)| {
+            let s0 = self.offsets[2 * i] as usize;
+            let s1 = self.offsets[2 * i + 1] as usize;
+            let s2 = self.offsets[2 * i + 2] as usize;
+            let full = std::str::from_utf8(&self.bytes[s0..s1]).unwrap_or("");
+            let initials = std::str::from_utf8(&self.bytes[s1..s2]).unwrap_or("");
+            (id, full, initials)
+        })
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.name_ids.shrink_to_fit();
+        self.offsets.shrink_to_fit();
+        self.bytes.shrink_to_fit();
+    }
+
+    #[allow(dead_code)]
+    #[cfg(test)]
+    fn memory(&self) -> usize {
+        self.name_ids.capacity() * 4 + self.offsets.capacity() * 4 + self.bytes.capacity()
+    }
+}
+
+/// 紧凑排序 FRN -> 节点 ID 映射（`keys` 严格升序且无重复，二分查找，12 B/条）。
+#[derive(Default)]
+struct FrnMap {
+    keys: Vec<u64>,
+    vals: Vec<u32>,
+}
+
+impl FrnMap {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn from_parts(keys: Vec<u64>, vals: Vec<u32>) -> Self {
+        if keys.len() == vals.len() && keys.windows(2).all(|w| w[0] < w[1]) {
+            let mut out = Self { keys, vals };
+            out.shrink_to_fit();
+            return out;
+        }
+        let mut out = Self::new();
+        out.extend_pairs(keys.into_iter().zip(vals));
+        out.shrink_to_fit();
+        out
+    }
+
+    fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    fn get(&self, frn: u64) -> Option<u32> {
+        self.keys.binary_search(&frn).ok().map(|idx| self.vals[idx])
+    }
+
+    fn insert(&mut self, frn: u64, node: u32) {
+        match self.keys.binary_search(&frn) {
+            Ok(idx) => self.vals[idx] = node,
+            Err(idx) => {
+                self.keys.insert(idx, frn);
+                self.vals.insert(idx, node);
+            }
+        }
+    }
+
+    fn extend_pairs(&mut self, pairs: impl IntoIterator<Item = (u64, u32)>) {
+        let iter = pairs.into_iter();
+        let (hint, _) = iter.size_hint();
+        let mut all: Vec<(u64, u32)> = Vec::with_capacity(self.len().saturating_add(hint));
+        all.extend(self.iter());
+        all.extend(iter);
+        if all.is_empty() {
+            return;
+        }
+        // 稳定排序配合覆盖逻辑：重复 key 时保留后插入的值（对齐 HashMap::insert 覆盖语义）。
+        all.sort_by_key(|&(k, _)| k);
+        self.keys.clear();
+        self.vals.clear();
+        self.keys.reserve(all.len());
+        self.vals.reserve(all.len());
+        for (k, v) in all {
+            if self.keys.last() == Some(&k) {
+                if let Some(last) = self.vals.last_mut() {
+                    *last = v;
+                }
+            } else {
+                self.keys.push(k);
+                self.vals.push(v);
+            }
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (u64, u32)> + '_ {
+        self.keys.iter().copied().zip(self.vals.iter().copied())
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.keys.shrink_to_fit();
+        self.vals.shrink_to_fit();
+    }
+
+    #[allow(dead_code)]
+    #[cfg(test)]
+    fn memory(&self) -> usize {
+        self.keys.capacity() * 8 + self.vals.capacity() * 4
+    }
 }
 
 /// 全局唯一文件名池：所有不同 UTF-8 文件名仅存一份。
@@ -317,23 +439,11 @@ impl Names {
         k
     }
 
-    fn rebuild_lookup(&mut self) {
-        let (pool, off) = (&self.pool, &self.off);
-        let get = |k: u32| &pool[off[k as usize] as usize..off[k as usize + 1] as usize];
-        let count = self.off.len() - 1;
-        let mut t = IdTable::new();
-        t.grow(count, &|j| Self::hash(get(j)));
-        for k in 0..count as u32 {
-            let name = get(k);
-            let h = Self::hash(name);
-            if t.find(h, |j| get(j) == name).is_none() {
-                t.insert(h, k, |j| Self::hash(get(j)));
-            }
-        }
-        self.lookup = t;
+    fn drop_lookup(&mut self) {
+        self.lookup.clear();
     }
 
-    /// 确保唯一名拼音缓存覆盖到当前全部 `names.len()`。
+    /// 确保唯一名拼音缓存覆盖到当前全部 `names.len()`（懒加载 + 扁平字节池）。
     fn ensure_pinyin(&self) {
         let total = self.len();
         {
@@ -347,26 +457,48 @@ impl Names {
         if start >= total {
             return;
         }
+        if guard.offsets.is_empty() {
+            guard.offsets.push(0);
+        }
+        let mut full_buf = String::new();
+        let mut init_buf = String::new();
         for k in start..total {
-            let name = self.get_str(k as u32);
-            if !name.is_ascii()
-                && let Some(pin) = search::pinyin_of(name)
-            {
-                guard.items.push((k as u32, Box::new(pin)));
+            let bytes = self.get(k as u32);
+            if bytes.is_ascii() {
+                continue;
+            }
+            let Ok(name) = std::str::from_utf8(bytes) else {
+                continue;
+            };
+            if search::write_pinyin_into(name, &mut full_buf, &mut init_buf) {
+                guard.bytes.extend_from_slice(full_buf.as_bytes());
+                let mid = guard.bytes.len() as u32;
+                guard.offsets.push(mid);
+                guard.bytes.extend_from_slice(init_buf.as_bytes());
+                let end = guard.bytes.len() as u32;
+                guard.offsets.push(end);
+                guard.name_ids.push(k as u32);
             }
         }
         guard.built_for_names = total;
+        guard.shrink_to_fit();
     }
 
     #[allow(dead_code)]
     #[cfg(test)]
     fn memory(&self) -> usize {
-        self.pool.capacity() + self.off.capacity() * 4 + self.lookup.memory()
+        let pinyin_mem = self
+            .pinyin
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .memory();
+        self.pool.capacity() + self.off.capacity() * 4 + self.lookup.memory() + pinyin_mem
     }
 
     fn shrink(&mut self) {
         self.pool.shrink_to_fit();
         self.off.shrink_to_fit();
+        self.drop_lookup();
     }
 }
 
@@ -806,7 +938,7 @@ pub struct NameIndex {
     names: Names,
     dirs: IdTable,
     removed: usize,
-    frn: HashMap<u64, u32>,
+    frn: FrnMap,
     journal: Option<(u64, i64)>,
     generation: u64,
     rules: Arc<ExcludeRules>,
@@ -873,7 +1005,7 @@ impl NameIndex {
             + self.flags.capacity()
             + self.names.memory()
             + self.dirs.memory()
-            + self.frn.capacity() * 13
+            + self.frn.memory()
     }
 
     fn name(&self, i: u32) -> &str {
@@ -885,6 +1017,7 @@ impl NameIndex {
         self.name_id.shrink_to_fit();
         self.flags.shrink_to_fit();
         self.names.shrink();
+        self.frn.shrink_to_fit();
     }
 
     fn empty(root: PathBuf, rules: Arc<ExcludeRules>) -> Self {
@@ -898,7 +1031,7 @@ impl NameIndex {
             names,
             dirs: IdTable::new(),
             removed: 0,
-            frn: HashMap::new(),
+            frn: FrnMap::new(),
             journal: None,
             generation: 0,
             rules,
@@ -1126,6 +1259,7 @@ impl NameIndex {
         ix.parent.resize(total, NONE);
         ix.name_id.resize(total, 0);
         ix.flags.resize(total, REMOVED);
+        let mut frn_pairs = Vec::new();
         for c in chunks {
             for (k, (&id, &f)) in c.ids.iter().zip(&c.flags).enumerate() {
                 let i = c.base as usize + k;
@@ -1134,23 +1268,19 @@ impl NameIndex {
                 ix.flags[i] = f;
             }
             for (k, frn) in c.frns {
-                ix.frn.insert(frn, c.base + k);
+                frn_pairs.push((frn, c.base + k));
             }
         }
         if let Some(root_id) = usn::file_id(root) {
-            ix.frn.insert(root_id, 0);
+            frn_pairs.push((root_id, 0));
         }
+        ix.frn.extend_pairs(frn_pairs);
         ix.journal = journal;
         ix.removed = ix.flags.iter().filter(|&&f| f & REMOVED != 0).count();
         ix.index_dirs();
         ix.shrink();
         ix.updated_at = now_secs();
         ix
-    }
-
-    /// 预热唯一文件名表的拼音缓存（后台线程调用，仅处理含汉字的唯一名）。
-    pub fn warm_pinyin(&self) {
-        self.names.ensure_pinyin();
     }
 
     fn dir_hash(parent: u32, folded: u64) -> u64 {
@@ -1706,8 +1836,8 @@ impl NameIndex {
                 let query_lower = primary_kw.to_ascii_lowercase();
                 let cache = self.names.pinyin.read().unwrap_or_else(|e| e.into_inner());
                 py_kept.resize(self.names.len().div_ceil(64), 0u64);
-                for &(name_id, ref pin) in &cache.items {
-                    if let Some(sc) = search::score_pinyin(&query_lower, pin) {
+                for (name_id, full, initials) in cache.iter() {
+                    if let Some(sc) = search::score_pinyin_parts(&query_lower, full, initials) {
                         py_scores.insert(name_id, sc - 120);
                         if (name_id as usize / 64) < py_kept.len() {
                             py_kept[name_id as usize / 64] |= 1u64 << (name_id % 64);
@@ -2016,8 +2146,8 @@ impl NameIndex {
             {
                 let cache = self.names.pinyin.read().unwrap_or_else(|e| e.into_inner());
                 let mut best: Vec<(i32, u32)> = Vec::new();
-                for &(name_id, ref pin) in &cache.items {
-                    if let Some(sc) = search::score_pinyin(&query_lower, pin) {
+                for (name_id, full, initials) in cache.iter() {
+                    if let Some(sc) = search::score_pinyin_parts(&query_lower, full, initials) {
                         best.push((sc - 120, name_id));
                     }
                 }
@@ -2164,7 +2294,7 @@ impl NameIndex {
             .collect();
         let mut frn_of: HashMap<u32, u64> = HashMap::new();
         if !child_dirs.is_empty() {
-            for (&frn, &id) in &self.frn {
+            for (frn, id) in self.frn.iter() {
                 if child_dirs.contains(&id) {
                     frn_of.insert(id, frn);
                 }
@@ -2232,7 +2362,7 @@ impl NameIndex {
 
     fn journal_dirs(&self, frns: &HashSet<u64>) -> Vec<PathBuf> {
         frns.iter()
-            .filter_map(|f| self.frn.get(f).copied())
+            .filter_map(|f| self.frn.get(*f))
             .filter(|&n| self.valid(n, true, None))
             .map(|n| self.path(n))
             .collect()
@@ -2280,10 +2410,14 @@ impl NameIndex {
 
     fn graft(&mut self, sub: &NameIndex, at: u32) {
         let base = self.parent.len() as u32 - 1;
-        for (&frn, &n) in &sub.frn {
-            if n != 0 {
-                self.frn.insert(frn, base + n);
-            }
+        let frn_pairs: Vec<(u64, u32)> = sub
+            .frn
+            .iter()
+            .filter(|&(_, n)| n != 0)
+            .map(|(frn, n)| (frn, base + n))
+            .collect();
+        if !frn_pairs.is_empty() {
+            self.frn.extend_pairs(frn_pairs);
         }
         for i in 1..sub.parent.len() as u32 {
             let f = sub.flags[i as usize];
@@ -2317,7 +2451,7 @@ impl NameIndex {
             names,
             dirs: IdTable::new(),
             removed: 0,
-            frn: HashMap::new(),
+            frn: FrnMap::new(),
             journal: self.journal,
             generation: self.generation + 1,
             rules: Arc::clone(&self.rules),
@@ -2331,12 +2465,16 @@ impl NameIndex {
             keep[i] = true;
             map[i] = out.push_id(map[p as usize], self.name_id[i], self.flags[i]);
         }
-        out.frn = self
-            .frn
-            .iter()
-            .filter(|(_, n)| map[**n as usize] != NONE)
-            .map(|(f, n)| (*f, map[*n as usize]))
-            .collect();
+        let mut frn_keys = Vec::with_capacity(self.frn.len());
+        let mut frn_vals = Vec::with_capacity(self.frn.len());
+        for (f, node) in self.frn.iter() {
+            let mapped = map[node as usize];
+            if mapped != NONE {
+                frn_keys.push(f);
+                frn_vals.push(mapped);
+            }
+        }
+        out.frn = FrnMap::from_parts(frn_keys, frn_vals);
         out.shrink();
         *self = out;
     }
@@ -2366,7 +2504,7 @@ impl NameIndex {
         b
     }
 
-    /// 原子写出 `.rfidx` v2 主文件，并删除旧 `.rfpos` 避免游标不一致。
+    /// 原子写出 `.rfidx` v3 主文件，并删除旧 `.rfpos` 避免游标不一致。
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -2378,7 +2516,7 @@ impl NameIndex {
             std::process::id()
         ));
         let write_res = (|| -> std::io::Result<()> {
-            let mut f = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
+            let mut f = std::io::BufWriter::with_capacity(64 * 1024, std::fs::File::create(&tmp)?);
             f.write_all(INDEX_MAGIC)?;
             let root = self.root.to_string_lossy();
             f.write_all(&(root.len() as u32).to_le_bytes())?;
@@ -2395,14 +2533,8 @@ impl NameIndex {
             f.write_all(&jid.to_le_bytes())?;
             f.write_all(&jnext.to_le_bytes())?;
             f.write_all(&(self.frn.len() as u64).to_le_bytes())?;
-            let mut frns = Vec::with_capacity(self.frn.len());
-            let mut nodes = Vec::with_capacity(self.frn.len());
-            for (&k, &v) in &self.frn {
-                frns.push(k);
-                nodes.push(v);
-            }
-            f.write_all(as_bytes(&frns))?;
-            f.write_all(as_bytes(&nodes))?;
+            f.write_all(as_bytes(&self.frn.keys))?;
+            f.write_all(as_bytes(&self.frn.vals))?;
             f.flush()
         })();
         if let Err(err) = write_res {
@@ -2490,7 +2622,7 @@ impl NameIndex {
         (written >= saved).then_some(((jid, jnext), secs))
     }
 
-    /// 流式加载 `.rfidx` v2 文件并严格校验长度、UTF-8 字符边界及下标范围。
+    /// 流式加载 `.rfidx` v3 文件并严格校验长度、UTF-8 字符边界及下标范围。
     pub fn load(path: &Path, rules: Arc<ExcludeRules>) -> std::io::Result<Self> {
         let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "无效的索引文件");
         let file = std::fs::File::open(path)?;
@@ -2502,7 +2634,7 @@ impl NameIndex {
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let mut f = std::io::BufReader::with_capacity(1 << 20, file);
+        let mut f = std::io::BufReader::with_capacity(64 * 1024, file);
         let mut magic = [0u8; 8];
         f.read_exact(&mut magic)?;
         if &magic != INDEX_MAGIC {
@@ -2563,13 +2695,12 @@ impl NameIndex {
             return Err(bad());
         }
         let removed = flags.iter().filter(|&&f| f & REMOVED != 0).count();
-        let mut names = Names {
+        let names = Names {
             pool,
             off,
             lookup: IdTable::new(),
             pinyin: RwLock::new(PinyinCache::default()),
         };
-        names.rebuild_lookup();
         let journal = (jnext >= 0).then_some((jid, jnext));
         let mut ix = Self {
             root,
@@ -2579,7 +2710,7 @@ impl NameIndex {
             names,
             dirs: IdTable::new(),
             removed,
-            frn: frns.into_iter().zip(nodes).collect(),
+            frn: FrnMap::from_parts(frns, nodes),
             journal,
             generation: 0,
             rules,
@@ -3066,5 +3197,72 @@ mod tests {
         assert_eq!(multi_hits[0].0.name, "doc_0001.pdf");
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn load_rejects_old_v2_magic() {
+        let dir = std::env::temp_dir().join(format!("rt-nameindex-v2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("old.rfidx");
+        std::fs::write(&file, b"RFNIX\0\0\x02").unwrap();
+        assert!(NameIndex::load(&file, Arc::default()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frn_map_sorts_overwrites_and_extends() {
+        let mut m = FrnMap::from_parts(vec![30, 10, 20, 10], vec![3, 1, 2, 11]);
+        assert_eq!(m.len(), 3);
+        assert_eq!(m.get(10), Some(11));
+        assert_eq!(m.get(20), Some(2));
+        assert_eq!(m.get(30), Some(3));
+        assert_eq!(m.get(99), None);
+        m.insert(15, 150);
+        m.insert(20, 200);
+        assert_eq!(m.get(15), Some(150));
+        assert_eq!(m.get(20), Some(200));
+        m.extend_pairs([(5, 50), (30, 300)]);
+        assert_eq!(m.keys, vec![5, 10, 15, 20, 30]);
+        assert_eq!(m.vals, vec![50, 11, 150, 200, 300]);
+    }
+
+    #[test]
+    fn lookup_is_dropped_and_pinyin_cache_is_lazy_and_incremental() {
+        let root = std::env::temp_dir().join(format!("rt-nameindex-lazy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("项目计划.md"), b"x").unwrap();
+
+        let ix = NameIndex::build(&root, Arc::default(), &AtomicBool::new(false));
+        assert_eq!(ix.names.lookup.len, 0);
+        assert!(ix.names.lookup.slots.is_empty());
+        assert_eq!(ix.names.pinyin.read().unwrap().built_for_names, 0);
+
+        let file = root.with_extension("lazy.rfidx");
+        ix.save(&file).unwrap();
+        let mut back = NameIndex::load(&file, Arc::default()).unwrap();
+        assert_eq!(back.names.lookup.len, 0);
+        assert!(back.names.lookup.slots.is_empty());
+        assert_eq!(back.names.pinyin.read().unwrap().built_for_names, 0);
+
+        assert!(
+            back.search_for_launcher("xmjh", false, 10)
+                .iter()
+                .any(|(f, _)| f.name == "项目计划.md")
+        );
+        assert!(back.names.pinyin.read().unwrap().built_for_names > 0);
+        assert!(back.memory() > 0);
+
+        // 增量刷新新增中文文件后仍可按拼音搜到。
+        std::fs::write(root.join("预算明细.xlsx"), b"x").unwrap();
+        assert!(back.refresh_dirs(std::slice::from_ref(&root), &AtomicBool::new(false)));
+        assert!(
+            back.search_for_launcher("ysmx", false, 10)
+                .iter()
+                .any(|(f, _)| f.name == "预算明细.xlsx")
+        );
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

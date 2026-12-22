@@ -16,6 +16,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::search::{self, Pinyin};
 use crate::store::FileSettings;
@@ -73,32 +74,45 @@ impl FileKind {
         }
     }
 
+    pub fn extensions(self) -> &'static [&'static str] {
+        match self {
+            FileKind::Document => &[
+                "doc", "docx", "xls", "xlsx", "ppt", "pptx", "pdf", "txt", "md", "rtf", "odt",
+                "ods", "csv",
+            ],
+            FileKind::Image => &[
+                "png", "jpg", "jpeg", "bmp", "gif", "svg", "ico", "webp", "psd", "ai", "tif",
+                "tiff", "heic",
+            ],
+            FileKind::Video => &[
+                "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "mpg", "mpeg",
+            ],
+            FileKind::Audio => &[
+                "mp3", "wav", "flac", "aac", "ogg", "m4a", "wma", "opus", "mid", "midi",
+            ],
+            FileKind::Archive => &[
+                "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso", "cab", "tgz",
+            ],
+            FileKind::Code => &[
+                "rs", "py", "js", "ts", "jsx", "tsx", "c", "cpp", "h", "hpp", "java", "go", "json",
+                "yaml", "yml", "toml", "xml", "html", "css", "scss", "sh", "bat", "ps1", "sql",
+                "ini", "cfg", "vue", "svelte", "php", "rb", "swift", "kt",
+            ],
+            FileKind::Folder => &[],
+        }
+    }
+
     /// 按扩展名与是否目录判断分类；无法归类的文件返回 None（全部视图仍会显示）。
     pub fn of(name: &str, is_dir: bool) -> Option<Self> {
         if is_dir {
             return Some(FileKind::Folder);
         }
         let ext = Path::new(name).extension()?.to_str()?.to_ascii_lowercase();
-        Some(match ext.as_str() {
-            "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "pdf" | "txt" | "md" | "rtf"
-            | "odt" | "ods" | "csv" => FileKind::Document,
-            "png" | "jpg" | "jpeg" | "bmp" | "gif" | "svg" | "ico" | "webp" | "psd" | "ai"
-            | "tif" | "tiff" | "heic" => FileKind::Image,
-            "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm" | "m4v" | "mpg" | "mpeg" => {
-                FileKind::Video
-            }
-            "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "wma" | "opus" | "mid" | "midi" => {
-                FileKind::Audio
-            }
-            "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "iso" | "cab" | "tgz" => {
-                FileKind::Archive
-            }
-            "rs" | "py" | "js" | "ts" | "jsx" | "tsx" | "c" | "cpp" | "h" | "hpp" | "java"
-            | "go" | "json" | "yaml" | "yml" | "toml" | "xml" | "html" | "css" | "scss" | "sh"
-            | "bat" | "ps1" | "sql" | "ini" | "cfg" | "vue" | "svelte" | "php" | "rb" | "swift"
-            | "kt" => FileKind::Code,
-            _ => return None,
-        })
+        let ext = ext.as_str();
+        FileKind::ALL
+            .into_iter()
+            .filter(|&k| k != FileKind::Folder)
+            .find(|k| k.extensions().contains(&ext))
     }
 }
 
@@ -157,9 +171,13 @@ pub struct FileEntry {
 }
 
 impl FileEntry {
-    pub(super) fn new(path: PathBuf, is_dir: bool) -> Option<Self> {
+    pub(super) fn new_with_hidden(
+        path: PathBuf,
+        is_dir: bool,
+        include_hidden: bool,
+    ) -> Option<Self> {
         let name = path.file_name()?.to_string_lossy().to_string();
-        if name.starts_with('.') {
+        if !include_hidden && name.starts_with('.') {
             return None;
         }
         let pinyin = search::pinyin_of(&name);
@@ -169,6 +187,10 @@ impl FileEntry {
             pinyin,
             is_dir,
         })
+    }
+
+    pub(super) fn new(path: PathBuf, is_dir: bool) -> Option<Self> {
+        Self::new_with_hidden(path, is_dir, false)
     }
 
     pub fn parent(&self) -> String {
@@ -187,12 +209,32 @@ pub struct BuildStats {
     pub denied: usize,
 }
 
+const STATUS_EVERYTHING: &str = "Everything 优先模式（不常驻内置索引）";
+const STATUS_EVERYTHING_MISSING: &str = "Everything 未运行（启动后自动恢复，或关闭优先模式）";
+const EVERYTHING_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// 检查本机 Everything 是否正在运行（优先 1.5a，兼容 1.4）。
+pub fn everything_available() -> bool {
+    everything::available()
+}
+
+fn scope_paths(raw: &[String]) -> Vec<PathBuf> {
+    raw.iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
 /// 零拷贝文件检索快照：仅持有 `Arc` 引用，可廉价送入后台搜索线程。
 #[derive(Clone)]
 pub struct FinderSnapshot {
     indexer: Option<Arc<Indexer>>,
     files: Arc<Vec<FileEntry>>,
     include_hidden: bool,
+    prefer_everything: bool,
+    rules: Arc<ExcludeRules>,
+    scopes: Arc<Vec<PathBuf>>,
 }
 
 impl FinderSnapshot {
@@ -202,18 +244,34 @@ impl FinderSnapshot {
             indexer: None,
             files: Arc::new(files),
             include_hidden: false,
+            prefer_everything: false,
+            rules: Arc::new(ExcludeRules::default()),
+            scopes: Arc::new(Vec::new()),
         }
     }
 
-    /// 优先查自建多卷索引（若已有就绪卷）；否则 Everything IPC 兜底，再回退常用目录列表。
+    /// 优先查 Everything（若开启优先模式且正在运行）或自建多卷索引；否则 Everything IPC 兜底，再回退常用目录列表。
     pub fn search(&self, query: &str, limit: usize) -> Vec<(FileEntry, i32)> {
+        if self.prefer_everything
+            && let Some(ev_hits) = everything::search_entries(
+                query,
+                self.include_hidden,
+                &self.rules,
+                &self.scopes,
+                limit,
+            )
+        {
+            return ev_hits;
+        }
         if let Some(indexer) = &self.indexer {
             let (hits, ready_roots) = indexer.search_all(query, self.include_hidden, limit);
             if ready_roots > 0 {
                 return hits;
             }
         }
-        if let Some(ev_hits) = everything::search_entries(query, limit) {
+        if let Some(ev_hits) =
+            everything::search_entries(query, self.include_hidden, &self.rules, &self.scopes, limit)
+        {
             return ev_hits;
         }
         let mut out = Vec::new();
@@ -237,28 +295,39 @@ impl FinderSnapshot {
         out
     }
 
-    /// 完整无截断文件检索：优先走自建多卷索引，否则回退 Everything IPC 或常用目录全量扫描。
+    /// 完整无截断文件检索：优先走 Everything（若开启优先模式且运行中）或自建多卷索引，否则回退 Everything IPC 或常用目录全量扫描。
     pub fn search_complete(
         &self,
         fq: &crate::search::filequery::FileQuery,
         kind: Option<FileKind>,
     ) -> Vec<(FileEntry, i32)> {
+        if self.prefer_everything
+            && let Some(ev_hits) = everything::search_query(
+                fq,
+                kind,
+                self.include_hidden,
+                &self.rules,
+                &self.scopes,
+                50_000,
+            )
+        {
+            return ev_hits;
+        }
         if let Some(indexer) = &self.indexer {
             let (hits, ready_roots) = indexer.search_complete_all(fq, kind, self.include_hidden);
             if ready_roots > 0 {
                 return hits;
             }
         }
-        if let Some(text) = fq.candidate_text()
-            && let Some(ev_hits) = everything::search_entries(&text, 50_000)
-        {
-            return ev_hits
-                .into_iter()
-                .filter(|(file, _)| {
-                    (kind.is_none() || FileKind::of(&file.name, file.is_dir) == kind)
-                        && fq.matches_pre(&file.name, &file.path.to_string_lossy(), file.is_dir)
-                })
-                .collect();
+        if let Some(ev_hits) = everything::search_query(
+            fq,
+            kind,
+            self.include_hidden,
+            &self.rules,
+            &self.scopes,
+            50_000,
+        ) {
+            return ev_hits;
         }
         let query = fq.candidate_text().unwrap_or_default();
         let mut out = Vec::new();
@@ -290,11 +359,22 @@ impl FinderSnapshot {
     /// 无关键词的语法过滤（如仅 `size:>10M`）候选采样。
     #[allow(dead_code)]
     pub fn browse(&self, limit: usize) -> Vec<(FileEntry, i32)> {
+        if self.prefer_everything
+            && let Some(ev_hits) =
+                everything::browse_entries(self.include_hidden, &self.rules, &self.scopes, limit)
+        {
+            return ev_hits;
+        }
         if let Some(indexer) = &self.indexer {
             let hits = indexer.browse_all(self.include_hidden, limit);
             if !hits.is_empty() {
                 return hits;
             }
+        }
+        if let Some(ev_hits) =
+            everything::browse_entries(self.include_hidden, &self.rules, &self.scopes, limit)
+        {
+            return ev_hits;
         }
         self.files
             .iter()
@@ -317,6 +397,10 @@ pub struct Finder {
     building: bool,
     scan: FileSettings,
     scan_changed: bool,
+    rules: Arc<ExcludeRules>,
+    scopes: Arc<Vec<PathBuf>>,
+    using_everything: bool,
+    last_everything_check: Instant,
     build_stats: Option<BuildStats>,
     build_expected: Option<usize>,
     build_elapsed_ms: Option<u64>,
@@ -339,6 +423,8 @@ impl Finder {
     }
 
     fn build_internal(scan: FileSettings, cache_dir: PathBuf, force_immediate: bool) -> Self {
+        let rules = Arc::new(ExcludeRules::from_patterns(&scan.excludes));
+        let scopes = Arc::new(scope_paths(&scan.scopes));
         let mut finder = Self {
             files: Arc::new(Vec::new()),
             pending: None,
@@ -350,6 +436,10 @@ impl Finder {
             building: false,
             scan,
             scan_changed: false,
+            rules,
+            scopes,
+            using_everything: false,
+            last_everything_check: Instant::now(),
             build_stats: None,
             build_expected: None,
             build_elapsed_ms: None,
@@ -359,11 +449,42 @@ impl Finder {
             names_pool_bytes: 0,
             waker: Arc::new(OnceLock::new()),
         };
+        if !force_immediate && finder.scan.prefer_everything && everything::available() {
+            finder.using_everything = true;
+            finder.status = STATUS_EVERYTHING.to_string();
+            return finder;
+        }
         if !has_cached_rfidx(&cache_dir) {
             finder.spawn_scan();
         }
         finder.start_indexer(cache_dir, force_immediate);
         finder
+    }
+
+    /// 释放内置索引并在后台线程收尾（避免阻塞 UI 主线程），切换到纯 Everything 优先模式。
+    fn enter_everything_mode(&mut self) {
+        if let Some(old) = self.fallback_indexer.take() {
+            std::thread::spawn(move || old.stop());
+        }
+        if let Some(old) = self.indexer.take() {
+            std::thread::spawn(move || old.stop());
+        }
+        self.pending = None;
+        self.files = Arc::new(Vec::new());
+        self.building = false;
+        self.build_stats = None;
+        self.build_expected = None;
+        self.build_elapsed_ms = None;
+        self.live_entries = 0;
+        self.dirs = 0;
+        self.names_pool_bytes = 0;
+        self.using_everything = true;
+        self.status = STATUS_EVERYTHING.to_string();
+    }
+
+    /// 是否当前正处于纯 Everything 优先模式（未加载本地常驻索引）。
+    pub fn using_everything(&self) -> bool {
+        self.using_everything
     }
 
     /// 绑定 UI waker（仅首次生效），让后台索引线程主动唤醒事件循环。
@@ -373,16 +494,36 @@ impl Finder {
         }
     }
 
-    /// 更新扫描设置：`include_hidden` 即时生效；范围/排除/HDD 变更需重建后生效。
+    /// 更新扫描设置：`include_hidden` 与 `prefer_everything` 即时生效；范围/排除/HDD 变更在内置索引模式下需重建后生效。
     pub fn set_scan_settings(&mut self, settings: FileSettings) -> bool {
         if self.scan == settings {
             return false;
         }
+        let prev_prefer_ev = self.scan.prefer_everything;
         let structural_change = self.scan.scopes != settings.scopes
             || self.scan.excludes != settings.excludes
             || self.scan.index_hard_drives != settings.index_hard_drives;
+        self.rules = Arc::new(ExcludeRules::from_patterns(&settings.excludes));
+        self.scopes = Arc::new(scope_paths(&settings.scopes));
         self.scan = settings;
-        if structural_change {
+        if self.scan.prefer_everything != prev_prefer_ev {
+            self.last_everything_check = Instant::now();
+            if self.scan.prefer_everything {
+                if everything::available() {
+                    self.enter_everything_mode();
+                }
+            } else {
+                self.using_everything = false;
+                if self.indexer.is_none() {
+                    if !has_cached_rfidx(&self.cache_dir) {
+                        self.spawn_scan();
+                    }
+                    self.start_indexer(self.cache_dir.clone(), false);
+                }
+            }
+            return true;
+        }
+        if structural_change && !self.using_everything {
             self.scan_changed = true;
         }
         true
@@ -429,6 +570,10 @@ impl Finder {
         if self.building {
             return;
         }
+        if self.using_everything && everything::available() {
+            return;
+        }
+        self.using_everything = false;
         let prev_expected = if self.scan_changed {
             None
         } else {
@@ -452,6 +597,27 @@ impl Finder {
     /// 每次事件循环调用；后台索引状态或兜底列表变化时返回 `true`。
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
+        if self.scan.prefer_everything
+            && self.last_everything_check.elapsed() >= EVERYTHING_POLL_INTERVAL
+        {
+            self.last_everything_check = Instant::now();
+            let avail = everything::available();
+            if !self.using_everything && avail {
+                self.enter_everything_mode();
+                return true;
+            }
+            if self.using_everything {
+                let next_status = if avail {
+                    STATUS_EVERYTHING
+                } else {
+                    STATUS_EVERYTHING_MISSING
+                };
+                if self.status != next_status {
+                    self.status = next_status.to_string();
+                    changed = true;
+                }
+            }
+        }
         if let Some(rx) = &self.pending
             && let Ok(files) = rx.try_recv()
         {
@@ -536,6 +702,9 @@ impl Finder {
             indexer: active_indexer,
             files: Arc::clone(&self.files),
             include_hidden: self.scan.include_hidden,
+            prefer_everything: self.scan.prefer_everything,
+            rules: Arc::clone(&self.rules),
+            scopes: Arc::clone(&self.scopes),
         }
     }
 
@@ -596,6 +765,9 @@ impl Finder {
 
     /// 建索引时给界面的一句话；建完返回 None。
     pub fn note(&self) -> Option<String> {
+        if self.using_everything {
+            return (!everything::available()).then(|| "Everything 未运行".to_string());
+        }
         if !self.building {
             if self.status.contains("无法读取磁盘目录") {
                 return Some("仅常用目录".to_string());
@@ -649,6 +821,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn test_finder(scan: FileSettings, cache_dir: PathBuf) -> Finder {
+        let rules = Arc::new(ExcludeRules::from_patterns(&scan.excludes));
+        let scopes = Arc::new(scope_paths(&scan.scopes));
         Finder {
             files: Arc::new(Vec::new()),
             pending: None,
@@ -660,6 +834,10 @@ mod tests {
             building: false,
             scan,
             scan_changed: false,
+            rules,
+            scopes,
+            using_everything: false,
+            last_everything_check: Instant::now(),
             build_stats: None,
             build_expected: None,
             build_elapsed_ms: None,
@@ -748,6 +926,7 @@ mod tests {
                 excludes: Vec::new(),
                 include_hidden: false,
                 index_hard_drives: false,
+                prefer_everything: false,
             },
             cache_dir.clone(),
         );
