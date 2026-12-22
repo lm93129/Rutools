@@ -4,8 +4,8 @@ use cpui::{Align, CursorIcon, DragOut, Key, Shortcut, Side, Ui};
 
 use super::{
     FILE_FILTER_LABELS, OPTION_ROW_GAP, PALETTE_COMPACT_H, PALETTE_EXPANDED_H, PALETTE_TOP,
-    PALETTE_W, ResultRow, State, View, apply_option_row_bg, calc_paper_plugin_index,
-    file_filter_glyph, file_kind_at, hint, hit_context_menu, hit_file_path, hit_row, logo_marks,
+    PALETTE_W, ResultRow, State, View, apply_option_row_bg, brand_logo, calc_paper_plugin_index,
+    file_filter_glyph, file_kind_at, hint, hit_context_menu, hit_file_path, hit_row,
     option_hover_bg, palette_window, place_window_at, result_count_label, row_index_of_hit,
 };
 use crate::platform;
@@ -43,7 +43,7 @@ fn palette_header_ui(
                 .justify_center()
                 .hover(|s| s.bg(tokens.hover))
                 .children_with_response(|ui| {
-                    logo_marks(ui, 6.0, tokens.primary);
+                    brand_logo(ui, 22.0);
                 });
             if logo_btn.hovered() {
                 ui.set_cursor(CursorIcon::Pointer);

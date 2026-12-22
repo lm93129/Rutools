@@ -1,8 +1,8 @@
 //! 关于页：品牌标、版本徽标与项目信息表。
 
-use cpui::{CursorIcon, Gradient, Ui};
+use cpui::{CursorIcon, Ui};
 
-use super::logo_marks;
+use super::brand_logo;
 use super::settings;
 use crate::plugins::PLUGINS;
 use crate::store;
@@ -27,7 +27,7 @@ pub(crate) fn ui(ui: &mut Ui<'_>, t: &Tokens) {
             .pt(18)
             .pb(6)
             .children(|ui| {
-                brand_badge(ui, t);
+                brand_badge(ui);
 
                 ui.column()
                     .items_center()
@@ -62,16 +62,9 @@ pub(crate) fn ui(ui: &mut Ui<'_>, t: &Tokens) {
     });
 }
 
-/// 顶部的主色底片：品牌标铺在圆角方片上，像一枚应用图标。
-fn brand_badge(ui: &mut Ui<'_>, t: &Tokens) {
-    ui.row()
-        .size(56, 56)
-        .rounded(17)
-        .bg_gradient(Gradient::linear(135.0, t.primary_hover, t.primary))
-        .shadow(18.0, 6.0, t.shadow)
-        .justify_center()
-        .items_center()
-        .children(|ui| logo_marks(ui, 15.0, t.on_primary));
+/// 顶部品牌图标：与 exe、任务栏、托盘及顶栏使用同一份资产，不随主题色变化。
+fn brand_badge(ui: &mut Ui<'_>) {
+    brand_logo(ui, 64.0);
 }
 
 /// 信息表：左侧标签、右侧取值；最后一行是可点击的数据目录。

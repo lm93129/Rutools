@@ -207,3 +207,62 @@ fn dump_cli_outputs_index_summary_and_core_queries() {
         "文件语法查询应命中沙盒样例 PDF，stdout:\n{stdout}"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn exe_embeds_application_icon() {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ExtractIconExW(
+            lpsz_file: *const u16,
+            n_icon_index: i32,
+            phicon_large: *mut isize,
+            phicon_small: *mut isize,
+            n_icons: u32,
+        ) -> u32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn DestroyIcon(hicon: isize) -> i32;
+    }
+
+    let exe = Path::new(env!("CARGO_BIN_EXE_rutools"));
+    let wide: Vec<u16> = exe
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // SAFETY: wide 为以 NUL 结尾的 UTF-16 路径；查询总数时句柄指针传空。
+    let count = unsafe {
+        ExtractIconExW(
+            wide.as_ptr(),
+            -1,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    assert!(count >= 1, "{} 未嵌入应用图标资源", exe.display());
+
+    let mut large: isize = 0;
+    let mut small: isize = 0;
+    // SAFETY: wide 以 NUL 结尾，large/small 均为可写本地变量。
+    let extracted = unsafe { ExtractIconExW(wide.as_ptr(), 0, &mut large, &mut small, 1) };
+    assert!(extracted >= 1, "{} 提取图标句柄失败", exe.display());
+    assert!(
+        large != 0 && small != 0,
+        "{} 应同时提供大小图标句柄（large={large}, small={small}）",
+        exe.display()
+    );
+
+    // SAFETY: 释放上面成功提取的图标句柄。
+    unsafe {
+        DestroyIcon(large);
+        DestroyIcon(small);
+    }
+}

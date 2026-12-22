@@ -4,8 +4,8 @@ use cpui::{Bitmap, Color, CursorIcon, DragOut, Key, KeyCode, Mods, Response, Sho
 
 use super::items::{self, Item};
 use super::{
-    Capture, MAIN_TOP, NAV, OPTION_ROW_GAP, State, View, about, apply_option_row_bg, file_kind_at,
-    footer_row, hint, hit_context_menu, hit_file_path, hit_row, item_icon, logo_marks,
+    Capture, MAIN_TOP, NAV, OPTION_ROW_GAP, State, View, about, apply_option_row_bg, brand_logo,
+    file_kind_at, footer_row, hint, hit_context_menu, hit_file_path, hit_row, item_icon,
     place_window, settings, sidebar_toggle, window_controls, window_shell,
 };
 use crate::platform;
@@ -43,7 +43,7 @@ fn workbench_topbar_ui(
             .px(14)
             .py(9)
             .children_with_response(|ui| {
-                logo_marks(ui, 6.0, tokens.primary);
+                brand_logo(ui, 22.0);
                 ui.text("RUTOOLS")
                     .text_size(font_px(15.0))
                     .font_bold()

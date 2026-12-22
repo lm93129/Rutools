@@ -1645,24 +1645,16 @@ fn footer_row(
     resp.clicked()
 }
 
-/// 品牌标：实心圆角方块 + 向左下退去的一层淡影（“瞬间唤起”）。
-///
-/// 比例取自 [`TILES`] / [`BBOX`] / [`RADIUS`]，与窗口图标、托盘图标同源；
-/// `sz` 沿用旧调用的基准尺寸，外接框边长是它的 8/3 倍。`color` 是方块颜色：
-/// 标题栏、悬浮条用主题主色，关于页把它铺在主色底片上时用主色上的文字色。
-pub(crate) fn logo_marks(ui: &mut Ui<'_>, sz: f32, color: Color) {
-    let side = sz * 8.0 / 3.0;
-    let unit = side / BBOX;
-    let radius = RADIUS * unit;
-    ui.canvas(side, side).pointer_events_none().paint(|p| {
-        for (tx, ty, a) in TILES {
-            p.rounded(
-                Rect::new((tx - 0.62) * unit, ty * unit, unit, unit),
-                radius,
-                color.alpha(a),
-            );
-        }
-    });
+/// 品牌图标：与 exe 嵌入图标、任务栏、托盘完全同源（`assets/rutools.ico`），各主题保持统一。
+pub(crate) fn brand_logo(ui: &mut Ui<'_>, size: f32) {
+    if let Some(bitmaps) = brand_bitmaps() {
+        let bitmap = if size <= 32.0 {
+            &bitmaps.small
+        } else {
+            &bitmaps.medium
+        };
+        ui.image(bitmap).size(size, size);
+    }
 }
 
 fn item_icon(ui: &mut Ui<'_>, item: &Item, sz: f32, fs: f32, t: &Tokens) {
@@ -1968,72 +1960,41 @@ impl App for State {
     }
 }
 
-/// 托盘图标：64×64 单色叠影方块，透明底。
-///
-/// 没有 squircle 底，占比比 app 图标更满，16px 任务栏上也认得出。
+const BRAND_ICO: &[u8] = include_bytes!("../../assets/rutools.ico");
+
+struct BrandBitmaps {
+    full: Bitmap,
+    medium: Bitmap,
+    small: Bitmap,
+}
+
+fn brand_bitmaps() -> Option<&'static BrandBitmaps> {
+    static CACHE: std::sync::OnceLock<Option<BrandBitmaps>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let img =
+                image::load_from_memory_with_format(BRAND_ICO, image::ImageFormat::Ico).ok()?;
+            let rgba = img.into_rgba8();
+            let (w, h) = rgba.dimensions();
+            let full = Bitmap::from_rgba(w, h, rgba.as_raw().clone())?;
+            let med_img =
+                image::imageops::resize(&rgba, 128, 128, image::imageops::FilterType::Lanczos3);
+            let medium = Bitmap::from_rgba(128, 128, med_img.into_raw())?;
+            let small_img =
+                image::imageops::resize(&rgba, 48, 48, image::imageops::FilterType::Lanczos3);
+            let small = Bitmap::from_rgba(48, 48, small_img.into_raw())?;
+            Some(BrandBitmaps {
+                full,
+                medium,
+                small,
+            })
+        })
+        .as_ref()
+}
+
+/// 应用与托盘图标：与嵌入 `rutools.exe` 的 `assets/rutools.ico` 同源（256×256）。
 fn app_icon() -> Option<Bitmap> {
-    brand_icon(64, 0.94)
-}
-
-/// 生成 `size`×`size` 的品牌标：实块 + 一层淡影，外接框占图标 `extent`。
-///
-/// 与 logo_marks、导出的 png 是同一套比例。每个像素按 4×4 子采样求覆盖率
-/// 再取平均，圆角边缘没有锯齿；单一主色在浅色与深色任务栏上都看得清。
-fn brand_icon(size: usize, extent: f32) -> Option<Bitmap> {
-    let (s, ss) = (size, 4usize);
-    let mut buf = vec![0u8; s * s * 4];
-    let unit = s as f32 * extent / BBOX;
-    let ox = (s as f32 - BBOX * unit) * 0.5 - 0.62 * unit;
-    let oy = (s as f32 - BBOX * unit) * 0.5;
-    let samples = (ss * ss) as f32;
-
-    for y in 0..s {
-        for x in 0..s {
-            let mut coverage = 0.0;
-            for sy in 0..ss {
-                for sx in 0..ss {
-                    let px = x as f32 + (sx as f32 + 0.5) / ss as f32;
-                    let py = y as f32 + (sy as f32 + 0.5) / ss as f32;
-                    let mut alpha = 0.0f32;
-                    for (tx, ty, a) in TILES {
-                        if inside_round_rect(
-                            px,
-                            py,
-                            ox + tx * unit,
-                            oy + ty * unit,
-                            unit,
-                            RADIUS * unit,
-                        ) {
-                            alpha = alpha.max(a);
-                        }
-                    }
-                    coverage += alpha;
-                }
-            }
-            let at = (y * s + x) * 4;
-            let a = (coverage / samples * 255.0).round() as u8;
-            buf[at..at + 4].copy_from_slice(&[BRAND_RGB[0], BRAND_RGB[1], BRAND_RGB[2], a]);
-        }
-    }
-    Bitmap::from_rgba(s as u32, s as u32, buf)
-}
-
-/// 两块叠影方块的比例（以单块边长为 1）：（横、纵、不透明度）。
-const TILES: [(f32, f32, f32); 2] = [(1.0, 0.0, 1.0), (0.62, 0.38, 0.55)];
-/// 两块外接框边长，单位=单块边长。
-const BBOX: f32 = 1.38;
-/// app 图标里外接框占画面的比例；留出圆角边距，淡影块不会被 squircle 切到。
-const EXTENT: f32 = 0.72;
-/// 圆角占单块边长的比例。
-const RADIUS: f32 = 0.24;
-/// 品牌主色，与默认主题 DIFFUSE 的 primary 一致。
-const BRAND_RGB: [u8; 3] = [0x5A, 0x3B, 0xEB];
-
-/// 点是否落在圆角方块内；`r` 是圆角半径，方块边长等于 `w`。
-fn inside_round_rect(px: f32, py: f32, x: f32, y: f32, w: f32, r: f32) -> bool {
-    let cx = px.clamp(x + r, x + w - r);
-    let cy = py.clamp(y + r, y + w - r);
-    (px - cx).powi(2) + (py - cy).powi(2) <= r * r
+    brand_bitmaps().map(|b| b.full.clone())
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -2071,8 +2032,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .decorations(false)
         .transparent(true)
         .resizable(false);
-    // 标题栏与任务栏图标：256 版品牌标。
-    if let Some(icon) = brand_icon(256, EXTENT) {
+    // 标题栏与任务栏图标：与 exe 嵌入图标及托盘同源。
+    if let Some(icon) = app_icon() {
         options = options.icon(icon);
     }
     let file_settings = store.file.clone();
@@ -2809,5 +2770,17 @@ mod tests {
         let _ = ctx.frame(&mut target, &mut app);
         assert!(!app.menu_open, "按 Esc 后菜单应关闭");
         assert_eq!(app.underlying_escape_hits, 0, "Esc 不应穿透到底层");
+    }
+
+    #[test]
+    fn brand_bitmaps_decode_all_sizes() {
+        assert!(
+            super::app_icon().is_some(),
+            "assets/rutools.ico 应能成功解码为应用图标"
+        );
+        let bitmaps = super::brand_bitmaps().expect("品牌图标缓存应成功初始化");
+        assert_eq!(bitmaps.full.size(), (256, 256));
+        assert_eq!(bitmaps.medium.size(), (128, 128));
+        assert_eq!(bitmaps.small.size(), (48, 48));
     }
 }
