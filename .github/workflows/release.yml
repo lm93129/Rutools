@@ -1,0 +1,125 @@
+# 发布：推送 v* 标签时构建 Windows 产物并创建 GitHub Release
+# 与 ci.yml 的分工：CI 负责每次提交的门禁与构建，这里只在打标签时产出校验和、更新日志与正式 Release。
+# 预发布判定：标签名里含 "-"（如 v0.1.0-beta）即创建 prerelease。
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+# 同一标签重复触发时串行执行，避免并发写同一个 Release
+concurrency:
+  group: "release-${{ github.ref_name }}"
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: 构建并发布
+    runs-on: windows-latest
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          # 生成更新日志需要完整历史与标签
+          fetch-depth: 0
+
+      # 防止标签名与 Cargo.toml 版本漂移：v0.1.0-beta 对应 0.1.0
+      - name: 校验标签与 Cargo.toml 版本一致
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          tag_base=${GITHUB_REF_NAME#v}
+          tag_base=${tag_base%%-*}
+          version_base=${version%%-*}
+          if [ "$version_base" != "$tag_base" ]; then
+            echo "::error::标签 ${GITHUB_REF_NAME} 与 Cargo.toml 版本 ${version} 不一致"
+            exit 1
+          fi
+          echo "版本校验通过：Cargo.toml=${version}，标签=${GITHUB_REF_NAME}"
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: 缓存 Cargo 依赖
+        uses: Swatinem/rust-cache@v2
+
+      # 发布前照样跑 CI 的硬门禁，避免把坏版本发出去
+      - name: 代码格式检查（rustfmt）
+        run: cargo fmt --all -- --check
+
+      - name: 静态检查（clippy）
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: 单元测试与集成测试
+        # 剪贴板往返测试依赖真实桌面剪贴板，Runner 上不稳定，用仓库开关跳过（见 src/platform/clipboard.rs）
+        env:
+          RUTOOLS_SKIP_CLIPBOARD_TEST: "1"
+        run: cargo test --all-targets
+
+      - name: 发布构建
+        run: cargo build --release --locked
+
+      - name: 校验产物并生成校验和
+        shell: bash
+        run: |
+          set -euo pipefail
+          exe=target/release/rutools.exe
+          if [ ! -f "$exe" ]; then
+            echo "::error::未生成 $exe"
+            exit 1
+          fi
+          echo "产物大小: $(stat -c %s "$exe") 字节"
+          # 校验和文件里只留文件名，方便在下载目录直接 sha256sum -c
+          (cd target/release && sha256sum rutools.exe > rutools.exe.sha256)
+          cat target/release/rutools.exe.sha256
+
+      - name: 生成更新日志
+        shell: bash
+        run: |
+          set -euo pipefail
+          prev=$(git tag --list --sort=-creatordate | grep -v -F -x "$GITHUB_REF_NAME" | head -n 1 || true)
+          {
+            echo "## 变更"
+            echo ""
+            if [ -n "$prev" ]; then
+              echo "\`$prev\` → \`$GITHUB_REF_NAME\`"
+              echo ""
+              git log --oneline "$prev..$GITHUB_REF_NAME"
+            else
+              echo "首个版本，包含自初始化以来的全部提交。"
+              echo ""
+              git log --oneline
+            fi
+            echo ""
+            echo "## 产物"
+            echo ""
+            echo "- \`rutools.exe\`：Windows 10 / 11 x64，GUI 子系统"
+            echo "- \`rutools.exe.sha256\`：SHA256 校验和"
+          } > "$RUNNER_TEMP/release-notes.md"
+          cat "$RUNNER_TEMP/release-notes.md"
+
+      - name: 创建 GitHub Release
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          args=(--title "Rutools $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/release-notes.md")
+          # 标签名含 "-" 视为预发布
+          if [ "${GITHUB_REF_NAME#*-}" != "$GITHUB_REF_NAME" ]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" "${args[@]}" \
+            target/release/rutools.exe target/release/rutools.exe.sha256
