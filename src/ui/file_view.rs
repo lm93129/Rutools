@@ -794,17 +794,10 @@ mod tests {
                     self.sort_bar_rect = bar_resp.rect();
 
                     ui.row().w_fill().h_fill().gap(10).children(|ui| {
-                        let (_, cat_wrap) = ui
-                            .row()
-                            .h_fill()
-                            .children_with_response(|ui| {
-                                let _ = render_file_kind_sidebar(
-                                    &mut self.file_kind,
-                                    ui,
-                                    &t,
-                                    self.compact,
-                                );
-                            });
+                        let (_, cat_wrap) = ui.row().h_fill().children_with_response(|ui| {
+                            let _ =
+                                render_file_kind_sidebar(&mut self.file_kind, ui, &t, self.compact);
+                        });
                         self.cat_rect = cat_wrap.rect();
 
                         let list_resp = ui

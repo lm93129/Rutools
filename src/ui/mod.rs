@@ -2714,7 +2714,9 @@ mod tests {
 
         use cpui::{App, Context, Key, Offscreen, Ui};
 
-        use crate::search::launcher::{ActionContext, ActionKind, Group, Hit, Target, actions_with};
+        use crate::search::launcher::{
+            ActionContext, ActionKind, Group, Hit, Target, actions_with,
+        };
         use crate::theme::{DEFAULT_THEME, at};
 
         struct HitContextMenuHarness {

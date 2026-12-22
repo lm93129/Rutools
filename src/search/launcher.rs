@@ -1335,7 +1335,11 @@ impl Launcher {
 
     /// 查找剪贴板文件历史条目的首个非空路径。
     pub fn clip_first_file(&self, hash: u64) -> Option<PathBuf> {
-        let entry = self.clips.entries().iter().find(|entry| entry.hash == hash)?;
+        let entry = self
+            .clips
+            .entries()
+            .iter()
+            .find(|entry| entry.hash == hash)?;
         match &entry.payload {
             Payload::Files(files) => files
                 .iter()
@@ -2941,11 +2945,10 @@ mod tests {
 
         // 应用：无路径（UWP）与有路径
         let app_hit = dummy_hit("记事本", Group::App);
-        let app_no_path: Vec<ActionKind> =
-            actions_with(&app_hit, ActionContext::default())
-                .into_iter()
-                .map(|a| a.kind)
-                .collect();
+        let app_no_path: Vec<ActionKind> = actions_with(&app_hit, ActionContext::default())
+            .into_iter()
+            .map(|a| a.kind)
+            .collect();
         assert_eq!(
             app_no_path,
             vec![ActionKind::Open, ActionKind::RunAsAdmin, ActionKind::Copy]
@@ -2988,11 +2991,7 @@ mod tests {
         let win = actions_with(&dummy_hit("win", Group::Window), ActionContext::default());
         assert_eq!(
             win.iter().map(|a| a.kind).collect::<Vec<_>>(),
-            vec![
-                ActionKind::Open,
-                ActionKind::Copy,
-                ActionKind::KillProcess
-            ]
+            vec![ActionKind::Open, ActionKind::Copy, ActionKind::KillProcess]
         );
         assert!(win[2].separator_before && win[2].danger);
 
@@ -3114,7 +3113,9 @@ mod tests {
         assert_eq!(shell_exe.path(), Some(Path::new("D:\\Apps\\Tool.EXE")));
 
         let uwp = App {
-            target: AppTarget::ShellParse("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".to_string()),
+            target: AppTarget::ShellParse(
+                "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".to_string(),
+            ),
             ..lnk
         };
         assert_eq!(uwp.path(), None);
