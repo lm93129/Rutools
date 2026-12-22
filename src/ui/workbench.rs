@@ -5,8 +5,8 @@ use cpui::{Bitmap, Color, CursorIcon, DragOut, Key, KeyCode, Mods, Response, Sho
 use super::items::{self, Item};
 use super::{
     Capture, MAIN_TOP, NAV, OPTION_ROW_GAP, State, View, about, apply_option_row_bg, file_kind_at,
-    footer_row, hint, hit_file_path, hit_row, item_icon, logo_marks, place_window, settings,
-    sidebar_toggle, window_controls, window_shell,
+    footer_row, hint, hit_context_menu, hit_file_path, hit_row, item_icon, logo_marks,
+    place_window, settings, sidebar_toggle, window_controls, window_shell,
 };
 use crate::platform;
 use crate::plugins::{PLUGINS, PluginKind};
@@ -280,6 +280,7 @@ impl State {
             if self.pages.get(i).and_then(|p| p.as_deref()).is_some_and(|p| p.blocks_escape()));
         let composing = !ui.input().preedit.is_empty();
         if !composing
+            && !self.context_menu_open
             && !self.quit_ask
             && !self.clear_ask
             && !page_blocks_escape
@@ -355,6 +356,9 @@ impl State {
                             if !self.search.trim().is_empty() {
                                 self.search_ui(ui, submitted, &tokens);
                             } else {
+                                if !matches!(self.view, View::FileSearch) {
+                                    self.context_menu_open = false;
+                                }
                                 match self.view {
                                     View::Home => self.home_ui(ui, &tokens),
                                     View::QuickLaunch => self.quick_launch_ui(ui, &tokens),
@@ -938,13 +942,16 @@ impl State {
         let mut activate: Option<(Hit, ActionKind)> = None;
         let mut action_click: Option<ActionKind> = None;
         let mut close_actions = false;
+        let menu_open_before = self.context_menu_open;
+        let mut menu_open_now = false;
+        let mut copy_multi = false;
 
-        if composing {
-            // IME 组合期间不抢占方向键 / Tab / Enter / Escape。
+        if composing || menu_open_before {
+            // IME 组合期间或右键菜单展开期间不抢占方向键 / Tab / Enter / Escape。
         } else if self.action_panel {
             let actions = hits
                 .get(self.selected)
-                .map(launcher::actions)
+                .map(|hit| self.actions_for_hit(hit))
                 .unwrap_or_default();
             if ui.take_key(Key::Down) && !actions.is_empty() {
                 self.action_index = (self.action_index + 1) % actions.len();
@@ -1046,6 +1053,7 @@ impl State {
         }
 
         if !self.action_panel
+            && !menu_open_before
             && parsed.mode == search::Mode::Files
             && n > 0
             && let Some(shortcut) = Shortcut::parse("ctrl-shift-y")
@@ -1063,7 +1071,8 @@ impl State {
             .is_some_and(|s| ui.shortcut_pressed(s))
             || (self.file_selection.len() > 1
                 && Shortcut::parse("ctrl-c").is_some_and(|s| ui.input().shortcuts.contains(&s)));
-        if parsed.mode == search::Mode::Files
+        if !menu_open_before
+            && parsed.mode == search::Mode::Files
             && !self.file_selection.is_empty()
             && copy_files_shortcut
         {
@@ -1172,7 +1181,9 @@ impl State {
         let render_results = |state: &mut Self,
                               ui: &mut Ui<'_>,
                               activate: &mut Option<(Hit, ActionKind)>,
-                              action_click: &mut Option<ActionKind>| {
+                              action_click: &mut Option<ActionKind>,
+                              menu_open_now: &mut bool,
+                              copy_multi: &mut bool| {
             let selected_near_end = n > 0 && has_more && state.selected + 6 >= n;
             ui.row().w_fill().h_fill().gap(8).children(|ui| {
                 let list_resp =
@@ -1207,6 +1218,31 @@ impl State {
                                                 vec![path.clone()]
                                             };
                                         let _ = ui.drag_out(&resp, || DragOut::files(paths));
+                                    }
+                                    if resp.secondary_clicked() {
+                                        state.selected = index;
+                                        state.action_panel = false;
+                                        if is_files_mode && !selected_multi {
+                                            state.file_selection.clear();
+                                            state.file_anchor = index;
+                                        }
+                                    }
+                                    let multi_count = if is_files_mode
+                                        && selected_multi
+                                        && state.file_selection.len() > 1
+                                    {
+                                        state.file_selection.len()
+                                    } else {
+                                        0
+                                    };
+                                    let actions = state.actions_for_hit(hit);
+                                    let menu = hit_context_menu(ui, &resp, &actions, multi_count);
+                                    *menu_open_now |= menu.open;
+                                    if menu.copy_multi_files {
+                                        *copy_multi = true;
+                                    }
+                                    if let Some(kind) = menu.action {
+                                        *activate = Some((hit.clone(), kind));
                                     }
                                     if resp.clicked() {
                                         if is_files_mode && ui.input().shift {
@@ -1243,7 +1279,7 @@ impl State {
                 if state.action_panel {
                     let actions = hits
                         .get(state.selected)
-                        .map(launcher::actions)
+                        .map(|hit| state.actions_for_hit(hit))
                         .unwrap_or_default();
                     t.panel(
                         ui.column().w(168).h_fill().p(6).gap(OPTION_ROW_GAP),
@@ -1285,15 +1321,33 @@ impl State {
                 if n == 0 {
                     render_empty(self, ui);
                 } else {
-                    render_results(self, ui, &mut activate, &mut action_click);
+                    render_results(
+                        self,
+                        ui,
+                        &mut activate,
+                        &mut action_click,
+                        &mut menu_open_now,
+                        &mut copy_multi,
+                    );
                 }
             });
         } else if n == 0 {
             render_empty(self, ui);
         } else {
-            render_results(self, ui, &mut activate, &mut action_click);
+            render_results(
+                self,
+                ui,
+                &mut activate,
+                &mut action_click,
+                &mut menu_open_now,
+                &mut copy_multi,
+            );
         }
 
+        self.context_menu_open = menu_open_now;
+        if copy_multi {
+            self.copy_file_selection(ui);
+        }
         if close_actions {
             self.action_panel = false;
         }

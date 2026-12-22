@@ -5,8 +5,8 @@ use cpui::{CursorIcon, DragOut, Key, Shortcut, Sizing, Ui};
 use super::preview;
 use super::{
     FILE_FILTER_LABELS, OPTION_ROW_GAP, PREVIEW_SIZE, ResultRow, State, View, current_monitor,
-    file_kind_at, hit_file_path, hit_row, option_hover_bg, palette_window, result_count_label,
-    row_index_of_hit, window_shell,
+    file_kind_at, hit_context_menu, hit_file_path, hit_row, option_hover_bg, palette_window,
+    result_count_label, row_index_of_hit, window_shell,
 };
 use crate::platform;
 use crate::search::launcher;
@@ -187,8 +187,11 @@ impl State {
         }
 
         let mut activate: Option<(Hit, ActionKind)> = None;
+        let menu_open_before = self.context_menu_open;
+        let mut menu_open_now = false;
+        let mut copy_multi_from_menu = false;
         let extend = ui.input().shift;
-        if !composing {
+        if !composing && !menu_open_before {
             if ui.take_key(Key::Down) && n > 0 {
                 let before = self.file_view_selected;
                 self.file_view_selected = if extend || has_more {
@@ -249,10 +252,11 @@ impl State {
             .is_some_and(|s| ui.shortcut_pressed(s))
             || (self.file_selection.len() > 1
                 && Shortcut::parse("ctrl-c").is_some_and(|s| ui.input().shortcuts.contains(&s)));
-        if !self.file_selection.is_empty() && copy_files_shortcut {
+        if !menu_open_before && !self.file_selection.is_empty() && copy_files_shortcut {
             self.copy_file_selection(ui);
         }
-        if n > 0
+        if !menu_open_before
+            && n > 0
             && let Some(shortcut) = Shortcut::parse("ctrl-shift-y")
             && ui.shortcut_pressed(shortcut)
             && let Some(path) = hits.get(self.file_view_selected).and_then(hit_file_path)
@@ -346,6 +350,28 @@ impl State {
                                         };
                                     let _ = ui.drag_out(&resp, || DragOut::files(paths));
                                 }
+                                if resp.secondary_clicked() {
+                                    self.file_view_selected = index;
+                                    if !selected_multi {
+                                        self.file_selection.clear();
+                                        self.file_anchor = index;
+                                    }
+                                }
+                                let multi_count = if selected_multi && self.file_selection.len() > 1
+                                {
+                                    self.file_selection.len()
+                                } else {
+                                    0
+                                };
+                                let actions = self.actions_for_hit(hit);
+                                let menu = hit_context_menu(ui, &resp, &actions, multi_count);
+                                menu_open_now |= menu.open;
+                                if menu.copy_multi_files {
+                                    copy_multi_from_menu = true;
+                                }
+                                if let Some(kind) = menu.action {
+                                    activate = Some((hit.clone(), kind));
+                                }
                                 if resp.clicked() {
                                     if ui.input().shift {
                                         let anchor = if self.file_selection.is_empty() {
@@ -430,7 +456,7 @@ impl State {
                                 .text_size(font_px(9.0))
                                 .text_color(t.muted)
                                 .truncate();
-                            for action in launcher::actions(hit) {
+                            for action in self.actions_for_hit(hit) {
                                 let (_, resp) = ui
                                     .row()
                                     .w_fill()
@@ -455,7 +481,7 @@ impl State {
                         });
                     });
                 }
-                if copy_multi {
+                if copy_multi || copy_multi_from_menu {
                     self.copy_file_selection(ui);
                 }
                 if let Some((hit, kind)) = action_click {
@@ -464,6 +490,7 @@ impl State {
             }
         });
 
+        self.context_menu_open = menu_open_now;
         if let Some((hit, kind)) = activate {
             self.open_hit(ui, &hit, kind);
         }

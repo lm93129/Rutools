@@ -2,14 +2,14 @@
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 use super::apps::AppIndex;
 use super::bookmarks::BookmarkIndex;
-use super::clipboard::Clipboard;
+use super::clipboard::{Clipboard, Payload};
 use super::filequery::FileQuery;
 use super::finder::{FileKind, FileSort, FileStat, Finder, FinderSnapshot, stat_file};
 use super::syssettings::SettingsIndex;
@@ -212,71 +212,88 @@ pub enum ActionKind {
     HashFile,
     Recycle,
     OpenTerminal,
+    SearchInDir,
+    AddToQuickLaunch,
+    ToggleFavorite,
+    OpenInCalcPaper,
 }
 
-/// 动作面板里的一项。
+/// 动作面板或右键菜单里的一项。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Action {
     pub label: &'static str,
     pub kind: ActionKind,
+    pub separator_before: bool,
+    pub danger: bool,
 }
 
-/// 某个结果可执行的动作（第一项是主动作）。
-pub fn actions(hit: &Hit) -> Vec<Action> {
-    let mut out = vec![Action {
-        label: "打开",
-        kind: ActionKind::Open,
-    }];
+impl Action {
+    const fn new(label: &'static str, kind: ActionKind) -> Self {
+        Self {
+            label,
+            kind,
+            separator_before: false,
+            danger: false,
+        }
+    }
+
+    const fn separated(mut self) -> Self {
+        self.separator_before = true;
+        self
+    }
+
+    const fn danger(mut self) -> Self {
+        self.danger = true;
+        self
+    }
+}
+
+/// 生成动作列表所需的轻量运行时上下文。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ActionContext {
+    pub app_has_path: bool,
+    pub clip_has_file: bool,
+    pub is_favorite: bool,
+}
+
+/// 按结果类型与运行时上下文构造可执行动作（第一项是主动作）。
+pub fn actions_with(hit: &Hit, ctx: ActionContext) -> Vec<Action> {
+    let mut out = vec![Action::new("打开", ActionKind::Open)];
     match &hit.target {
         Target::App(_) => {
-            out.push(Action {
-                label: "以管理员身份运行",
-                kind: ActionKind::RunAsAdmin,
-            });
-            out.push(Action {
-                label: "复制名字",
-                kind: ActionKind::Copy,
-            });
+            out.push(Action::new("以管理员身份运行", ActionKind::RunAsAdmin));
+            if ctx.app_has_path {
+                out.push(Action::new("定位到所在位置", ActionKind::Reveal));
+            }
+            out.push(Action::new("复制应用名", ActionKind::Copy).separated());
+            if ctx.app_has_path {
+                out.push(Action::new("复制路径", ActionKind::CopyPath));
+                out.push(Action::new("添加到快捷启动", ActionKind::AddToQuickLaunch));
+            }
         }
-        Target::File { is_dir, .. } => {
-            out.push(Action {
-                label: "预览",
-                kind: ActionKind::Preview,
-            });
-            out.push(Action {
-                label: "打开所在位置",
-                kind: ActionKind::Reveal,
-            });
-            out.push(Action {
-                label: "复制完整路径",
-                kind: ActionKind::CopyPath,
-            });
-            out.push(Action {
-                label: "复制文件名",
-                kind: ActionKind::CopyName,
-            });
-            out.push(Action {
-                label: "复制文件本身",
-                kind: ActionKind::CopyFile,
-            });
-            if !*is_dir {
-                out.push(Action {
-                    label: "计算 SHA-256",
-                    kind: ActionKind::HashFile,
-                });
-            }
-            if *is_dir {
-                out[0].label = "打开文件夹";
-                out.push(Action {
-                    label: "在终端中打开",
-                    kind: ActionKind::OpenTerminal,
-                });
-            }
-            if !*is_dir {
-                out.push(Action {
-                    label: "移到回收站",
-                    kind: ActionKind::Recycle,
-                });
-            }
+        Target::File { is_dir: false, .. } => {
+            out.push(Action::new("定位到所在位置", ActionKind::Reveal));
+            out.push(Action::new("复制文件", ActionKind::CopyFile));
+            out.push(Action::new("复制路径", ActionKind::CopyPath));
+            out.push(Action::new("复制文件名", ActionKind::CopyName));
+            out.push(Action::new("预览", ActionKind::Preview).separated());
+            out.push(Action::new("计算 SHA-256", ActionKind::HashFile));
+            out.push(Action::new("添加到快捷启动", ActionKind::AddToQuickLaunch));
+            out.push(
+                Action::new("移到回收站", ActionKind::Recycle)
+                    .separated()
+                    .danger(),
+            );
+        }
+        Target::File { is_dir: true, .. } => {
+            out[0].label = "打开文件夹";
+            out.push(Action::new("定位到所在位置", ActionKind::Reveal));
+            out.push(Action::new("复制文件夹", ActionKind::CopyFile));
+            out.push(Action::new("复制路径", ActionKind::CopyPath));
+            out.push(Action::new("复制文件夹名", ActionKind::CopyName));
+            out.push(Action::new("在终端中打开", ActionKind::OpenTerminal).separated());
+            out.push(Action::new("在此目录内搜索", ActionKind::SearchInDir));
+            out.push(Action::new("添加到快捷启动", ActionKind::AddToQuickLaunch));
         }
         Target::FileSearch { .. } => {
             out[0].label = "进入本地搜索";
@@ -286,44 +303,63 @@ pub fn actions(hit: &Hit) -> Vec<Action> {
         }
         Target::Setting { .. } => {
             out[0].label = "打开设置";
-            out.push(Action {
-                label: "复制设置链接",
-                kind: ActionKind::Copy,
-            });
+            out.push(Action::new("复制设置链接", ActionKind::Copy).separated());
+            out.push(Action::new("复制名称", ActionKind::CopyName));
         }
         Target::Bookmark { .. } => {
             out[0].label = "打开书签";
-            out.push(Action {
-                label: "复制链接",
-                kind: ActionKind::Copy,
-            });
+            out.push(Action::new("复制链接", ActionKind::Copy).separated());
+            out.push(Action::new("复制标题", ActionKind::CopyName));
         }
         Target::Window { .. } => {
             out[0].label = "切换到此窗口";
-            out.push(Action {
-                label: "结束进程",
-                kind: ActionKind::KillProcess,
-            });
-            out.push(Action {
-                label: "复制标题",
-                kind: ActionKind::Copy,
-            });
+            out.push(Action::new("复制标题", ActionKind::Copy));
+            out.push(
+                Action::new("结束进程", ActionKind::KillProcess)
+                    .separated()
+                    .danger(),
+            );
         }
         Target::Clip(_) => {
             out[0].label = "复制到剪贴板";
+            if ctx.clip_has_file {
+                out.push(Action::new("定位到所在位置", ActionKind::Reveal).separated());
+                out.push(Action::new("复制路径", ActionKind::CopyPath));
+            }
         }
         Target::Calc { .. } => {
             out[0].label = "复制结果";
+            out.push(Action::new("在计算稿纸中打开", ActionKind::OpenInCalcPaper));
         }
         Target::CalcPaper { .. } => {
             out[0].label = "在计算稿纸中打开";
+            out.push(Action::new("复制数字", ActionKind::Copy));
         }
         Target::Translate { .. } => {
             out[0].label = "翻译";
+            out.push(Action::new("复制原文", ActionKind::Copy));
         }
-        Target::Tool(_) | Target::Plugin(_) => {}
+        Target::Plugin(_) => {
+            out[0].label = "打开插件";
+            let fav_label = if ctx.is_favorite {
+                "取消收藏"
+            } else {
+                "收藏"
+            };
+            out.push(Action::new(fav_label, ActionKind::ToggleFavorite));
+            out.push(Action::new("复制名称", ActionKind::Copy).separated());
+        }
+        Target::Tool(_) => {
+            out.push(Action::new("复制命令", ActionKind::Copy));
+        }
     }
     out
+}
+
+/// 某个结果可执行的动作（无运行时上下文，第一项是主动作）。
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn actions(hit: &Hit) -> Vec<Action> {
+    actions_with(hit, ActionContext::default())
 }
 
 /// 瞬时内存检索结果（不含文件索引与磁盘 metadata），可在 UI 线程亚毫秒完成。
@@ -1288,9 +1324,70 @@ impl Launcher {
         self.content.last_error(query)
     }
 
+    /// 查找应用对应的本地可执行文件或快捷方式路径。
+    pub fn app_path(&self, name: &str) -> Option<PathBuf> {
+        self.apps
+            .apps
+            .iter()
+            .find(|a| a.name == name)
+            .and_then(|a| a.path().map(Path::to_path_buf))
+    }
+
+    /// 查找剪贴板文件历史条目的首个非空路径。
+    pub fn clip_first_file(&self, hash: u64) -> Option<PathBuf> {
+        let entry = self.clips.entries().iter().find(|entry| entry.hash == hash)?;
+        match &entry.payload {
+            Payload::Files(files) => files
+                .iter()
+                .find(|path| !path.as_os_str().is_empty())
+                .cloned(),
+            _ => None,
+        }
+    }
+
+    /// 结合索引运行时状态，返回某条结果的完整动作列表。
+    pub fn hit_actions(&self, hit: &Hit, is_favorite: bool) -> Vec<Action> {
+        let ctx = ActionContext {
+            app_has_path: matches!(&hit.target, Target::App(name) if self.app_path(name).is_some()),
+            clip_has_file: matches!(&hit.target, Target::Clip(hash) if self.clip_first_file(*hash).is_some()),
+            is_favorite,
+        };
+        actions_with(hit, ctx)
+    }
+
     /// 执行一个动作；返回给用户看的结果说明。
     pub fn run(&mut self, hit: &Hit, action: ActionKind) -> Result<String, String> {
         match (&hit.target, action) {
+            (Target::App(name), ActionKind::Copy) => {
+                if platform::set_clipboard_text(name) {
+                    Ok(format!("已复制应用名：{name}"))
+                } else {
+                    Err("复制失败".to_string())
+                }
+            }
+            (Target::App(name), ActionKind::Reveal) => {
+                let path = self
+                    .app_path(name)
+                    .ok_or_else(|| "该应用没有本地文件路径".to_string())?;
+                if platform::reveal_path(path.as_os_str()) {
+                    Ok("已在资源管理器中定位".to_string())
+                } else {
+                    Err("打开位置失败".to_string())
+                }
+            }
+            (Target::App(name), ActionKind::CopyPath) => {
+                let path = self
+                    .app_path(name)
+                    .ok_or_else(|| "该应用没有本地文件路径".to_string())?;
+                if platform::set_clipboard_text(&path.to_string_lossy()) {
+                    Ok("已复制路径".to_string())
+                } else {
+                    Err("复制失败".to_string())
+                }
+            }
+            (Target::App(_), ActionKind::AddToQuickLaunch) => {
+                Err("添加到快捷启动由界面处理".to_string())
+            }
             (Target::App(name), kind) => {
                 let app = self
                     .apps
@@ -1302,6 +1399,14 @@ impl Launcher {
                     Ok(format!("已启动 {}", app.name))
                 } else {
                     Err(format!("启动失败：{}", app.name))
+                }
+            }
+            (Target::Tool(index), ActionKind::Copy) => {
+                let tool = TOOLS.get(*index).ok_or_else(|| "工具不存在".to_string())?;
+                if platform::set_clipboard_text(tool.action) {
+                    Ok(format!("已复制命令：{}", tool.action))
+                } else {
+                    Err("复制失败".to_string())
                 }
             }
             (Target::Tool(index), _) => {
@@ -1319,6 +1424,13 @@ impl Launcher {
                     Err(format!("打不开设置页：{title}"))
                 }
             }
+            (Target::Setting { title, .. }, ActionKind::CopyName) => {
+                if platform::set_clipboard_text(title) {
+                    Ok(format!("已复制名称：{title}"))
+                } else {
+                    Err("复制失败".to_string())
+                }
+            }
             (Target::Setting { uri, .. }, _) => {
                 if platform::set_clipboard_text(uri) {
                     Ok("已复制设置链接".to_string())
@@ -1331,6 +1443,13 @@ impl Launcher {
                     Ok(format!("已打开书签：{title}"))
                 } else {
                     Err(format!("打不开书签：{title}"))
+                }
+            }
+            (Target::Bookmark { title, .. }, ActionKind::CopyName) => {
+                if platform::set_clipboard_text(title) {
+                    Ok(format!("已复制标题：{title}"))
+                } else {
+                    Err("复制失败".to_string())
                 }
             }
             (Target::Bookmark { url, .. }, _) => {
@@ -1354,9 +1473,36 @@ impl Launcher {
                     Err(format!("没有权限结束 {title}"))
                 }
             }
+            (Target::Window { title, .. }, ActionKind::Copy) => {
+                if platform::set_clipboard_text(title) {
+                    Ok("已复制窗口标题".to_string())
+                } else {
+                    Err("复制失败".to_string())
+                }
+            }
             (Target::Window { hwnd, .. }, _) => {
                 platform::activate_window(*hwnd);
                 Ok(format!("已切换到 {}", hit.title))
+            }
+            (Target::Clip(hash), ActionKind::Reveal) => {
+                let path = self
+                    .clip_first_file(*hash)
+                    .ok_or_else(|| "该剪贴板条目没有本地文件".to_string())?;
+                if platform::reveal_path(path.as_os_str()) {
+                    Ok("已在资源管理器中定位".to_string())
+                } else {
+                    Err("打开位置失败".to_string())
+                }
+            }
+            (Target::Clip(hash), ActionKind::CopyPath) => {
+                let path = self
+                    .clip_first_file(*hash)
+                    .ok_or_else(|| "该剪贴板条目没有本地文件".to_string())?;
+                if platform::set_clipboard_text(&path.to_string_lossy()) {
+                    Ok("已复制路径".to_string())
+                } else {
+                    Err("复制失败".to_string())
+                }
             }
             (Target::Clip(hash), _) => {
                 let index = self
@@ -1371,9 +1517,9 @@ impl Launcher {
             }
             (Target::File { path, .. }, ActionKind::Reveal) => {
                 if platform::reveal_path(path.as_os_str()) {
-                    Ok("已在资源管理器中打开".to_string())
+                    Ok("已在资源管理器中定位".to_string())
                 } else {
-                    Err("打开失败".to_string())
+                    Err("打开位置失败".to_string())
                 }
             }
             (Target::File { path, .. }, ActionKind::CopyPath) => {
@@ -1383,20 +1529,22 @@ impl Launcher {
                     Err("复制失败".to_string())
                 }
             }
-            (Target::File { path, .. }, ActionKind::CopyName) => {
+            (Target::File { path, is_dir }, ActionKind::CopyName) => {
                 let name = path
                     .file_name()
                     .map(|name| name.to_string_lossy().to_string())
                     .unwrap_or_else(|| hit.title.clone());
                 if platform::set_clipboard_text(&name) {
-                    Ok(format!("已复制文件名：{name}"))
+                    let kind = if *is_dir { "文件夹名" } else { "文件名" };
+                    Ok(format!("已复制{kind}：{name}"))
                 } else {
                     Err("复制失败".to_string())
                 }
             }
-            (Target::File { path, .. }, ActionKind::CopyFile) => {
+            (Target::File { path, is_dir }, ActionKind::CopyFile) => {
                 if platform::set_clipboard_files(std::slice::from_ref(path)) {
-                    Ok("已复制文件本身".to_string())
+                    let kind = if *is_dir { "文件夹" } else { "文件" };
+                    Ok(format!("已复制{kind}"))
                 } else {
                     Err("复制文件失败".to_string())
                 }
@@ -1425,6 +1573,12 @@ impl Launcher {
                 }
             }
             (Target::File { .. }, ActionKind::Preview) => Err("预览由界面打开".to_string()),
+            (Target::File { .. }, ActionKind::SearchInDir) => {
+                Err("目录内搜索由界面处理".to_string())
+            }
+            (Target::File { .. }, ActionKind::AddToQuickLaunch) => {
+                Err("添加到快捷启动由界面处理".to_string())
+            }
             (Target::File { path, .. }, _) => {
                 if platform::open_path(path.as_os_str()) {
                     Ok(format!("已打开 {}", path.to_string_lossy()))
@@ -1432,12 +1586,39 @@ impl Launcher {
                     Err("打开失败".to_string())
                 }
             }
+            (Target::Calc { .. }, ActionKind::OpenInCalcPaper) => {
+                Err("由主界面打开计算稿纸".to_string())
+            }
             (Target::Calc { value }, _) => {
                 if platform::set_clipboard_text(value) {
                     Ok(format!("已复制 {value}"))
                 } else {
                     Err("复制失败".to_string())
                 }
+            }
+            (Target::CalcPaper { seed }, ActionKind::Copy) => {
+                if platform::set_clipboard_text(seed) {
+                    Ok(format!("已复制 {seed}"))
+                } else {
+                    Err("复制失败".to_string())
+                }
+            }
+            (Target::Translate { text }, ActionKind::Copy) => {
+                if platform::set_clipboard_text(text) {
+                    Ok("已复制原文".to_string())
+                } else {
+                    Err("复制失败".to_string())
+                }
+            }
+            (Target::Plugin(_), ActionKind::Copy) => {
+                if platform::set_clipboard_text(&hit.title) {
+                    Ok(format!("已复制名称：{}", hit.title))
+                } else {
+                    Err("复制失败".to_string())
+                }
+            }
+            (Target::Plugin(_), ActionKind::ToggleFavorite) => {
+                Err("收藏切换由界面处理".to_string())
             }
             (Target::FileSearch { .. }, _) => Err("由主界面进入文件搜索".to_string()),
             (Target::FileSearchView { .. }, _) => Err("由主界面打开大视图".to_string()),
@@ -2704,5 +2885,238 @@ mod tests {
             FileSearchPoll::Pending => panic!("第二页结果应已就绪"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn actions_with_covers_files_folders_and_all_other_targets() {
+        let file_hit = dummy_hit("report.pdf", Group::File);
+        let file_actions = actions_with(&file_hit, ActionContext::default());
+        let file_kinds: Vec<ActionKind> = file_actions.iter().map(|a| a.kind).collect();
+        assert_eq!(
+            file_kinds,
+            vec![
+                ActionKind::Open,
+                ActionKind::Reveal,
+                ActionKind::CopyFile,
+                ActionKind::CopyPath,
+                ActionKind::CopyName,
+                ActionKind::Preview,
+                ActionKind::HashFile,
+                ActionKind::AddToQuickLaunch,
+                ActionKind::Recycle,
+            ]
+        );
+        assert_eq!(file_actions[0].label, "打开");
+        assert_eq!(file_actions[1].label, "定位到所在位置");
+        assert_eq!(file_actions[2].label, "复制文件");
+        assert!(file_actions[5].separator_before);
+        assert!(file_actions[8].separator_before && file_actions[8].danger);
+
+        let dir_hit = Hit {
+            target: Target::File {
+                path: PathBuf::from("C:\\tmp\\docs"),
+                is_dir: true,
+            },
+            ..dummy_hit("docs", Group::File)
+        };
+        let dir_actions = actions_with(&dir_hit, ActionContext::default());
+        let dir_kinds: Vec<ActionKind> = dir_actions.iter().map(|a| a.kind).collect();
+        assert_eq!(
+            dir_kinds,
+            vec![
+                ActionKind::Open,
+                ActionKind::Reveal,
+                ActionKind::CopyFile,
+                ActionKind::CopyPath,
+                ActionKind::CopyName,
+                ActionKind::OpenTerminal,
+                ActionKind::SearchInDir,
+                ActionKind::AddToQuickLaunch,
+            ]
+        );
+        assert_eq!(dir_actions[0].label, "打开文件夹");
+        assert_eq!(dir_actions[2].label, "复制文件夹");
+        assert!(!dir_kinds.contains(&ActionKind::Recycle));
+        assert!(dir_actions[5].separator_before);
+
+        // 应用：无路径（UWP）与有路径
+        let app_hit = dummy_hit("记事本", Group::App);
+        let app_no_path: Vec<ActionKind> =
+            actions_with(&app_hit, ActionContext::default())
+                .into_iter()
+                .map(|a| a.kind)
+                .collect();
+        assert_eq!(
+            app_no_path,
+            vec![ActionKind::Open, ActionKind::RunAsAdmin, ActionKind::Copy]
+        );
+        let app_with_path = actions_with(
+            &app_hit,
+            ActionContext {
+                app_has_path: true,
+                ..ActionContext::default()
+            },
+        );
+        assert_eq!(
+            app_with_path.iter().map(|a| a.kind).collect::<Vec<_>>(),
+            vec![
+                ActionKind::Open,
+                ActionKind::RunAsAdmin,
+                ActionKind::Reveal,
+                ActionKind::Copy,
+                ActionKind::CopyPath,
+                ActionKind::AddToQuickLaunch,
+            ]
+        );
+        assert!(app_with_path[3].separator_before);
+
+        // 书签 / 设置 / 窗口
+        let bm = actions_with(&dummy_hit("bm", Group::Bookmark), ActionContext::default());
+        assert_eq!(
+            bm.iter().map(|a| a.kind).collect::<Vec<_>>(),
+            vec![ActionKind::Open, ActionKind::Copy, ActionKind::CopyName]
+        );
+        assert!(bm[1].separator_before);
+
+        let setting = actions_with(&dummy_hit("set", Group::Setting), ActionContext::default());
+        assert_eq!(
+            setting.iter().map(|a| a.kind).collect::<Vec<_>>(),
+            vec![ActionKind::Open, ActionKind::Copy, ActionKind::CopyName]
+        );
+        assert!(setting[1].separator_before);
+
+        let win = actions_with(&dummy_hit("win", Group::Window), ActionContext::default());
+        assert_eq!(
+            win.iter().map(|a| a.kind).collect::<Vec<_>>(),
+            vec![
+                ActionKind::Open,
+                ActionKind::Copy,
+                ActionKind::KillProcess
+            ]
+        );
+        assert!(win[2].separator_before && win[2].danger);
+
+        // 剪贴板：文本与文件
+        let clip_hit = dummy_hit("clip", Group::Clip);
+        let clip_text = actions_with(&clip_hit, ActionContext::default());
+        assert_eq!(clip_text.len(), 1);
+        let clip_file = actions_with(
+            &clip_hit,
+            ActionContext {
+                clip_has_file: true,
+                ..ActionContext::default()
+            },
+        );
+        assert_eq!(
+            clip_file.iter().map(|a| a.kind).collect::<Vec<_>>(),
+            vec![ActionKind::Open, ActionKind::Reveal, ActionKind::CopyPath]
+        );
+        assert!(clip_file[1].separator_before);
+
+        // 计算 / 计算稿纸 / 翻译
+        let calc = actions_with(&dummy_hit("42", Group::Calc), ActionContext::default());
+        assert_eq!(
+            calc.iter().map(|a| a.kind).collect::<Vec<_>>(),
+            vec![ActionKind::Open, ActionKind::OpenInCalcPaper]
+        );
+        let paper = Hit {
+            target: Target::CalcPaper {
+                seed: "42".to_string(),
+            },
+            ..dummy_hit("paper", Group::Calc)
+        };
+        assert_eq!(
+            actions(&paper).iter().map(|a| a.kind).collect::<Vec<_>>(),
+            vec![ActionKind::Open, ActionKind::Copy]
+        );
+        let tr = Hit {
+            target: Target::Translate {
+                text: "hello".to_string(),
+            },
+            ..dummy_hit("tr", Group::Command)
+        };
+        assert_eq!(
+            actions(&tr).iter().map(|a| a.kind).collect::<Vec<_>>(),
+            vec![ActionKind::Open, ActionKind::Copy]
+        );
+
+        // 插件：未收藏 / 已收藏
+        let plugin = dummy_hit("hosts", Group::Command);
+        let p_unfav = actions_with(&plugin, ActionContext::default());
+        assert_eq!(p_unfav[1].label, "收藏");
+        assert_eq!(
+            p_unfav.iter().map(|a| a.kind).collect::<Vec<_>>(),
+            vec![
+                ActionKind::Open,
+                ActionKind::ToggleFavorite,
+                ActionKind::Copy
+            ]
+        );
+        assert!(p_unfav[2].separator_before);
+        let p_fav = actions_with(
+            &plugin,
+            ActionContext {
+                is_favorite: true,
+                ..ActionContext::default()
+            },
+        );
+        assert_eq!(p_fav[1].label, "取消收藏");
+
+        // 工具与本地搜索别名
+        let tool = Hit {
+            target: Target::Tool(0),
+            ..dummy_hit("tool", Group::Command)
+        };
+        assert_eq!(
+            actions(&tool).iter().map(|a| a.kind).collect::<Vec<_>>(),
+            vec![ActionKind::Open, ActionKind::Copy]
+        );
+        let fs_alias = Hit {
+            target: Target::FileSearch {
+                query: String::new(),
+            },
+            ..dummy_hit("fs", Group::Command)
+        };
+        assert_eq!(actions(&fs_alias)[0].label, "进入本地搜索");
+        let fv_alias = Hit {
+            target: Target::FileSearchView {
+                query: String::new(),
+            },
+            ..dummy_hit("fv", Group::Command)
+        };
+        assert_eq!(actions(&fv_alias)[0].label, "打开 Search Files");
+    }
+
+    #[test]
+    fn app_path_extracts_local_targets_only() {
+        use super::super::apps::{App, Target as AppTarget};
+        let lnk = App {
+            name: "WeChat".to_string(),
+            name_lower: "wechat".to_string(),
+            target: AppTarget::Shortcut(PathBuf::from("C:\\ProgramData\\WeChat.lnk")),
+            pinyin: None,
+            source: "开始菜单",
+            icon: None,
+            icon_checked: false,
+        };
+        assert_eq!(lnk.path(), Some(Path::new("C:\\ProgramData\\WeChat.lnk")));
+
+        let exe = App {
+            target: AppTarget::Exe(PathBuf::from("C:\\Windows\\notepad.exe")),
+            ..lnk.clone()
+        };
+        assert_eq!(exe.path(), Some(Path::new("C:\\Windows\\notepad.exe")));
+
+        let shell_exe = App {
+            target: AppTarget::ShellParse("D:\\Apps\\Tool.EXE".to_string()),
+            ..lnk.clone()
+        };
+        assert_eq!(shell_exe.path(), Some(Path::new("D:\\Apps\\Tool.EXE")));
+
+        let uwp = App {
+            target: AppTarget::ShellParse("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".to_string()),
+            ..lnk
+        };
+        assert_eq!(uwp.path(), None);
     }
 }

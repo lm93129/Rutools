@@ -464,6 +464,8 @@ struct State {
     /// 动作面板是否展开，以及当前选中的动作。
     action_panel: bool,
     action_index: usize,
+    /// 搜索结果右键菜单当前是否展开（用于阻止 `ui.take_key` 抢占菜单按键）。
+    context_menu_open: bool,
     /// 唤起前的前台窗口，关闭时还回去。
     focus_return: Option<isize>,
     /// 热键触发到首帧的耗时（毫秒）。
@@ -600,6 +602,49 @@ fn calc_paper_plugin_index() -> Option<usize> {
     PLUGINS.iter().position(|p| p.id == "math-evaluator")
 }
 
+pub(super) struct HitMenuOutcome {
+    pub(super) open: bool,
+    pub(super) action: Option<launcher::ActionKind>,
+    pub(super) copy_multi_files: bool,
+}
+
+/// 为搜索结果行挂载右键菜单；支持分组分隔线、危险项高亮与多选文件批量复制文案。
+pub(super) fn hit_context_menu(
+    ui: &mut Ui<'_>,
+    row: &Response,
+    actions: &[launcher::Action],
+    multi_file_count: usize,
+) -> HitMenuOutcome {
+    let mut chosen = None;
+    let mut copy_multi_files = false;
+    let shown = ui.context_menu(row).children(|ui| {
+        for (idx, action) in actions.iter().enumerate() {
+            if action.separator_before && idx > 0 {
+                ui.menu_separator();
+            }
+            if action.kind == launcher::ActionKind::CopyFile && multi_file_count > 1 {
+                if ui
+                    .menu_item(format!("复制已选的 {multi_file_count} 个项目"))
+                    .clicked()
+                {
+                    copy_multi_files = true;
+                }
+                continue;
+            }
+            let item = ui.menu_item(action.label);
+            let item = if action.danger { item.danger() } else { item };
+            if item.clicked() {
+                chosen = Some(action.kind);
+            }
+        }
+    });
+    HitMenuOutcome {
+        open: shown.is_some(),
+        action: chosen,
+        copy_multi_files,
+    }
+}
+
 fn hit_file_path(hit: &Hit) -> Option<&std::path::PathBuf> {
     match &hit.target {
         launcher::Target::File { path, .. } => Some(path),
@@ -608,6 +653,34 @@ fn hit_file_path(hit: &Hit) -> Option<&std::path::PathBuf> {
 }
 
 impl State {
+    pub(super) fn actions_for_hit(&self, hit: &Hit) -> Vec<launcher::Action> {
+        self.launcher
+            .hit_actions(hit, self.store.is_favorite(&hit.id))
+    }
+
+    pub(super) fn search_in_directory(&mut self, ui: &mut Ui<'_>, dir: &std::path::Path) {
+        let query = format!("~in:\"{}\" ", dir.to_string_lossy());
+        if ui.window() == palette_window() {
+            self.query = query;
+        } else if matches!(self.view, View::FileSearch) {
+            self.file_view_query = query
+                .strip_prefix('~')
+                .unwrap_or(&query)
+                .trim_start()
+                .to_string();
+            self.file_view_selected = 0;
+        } else {
+            self.search = query;
+        }
+        self.selected = 0;
+        self.file_kind = 0;
+        self.file_sort = finder::FileSort::Relevance;
+        self.file_selection.clear();
+        self.action_panel = false;
+        self.context_menu_open = false;
+        ui.request_repaint();
+    }
+
     fn set_view(&mut self, next: View) {
         let prev = self.view;
         self.view = next;
@@ -657,6 +730,7 @@ impl State {
         }
         self.main_visible = false;
         self.action_panel = false;
+        self.context_menu_open = false;
         self.hide_main = false;
         app.hide_window(Window::MAIN);
         self.restore_focus();
@@ -667,6 +741,7 @@ impl State {
         self.palette_restore_focus = false;
         self.palette_visible = false;
         self.action_panel = false;
+        self.context_menu_open = false;
         if app.windows().contains(&palette_window()) {
             app.close_window(palette_window());
         }
@@ -704,6 +779,7 @@ impl State {
         }
         self.palette_visible = false;
         self.action_panel = false;
+        self.context_menu_open = false;
         self.close_palette = false;
         self.palette_restore_focus = false;
         if app.windows().contains(&palette_window()) {
@@ -746,6 +822,7 @@ impl State {
     fn hide_palette(&mut self, ui: &mut Ui<'_>) {
         self.palette_visible = false;
         self.action_panel = false;
+        self.context_menu_open = false;
         self.close_palette = true;
         self.palette_restore_focus = true;
         ui.waker().wake();
@@ -755,6 +832,7 @@ impl State {
     fn hide_palette_after_launch(&mut self, ui: &mut Ui<'_>) {
         self.palette_visible = false;
         self.action_panel = false;
+        self.context_menu_open = false;
         self.focus_return = None;
         self.palette_restore_focus = false;
         self.close_palette = true;
@@ -1686,6 +1764,7 @@ impl App for State {
             if window == palette_window() {
                 self.palette_visible = false;
                 self.action_panel = false;
+                self.context_menu_open = false;
             }
             return true;
         }
@@ -2060,6 +2139,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             search_cache: None,
             action_panel: false,
             action_index: 0,
+            context_menu_open: false,
             focus_return: None,
             summon_at: None,
             summon_ms: 0.0,
@@ -2626,5 +2706,106 @@ mod tests {
         assert!(!app.has_more, "滚动触底应自动加载全部 260 条结果");
         assert!(app.limit >= 260);
         assert!(app.load_triggers >= 2);
+    }
+
+    #[test]
+    fn hit_context_menu_opens_selects_with_keyboard_and_guards_escape() {
+        use std::time::{Duration, Instant};
+
+        use cpui::{App, Context, Key, Offscreen, Ui};
+
+        use crate::search::launcher::{ActionContext, ActionKind, Group, Hit, Target, actions_with};
+        use crate::theme::{DEFAULT_THEME, at};
+
+        struct HitContextMenuHarness {
+            hit: Hit,
+            actions: Vec<crate::search::launcher::Action>,
+            menu_open: bool,
+            chosen: Option<ActionKind>,
+            underlying_escape_hits: usize,
+        }
+
+        impl App for HitContextMenuHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let tokens = at(DEFAULT_THEME).tokens;
+                if !self.menu_open && ui.take_key(Key::Escape) {
+                    self.underlying_escape_hits += 1;
+                }
+                ui.column().fill().p(12).children(|ui| {
+                    let row = hit_row(ui, &self.hit, true, false, &tokens, None);
+                    let menu = super::hit_context_menu(ui, &row, &self.actions, 0);
+                    self.menu_open = menu.open;
+                    if let Some(kind) = menu.action {
+                        self.chosen = Some(kind);
+                    }
+                });
+            }
+        }
+
+        let hit = Hit {
+            id: "file:D:\\docs\\report.pdf".to_string(),
+            group: Group::File,
+            glyph: "文".to_string(),
+            icon: None,
+            title: "report.pdf".to_string(),
+            subtitle: "D:\\docs".to_string(),
+            tag: Some("文档".to_string()),
+            target: Target::File {
+                path: std::path::PathBuf::from("D:\\docs\\report.pdf"),
+                is_dir: false,
+            },
+        };
+        let actions = actions_with(&hit, ActionContext::default());
+        let tokens = at(DEFAULT_THEME).tokens;
+        let mut target = Offscreen::new(420.0, 320.0, 1.0).unwrap();
+        let mut ctx = Context::new(tokens.cpui());
+        let mut app = HitContextMenuHarness {
+            hit,
+            actions,
+            menu_open: false,
+            chosen: None,
+            underlying_escape_hits: 0,
+        };
+        let mut now = Instant::now();
+        ctx.input.time = Some(now);
+        let _ = ctx.frame(&mut target, &mut app);
+        assert!(!app.menu_open);
+
+        // 右键点击结果行，菜单应打开。
+        now += Duration::from_millis(50);
+        ctx.input.time = Some(now);
+        ctx.input.pointer = Some((120.0, 30.0));
+        ctx.input.secondary = true;
+        let _ = ctx.frame(&mut target, &mut app);
+        assert!(app.menu_open, "右键点击后应展开上下文菜单");
+
+        // 连续按两次 Down 选中「定位到所在位置」，按 Enter 触发。
+        for _ in 0..2 {
+            now += Duration::from_millis(30);
+            ctx.input.time = Some(now);
+            ctx.input.keys.push(Key::Down);
+            let _ = ctx.frame(&mut target, &mut app);
+        }
+        now += Duration::from_millis(30);
+        ctx.input.time = Some(now);
+        ctx.input.keys.push(Key::Enter);
+        let _ = ctx.frame(&mut target, &mut app);
+        assert_eq!(app.chosen, Some(ActionKind::Reveal));
+        assert!(!app.menu_open, "选择动作后菜单应关闭");
+
+        // 再次右键打开菜单后按 Esc：应关闭菜单而不触发底层 Escape 处理。
+        now += Duration::from_millis(50);
+        ctx.input.time = Some(now);
+        ctx.input.pointer = Some((120.0, 30.0));
+        ctx.input.secondary = true;
+        let _ = ctx.frame(&mut target, &mut app);
+        assert!(app.menu_open);
+
+        now += Duration::from_millis(30);
+        ctx.input.time = Some(now);
+        ctx.input.keys.push(Key::Escape);
+        let _ = ctx.frame(&mut target, &mut app);
+        assert!(!app.menu_open, "按 Esc 后菜单应关闭");
+        assert_eq!(app.underlying_escape_hits, 0, "Esc 不应穿透到底层");
     }
 }

@@ -5,8 +5,8 @@ use cpui::{Align, CursorIcon, DragOut, Key, Shortcut, Side, Ui};
 use super::{
     FILE_FILTER_LABELS, OPTION_ROW_GAP, PALETTE_COMPACT_H, PALETTE_EXPANDED_H, PALETTE_TOP,
     PALETTE_W, ResultRow, State, View, apply_option_row_bg, calc_paper_plugin_index,
-    file_filter_glyph, file_kind_at, hint, hit_file_path, hit_row, logo_marks, option_hover_bg,
-    palette_window, place_window_at, result_count_label, row_index_of_hit,
+    file_filter_glyph, file_kind_at, hint, hit_context_menu, hit_file_path, hit_row, logo_marks,
+    option_hover_bg, palette_window, place_window_at, result_count_label, row_index_of_hit,
 };
 use crate::platform;
 use crate::plugins::PLUGINS;
@@ -217,25 +217,7 @@ impl State {
                 .w_fill()
                 .truncate();
             if ui.button("在当前目录内搜索").outline().small().clicked() {
-                let query = format!("~in:\"{}\" ", dir.to_string_lossy());
-                if ui.window() == palette_window() {
-                    self.query = query;
-                } else if matches!(self.view, View::FileSearch) {
-                    self.file_view_query = query
-                        .strip_prefix('~')
-                        .unwrap_or(&query)
-                        .trim_start()
-                        .to_string();
-                    self.file_view_selected = 0;
-                } else {
-                    self.search = query;
-                }
-                self.selected = 0;
-                self.file_kind = 0;
-                self.file_sort = finder::FileSort::Relevance;
-                self.file_selection.clear();
-                self.action_panel = false;
-                ui.request_repaint();
+                self.search_in_directory(ui, &dir);
             }
         });
     }
@@ -313,7 +295,75 @@ impl State {
             ui.request_repaint();
             return false;
         }
-        if let launcher::Target::FileSearch { query } = &hit.target {
+        if action == ActionKind::SearchInDir
+            && let launcher::Target::File { path, is_dir: true } = &hit.target
+        {
+            self.search_in_directory(ui, path);
+            self.store.record(&hit.id, now);
+            self.invalidate_search_cache();
+            let notice = format!("正在目录内搜索：{}", path.to_string_lossy());
+            self.last_launch = Some(notice.clone());
+            ui.toast(notice);
+            return true;
+        }
+        if action == ActionKind::AddToQuickLaunch {
+            let path = match &hit.target {
+                launcher::Target::File { path, .. } => Some(path.clone()),
+                launcher::Target::App(name) => self.launcher.app_path(name),
+                _ => None,
+            };
+            self.action_panel = false;
+            if let Some(path) = path {
+                self.add_quick_launch_paths(&[path], ui);
+                return true;
+            }
+            let notice = "该条目没有本地文件路径".to_string();
+            self.last_launch = Some(notice.clone());
+            ui.toast(notice);
+            ui.request_repaint();
+            return false;
+        }
+        if action == ActionKind::ToggleFavorite
+            && let launcher::Target::Plugin(_) = &hit.target
+        {
+            self.store.toggle_favorite(&hit.id);
+            let notice = if self.store.is_favorite(&hit.id) {
+                format!("已收藏 {}", hit.title)
+            } else {
+                format!("已取消收藏 {}", hit.title)
+            };
+            self.invalidate_search_cache();
+            self.action_panel = false;
+            self.last_launch = Some(notice.clone());
+            ui.toast(notice);
+            ui.request_repaint();
+            return true;
+        }
+        if action == ActionKind::OpenInCalcPaper
+            && let launcher::Target::Calc { value } = &hit.target
+        {
+            if let Some(index) = calc_paper_plugin_index() {
+                self.pending_calc_seed = Some(value.clone());
+                self.set_view(View::Plugin(index));
+                self.search.clear();
+                self.query.clear();
+                self.store.record(&hit.id, now);
+                self.last_launch = Some("已打开计算稿纸".to_string());
+                self.action_panel = false;
+                if ui.window() == palette_window() {
+                    self.focus_return = None;
+                    self.want_main = true;
+                    self.want_palette = false;
+                    ui.waker().wake();
+                }
+                ui.request_repaint();
+                return true;
+            }
+            return false;
+        }
+        if action == ActionKind::Open
+            && let launcher::Target::FileSearch { query } = &hit.target
+        {
             let text = if query.is_empty() {
                 "~".to_string()
             } else {
@@ -333,7 +383,9 @@ impl State {
             ui.request_repaint();
             return true;
         }
-        if let launcher::Target::FileSearchView { query } = &hit.target {
+        if action == ActionKind::Open
+            && let launcher::Target::FileSearchView { query } = &hit.target
+        {
             self.file_view_query = query.clone();
             self.file_view_selected = 0;
             self.file_anchor = 0;
@@ -352,7 +404,9 @@ impl State {
             ui.request_repaint();
             return true;
         }
-        if let launcher::Target::CalcPaper { seed } = &hit.target {
+        if action == ActionKind::Open
+            && let launcher::Target::CalcPaper { seed } = &hit.target
+        {
             if let Some(index) = calc_paper_plugin_index() {
                 self.pending_calc_seed = Some(seed.clone());
                 self.set_view(View::Plugin(index));
@@ -372,7 +426,9 @@ impl State {
             }
             return false;
         }
-        if let launcher::Target::Translate { text } = &hit.target {
+        if action == ActionKind::Open
+            && let launcher::Target::Translate { text } = &hit.target
+        {
             if let Some(index) = PLUGINS.iter().position(|p| p.id == "translate") {
                 self.pending_translate = Some(text.clone());
                 self.set_view(View::Plugin(index));
@@ -392,7 +448,9 @@ impl State {
             }
             return false;
         }
-        if let launcher::Target::Plugin(index) = &hit.target {
+        if action == ActionKind::Open
+            && let launcher::Target::Plugin(index) = &hit.target
+        {
             self.set_view(View::Plugin(*index));
             self.search.clear();
             self.store.record(&hit.id, now);
@@ -436,6 +494,7 @@ impl State {
             self.query.clear();
             self.selected = 0;
             self.action_panel = false;
+            self.context_menu_open = false;
             self.file_kind = 0;
             self.file_sort = finder::FileSort::Relevance;
             self.file_selection.clear();
@@ -518,18 +577,24 @@ impl State {
 
         let mut activate: Option<(Hit, ActionKind)> = None;
         let mut capture_text = false;
+        let menu_open_before = self.context_menu_open;
+        let mut menu_open_now = false;
+        let mut copy_multi = false;
 
         if composing {
             // IME 组合期间保留 Escape / 方向键 / Tab / Enter 给输入法处理，避免选词或取消被吞。
         } else if empty {
             self.action_panel = false;
+            self.context_menu_open = false;
             if ui.take_key(Key::Escape) {
                 self.hide_palette(ui);
             }
+        } else if menu_open_before {
+            // 右键菜单打开期间保留 Escape / 方向键 / Enter 给菜单处理。
         } else if self.action_panel {
             let actions = hits
                 .get(self.selected)
-                .map(launcher::actions)
+                .map(|hit| self.actions_for_hit(hit))
                 .unwrap_or_default();
             if ui.take_key(Key::Down) && !actions.is_empty() {
                 self.action_index = (self.action_index + 1) % actions.len();
@@ -633,6 +698,7 @@ impl State {
         }
 
         if !self.action_panel
+            && !menu_open_before
             && parsed.mode == search::Mode::Files
             && n > 0
             && let Some(shortcut) = Shortcut::parse("ctrl-shift-y")
@@ -650,7 +716,8 @@ impl State {
             .is_some_and(|s| ui.shortcut_pressed(s))
             || (self.file_selection.len() > 1
                 && Shortcut::parse("ctrl-c").is_some_and(|s| ui.input().shortcuts.contains(&s)));
-        if parsed.mode == search::Mode::Files
+        if !menu_open_before
+            && parsed.mode == search::Mode::Files
             && !self.file_selection.is_empty()
             && copy_files_shortcut
         {
@@ -699,7 +766,7 @@ impl State {
                 if self.action_panel {
                     let actions = hits
                         .get(self.selected)
-                        .map(launcher::actions)
+                        .map(|hit| self.actions_for_hit(hit))
                         .unwrap_or_default();
                     ui.scroll().w_fill().h_fill().px(6).py(6).children(|ui| {
                         ui.column().w_fill().gap(OPTION_ROW_GAP).children(|ui| {
@@ -825,6 +892,35 @@ impl State {
                                                         let _ = ui.drag_out(&row, || {
                                                             DragOut::files(paths)
                                                         });
+                                                    }
+                                                    if row.secondary_clicked() {
+                                                        self.selected = pos;
+                                                        self.action_panel = false;
+                                                        if !selected_multi {
+                                                            self.file_selection.clear();
+                                                            self.file_anchor = pos;
+                                                        }
+                                                    }
+                                                    let multi_count = if selected_multi
+                                                        && self.file_selection.len() > 1
+                                                    {
+                                                        self.file_selection.len()
+                                                    } else {
+                                                        0
+                                                    };
+                                                    let actions = self.actions_for_hit(hit);
+                                                    let menu = hit_context_menu(
+                                                        ui,
+                                                        &row,
+                                                        &actions,
+                                                        multi_count,
+                                                    );
+                                                    menu_open_now |= menu.open;
+                                                    if menu.copy_multi_files {
+                                                        copy_multi = true;
+                                                    }
+                                                    if let Some(kind) = menu.action {
+                                                        activate = Some((hit.clone(), kind));
                                                     }
                                                     if row.clicked() {
                                                         if ui.input().shift {
@@ -962,6 +1058,34 @@ impl State {
                                                     };
                                                 let _ = ui.drag_out(&row, || DragOut::files(paths));
                                             }
+                                            if row.secondary_clicked() {
+                                                self.selected = pos;
+                                                self.action_panel = false;
+                                                if parsed.mode == search::Mode::Files
+                                                    && !selected_multi
+                                                {
+                                                    self.file_selection.clear();
+                                                    self.file_anchor = pos;
+                                                }
+                                            }
+                                            let multi_count = if parsed.mode == search::Mode::Files
+                                                && selected_multi
+                                                && self.file_selection.len() > 1
+                                            {
+                                                self.file_selection.len()
+                                            } else {
+                                                0
+                                            };
+                                            let actions = self.actions_for_hit(hit);
+                                            let menu =
+                                                hit_context_menu(ui, &row, &actions, multi_count);
+                                            menu_open_now |= menu.open;
+                                            if menu.copy_multi_files {
+                                                copy_multi = true;
+                                            }
+                                            if let Some(kind) = menu.action {
+                                                activate = Some((hit.clone(), kind));
+                                            }
                                             if row.clicked() {
                                                 if parsed.mode == search::Mode::Files
                                                     && ui.input().shift
@@ -1050,9 +1174,13 @@ impl State {
                     });
             });
 
+        self.context_menu_open = menu_open_now;
         if enter_workbench {
             self.enter_workbench(ui);
             return;
+        }
+        if copy_multi {
+            self.copy_file_selection(ui);
         }
         if capture_text {
             match platform::capture_selected_text() {
@@ -1067,14 +1195,25 @@ impl State {
             }
         }
         if let Some((hit, kind)) = activate {
-            let stays_in_palette = kind == ActionKind::Preview
-                || matches!(hit.target, launcher::Target::FileSearch { .. });
+            let stays_in_palette = matches!(
+                kind,
+                ActionKind::Preview
+                    | ActionKind::SearchInDir
+                    | ActionKind::ToggleFavorite
+                    | ActionKind::AddToQuickLaunch
+            ) || matches!(
+                (&hit.target, kind),
+                (launcher::Target::FileSearch { .. }, ActionKind::Open)
+            );
             let opens_workbench = matches!(
-                hit.target,
-                launcher::Target::Plugin(_)
-                    | launcher::Target::CalcPaper { .. }
-                    | launcher::Target::Translate { .. }
-                    | launcher::Target::FileSearchView { .. }
+                (&hit.target, kind),
+                (
+                    launcher::Target::Plugin(_)
+                        | launcher::Target::CalcPaper { .. }
+                        | launcher::Target::Translate { .. }
+                        | launcher::Target::FileSearchView { .. },
+                    ActionKind::Open
+                ) | (launcher::Target::Calc { .. }, ActionKind::OpenInCalcPaper)
             );
             if self.open_hit(ui, &hit, kind) {
                 if opens_workbench {

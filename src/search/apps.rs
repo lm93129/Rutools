@@ -57,6 +57,19 @@ impl App {
         }
     }
 
+    /// 返回应用的本地可执行文件或快捷方式路径（纯 UWP 应用返回 None）。
+    pub fn path(&self) -> Option<&Path> {
+        match &self.target {
+            Target::Shortcut(path) | Target::Exe(path) => Some(path.as_path()),
+            Target::ShellParse(id)
+                if id.contains(":\\") && id.to_ascii_lowercase().ends_with(".exe") =>
+            {
+                Some(Path::new(id))
+            }
+            Target::ShellParse(_) => None,
+        }
+    }
+
     /// 启动应用；`as_admin` 走 UAC 提权。
     pub fn launch(&self, as_admin: bool) -> bool {
         match &self.target {
