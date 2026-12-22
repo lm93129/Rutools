@@ -1619,9 +1619,9 @@ fn footer_row(
         .row()
         .w_fill()
         .items_center()
-        .gap(8)
-        .px(8)
-        .py(6)
+        .gap(6)
+        .px(10)
+        .py(5)
         .rounded(t.radius_sm);
     let row = if active {
         row.bg(t.glass_strong).border(1, t.glass_border)
@@ -1629,11 +1629,13 @@ fn footer_row(
         row.hover(|s| s.bg(t.glass))
     };
     let (_, resp) = row.children_with_response(|ui| {
-        ui.text(glyph)
-            .text_size(font_px(10.0))
-            .text_color(if active { t.primary } else { t.muted });
+        ui.row().w(16).justify_center().children(|ui| {
+            ui.text(glyph)
+                .text_size(font_px(12.0))
+                .text_color(if active { t.primary } else { t.muted });
+        });
         ui.text(label)
-            .text_size(font_px(11.0))
+            .text_size(font_px(13.0))
             .text_color(if active { t.text } else { t.muted });
         ui.spacer();
         if !key.is_empty() {

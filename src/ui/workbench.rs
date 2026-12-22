@@ -599,9 +599,9 @@ impl State {
                     .row()
                     .w_fill()
                     .items_center()
-                    .gap(9)
-                    .px(9)
-                    .py(7)
+                    .gap(6)
+                    .px(10)
+                    .py(6)
                     .rounded(t.radius_md);
                 let row = if active {
                     base.bg(t.glass_strong).border(1, t.glass_border).shadow(
@@ -613,14 +613,14 @@ impl State {
                     base.hover(|s| s.bg(t.glass))
                 };
                 let (_, resp) = row.children_with_response(|ui| {
-                    // 图标列固定宽度并居中：`</>` 这种多字符图标不会把标题推歪。
-                    ui.row().w(24).justify_center().children(|ui| {
+                    // 图标列固定窄宽并居中，避免不同宽度单字符图标把标题推歪。
+                    ui.row().w(16).justify_center().children(|ui| {
                         ui.text(*glyph)
-                            .text_size(font_px(11.0))
+                            .text_size(font_px(13.0))
                             .text_color(if active { primary } else { muted });
                     });
                     ui.text(*label)
-                        .text_size(font_px(12.0))
+                        .text_size(font_px(14.0))
                         .text_color(if active { text } else { muted });
                 });
                 if resp.clicked() {
