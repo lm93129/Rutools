@@ -437,42 +437,42 @@ const HWND_MESSAGE: Hwnd = -3;
 const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 
 #[repr(C)]
-struct WndClassW {
-    style: u32,
-    wnd_proc: Option<extern "system" fn(Hwnd, u32, usize, isize) -> isize>,
-    cls_extra: i32,
-    wnd_extra: i32,
-    instance: Hwnd,
-    icon: Hwnd,
-    cursor: Hwnd,
-    background: Hwnd,
-    menu_name: *const u16,
-    class_name: *const u16,
+pub(crate) struct WndClassW {
+    pub(crate) style: u32,
+    pub(crate) wnd_proc: Option<extern "system" fn(Hwnd, u32, usize, isize) -> isize>,
+    pub(crate) cls_extra: i32,
+    pub(crate) wnd_extra: i32,
+    pub(crate) instance: Hwnd,
+    pub(crate) icon: Hwnd,
+    pub(crate) cursor: Hwnd,
+    pub(crate) background: Hwnd,
+    pub(crate) menu_name: *const u16,
+    pub(crate) class_name: *const u16,
 }
 
 #[repr(C)]
 #[derive(Default)]
-struct MsgPoint {
-    x: i32,
-    y: i32,
+pub(crate) struct MsgPoint {
+    pub(crate) x: i32,
+    pub(crate) y: i32,
 }
 
 #[repr(C)]
 #[derive(Default)]
-struct Msg {
-    hwnd: Hwnd,
-    message: u32,
-    wparam: usize,
-    lparam: isize,
-    time: u32,
-    pt: MsgPoint,
-    private: u32,
+pub(crate) struct Msg {
+    pub(crate) hwnd: Hwnd,
+    pub(crate) message: u32,
+    pub(crate) wparam: usize,
+    pub(crate) lparam: isize,
+    pub(crate) time: u32,
+    pub(crate) pt: MsgPoint,
+    pub(crate) private: u32,
 }
 
 #[link(name = "user32")]
 unsafe extern "system" {
-    fn RegisterClassW(class: *const WndClassW) -> u16;
-    fn CreateWindowExW(
+    pub(crate) fn RegisterClassW(class: *const WndClassW) -> u16;
+    pub(crate) fn CreateWindowExW(
         ex_style: u32,
         class: *const u16,
         name: *const u16,
@@ -486,10 +486,10 @@ unsafe extern "system" {
         instance: Hwnd,
         param: *mut core::ffi::c_void,
     ) -> Hwnd;
-    fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
-    fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
-    fn TranslateMessage(msg: *const Msg) -> i32;
-    fn DispatchMessageW(msg: *const Msg) -> isize;
+    pub(crate) fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
+    pub(crate) fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
+    pub(crate) fn TranslateMessage(msg: *const Msg) -> i32;
+    pub(crate) fn DispatchMessageW(msg: *const Msg) -> isize;
     fn AddClipboardFormatListener(hwnd: Hwnd) -> i32;
 }
 

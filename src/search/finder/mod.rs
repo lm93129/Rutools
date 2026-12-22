@@ -1,31 +1,30 @@
-//! 文件索引：优先用 Everything SDK 查询；未安装时用后台目录索引兜底。
+//! 文件索引门面：架构与 `rustyfiles` 一致（SoA + 唯一名池 + 免提权 USN Journal + 多卷后台调度）。
 //!
-//! 目录索引只存「父目录 id + 文件名 + 是否文件夹」，路径在命中时再拼，100 万条大约几十 MB；
-//! 首次扫描在后台跑，结果与索引写盘，之后启动直接读缓存，搜索在内存里并行完成。
+//! 索引未就绪时优先使用 Everything 原生 `WM_COPYDATA` IPC 兜底，其次回退常用目录列表；
+//! 重建期间保留旧 `Indexer` 继续响应搜索，直到新索引至少有一个卷就绪或全部完成。
 
+mod drives;
 mod everything;
-mod index;
+mod indexer;
+pub(crate) mod matcher;
+mod nameindex;
 mod scan;
+mod usn;
 mod watcher;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, OnceLock};
 
 use crate::search::{self, Pinyin};
 use crate::store::FileSettings;
 
-use everything::{Everything, everything_search, load_everything};
-pub use index::FileIndex;
-pub use scan::drive_roots;
-use scan::{
-    CACHE_MAX_AGE_SECS, build_index, index_cache_path, is_skipped_for_settings, now_secs,
-    scan_common_dirs, scan_roots,
-};
-pub(crate) use scan::{glob_match, is_always_excluded_path};
-use watcher::{WatcherGuard, spawn_directory_watcher};
+pub use drives::drive_roots;
+use indexer::Indexer;
+pub(crate) use matcher::glob_match;
+pub(crate) use scan::is_always_excluded_path;
+use scan::{ExcludeRules, index_cache_dir, scan_common_dirs};
 
 /// 文件类型分类；只用于结果筛选，不改动紧凑索引。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,55 +187,47 @@ pub struct BuildStats {
     pub denied: usize,
 }
 
-/// 建索引过程中发给界面的消息。
-pub(super) enum IndexEvent {
-    Loaded(FileIndex),
-    Progress(BuildStats),
-    Built(FileIndex, BuildStats),
-    Done,
-    Failed(String),
-}
-
-/// 发送索引事件并在已绑定 waker 时唤醒 UI 事件循环。
-fn send_and_wake(tx: &Sender<IndexEvent>, waker: &OnceLock<cpui::Waker>, event: IndexEvent) {
-    let _ = tx.send(event);
-    if let Some(w) = waker.get() {
-        w.wake();
-    }
-}
-
 /// 零拷贝文件检索快照：仅持有 `Arc` 引用，可廉价送入后台搜索线程。
 #[derive(Clone)]
 pub struct FinderSnapshot {
-    index: Option<Arc<FileIndex>>,
+    indexer: Option<Arc<Indexer>>,
     files: Arc<Vec<FileEntry>>,
-    everything: Option<Arc<Mutex<Everything>>>,
+    include_hidden: bool,
 }
 
 impl FinderSnapshot {
-    /// 搜索文件：Everything 可用且返回足量结果时直接返回，否则合并兜底索引。
-    pub fn search(&self, query: &str, limit: usize) -> Vec<(FileEntry, i32)> {
-        let mut out: Vec<(FileEntry, i32)> = Vec::new();
-        if let Some(entry) = everything_search(&self.everything, query, limit) {
-            out.extend(entry);
+    #[cfg(test)]
+    pub(crate) fn from_entries_for_test(files: Vec<FileEntry>) -> Self {
+        Self {
+            indexer: None,
+            files: Arc::new(files),
+            include_hidden: false,
         }
-        if out.len() < limit {
-            if let Some(index) = &self.index {
-                out.extend(FileIndex::search_arc(index, query, limit));
-            } else {
-                for file in self.files.iter() {
-                    if out.len() >= limit * 2 {
-                        break;
-                    }
-                    let parent = file.parent();
-                    let fields = [
-                        (file.name.as_str(), file.pinyin.as_ref(), 100),
-                        (parent.as_str(), None, 45),
-                    ];
-                    if let Some(score) = search::best_score(query, &fields) {
-                        out.push((file.clone(), score));
-                    }
-                }
+    }
+
+    /// 优先查自建多卷索引（若已有就绪卷）；否则 Everything IPC 兜底，再回退常用目录列表。
+    pub fn search(&self, query: &str, limit: usize) -> Vec<(FileEntry, i32)> {
+        if let Some(indexer) = &self.indexer {
+            let (hits, ready_roots) = indexer.search_all(query, self.include_hidden, limit);
+            if ready_roots > 0 {
+                return hits;
+            }
+        }
+        if let Some(ev_hits) = everything::search_entries(query, limit) {
+            return ev_hits;
+        }
+        let mut out = Vec::new();
+        for file in self.files.iter() {
+            if out.len() >= limit * 2 {
+                break;
+            }
+            let parent = file.parent();
+            let fields = [
+                (file.name.as_str(), file.pinyin.as_ref(), 100),
+                (parent.as_str(), None, 45),
+            ];
+            if let Some(score) = search::best_score(query, &fields) {
+                out.push((file.clone(), score));
             }
         }
         let mut seen = HashSet::new();
@@ -246,10 +237,64 @@ impl FinderSnapshot {
         out
     }
 
-    /// 没有关键词的语法过滤（如仅 size:>10M）用：均匀抽样索引候选，不排序。
+    /// 完整无截断文件检索：优先走自建多卷索引，否则回退 Everything IPC 或常用目录全量扫描。
+    pub fn search_complete(
+        &self,
+        fq: &crate::search::filequery::FileQuery,
+        kind: Option<FileKind>,
+    ) -> Vec<(FileEntry, i32)> {
+        if let Some(indexer) = &self.indexer {
+            let (hits, ready_roots) = indexer.search_complete_all(fq, kind, self.include_hidden);
+            if ready_roots > 0 {
+                return hits;
+            }
+        }
+        if let Some(text) = fq.candidate_text()
+            && let Some(ev_hits) = everything::search_entries(&text, 50_000)
+        {
+            return ev_hits
+                .into_iter()
+                .filter(|(file, _)| {
+                    (kind.is_none() || FileKind::of(&file.name, file.is_dir) == kind)
+                        && fq.matches_pre(&file.name, &file.path.to_string_lossy(), file.is_dir)
+                })
+                .collect();
+        }
+        let query = fq.candidate_text().unwrap_or_default();
+        let mut out = Vec::new();
+        for file in self.files.iter() {
+            if kind.is_some() && FileKind::of(&file.name, file.is_dir) != kind {
+                continue;
+            }
+            let path_text = file.path.to_string_lossy();
+            if !fq.matches_pre(&file.name, &path_text, file.is_dir) {
+                continue;
+            }
+            let score = if query.is_empty() {
+                0
+            } else {
+                let parent = file.parent();
+                let fields = [
+                    (file.name.as_str(), file.pinyin.as_ref(), 100),
+                    (parent.as_str(), None, 45),
+                ];
+                search::best_score(&query, &fields).unwrap_or(0)
+            };
+            out.push((file.clone(), score));
+        }
+        let mut seen = HashSet::new();
+        out.retain(|(file, _)| seen.insert(file.path.clone()));
+        out
+    }
+
+    /// 无关键词的语法过滤（如仅 `size:>10M`）候选采样。
+    #[allow(dead_code)]
     pub fn browse(&self, limit: usize) -> Vec<(FileEntry, i32)> {
-        if let Some(index) = &self.index {
-            return index.browse(limit);
+        if let Some(indexer) = &self.indexer {
+            let hits = indexer.browse_all(self.include_hidden, limit);
+            if !hits.is_empty() {
+                return hits;
+            }
         }
         self.files
             .iter()
@@ -263,86 +308,83 @@ impl FinderSnapshot {
 pub struct Finder {
     files: Arc<Vec<FileEntry>>,
     pending: Option<Receiver<Vec<FileEntry>>>,
-    index: Option<Arc<FileIndex>>,
-    index_events: Option<Receiver<IndexEvent>>,
-    watch_events: Option<Receiver<PathBuf>>,
-    pending_watch: BTreeSet<PathBuf>,
-    last_watch_apply: Instant,
-    watchers: Vec<WatcherGuard>,
-    save_done: Option<Receiver<bool>>,
-    everything: Option<Arc<Mutex<Everything>>>,
+    indexer: Option<Arc<Indexer>>,
+    /// 重建期间保留旧索引继续响应查询，待新索引至少一个卷就绪或全部结束时释放。
+    fallback_indexer: Option<Arc<Indexer>>,
+    cache_dir: PathBuf,
+    last_seq: u64,
     status: String,
     building: bool,
     scan: FileSettings,
     scan_changed: bool,
-    dirty: bool,
-    last_save: Instant,
     build_stats: Option<BuildStats>,
     build_expected: Option<usize>,
-    build_started: Option<Instant>,
     build_elapsed_ms: Option<u64>,
+    updated_at: Option<u64>,
+    live_entries: usize,
+    dirs: usize,
+    names_pool_bytes: usize,
     waker: Arc<OnceLock<cpui::Waker>>,
 }
 
 impl Finder {
-    /// 带扫描设置构建：启动时传入 state.tsv 中的文件搜索设置。
+    /// 正常启动：读取缓存即刻可搜，USN 追赶离线变更，无缓存或机械盘走空闲调度。
     pub fn build_with(scan: FileSettings) -> Self {
+        Self::build_internal(scan, index_cache_dir(), false)
+    }
+
+    /// `--scan` 诊断模式专用：跳过空闲等待立即完成扫描并落盘。
+    pub fn build_for_scan(scan: FileSettings) -> Self {
+        Self::build_internal(scan, index_cache_dir(), true)
+    }
+
+    fn build_internal(scan: FileSettings, cache_dir: PathBuf, force_immediate: bool) -> Self {
         let mut finder = Self {
             files: Arc::new(Vec::new()),
             pending: None,
-            index: None,
-            index_events: None,
-            watch_events: None,
-            pending_watch: BTreeSet::new(),
-            last_watch_apply: Instant::now(),
-            watchers: Vec::new(),
-            save_done: None,
-            everything: load_everything().map(|e| Arc::new(Mutex::new(e))),
+            indexer: None,
+            fallback_indexer: None,
+            cache_dir: cache_dir.clone(),
+            last_seq: 0,
             status: String::new(),
             building: false,
             scan,
             scan_changed: false,
-            dirty: false,
-            last_save: Instant::now(),
             build_stats: None,
             build_expected: None,
-            build_started: None,
             build_elapsed_ms: None,
+            updated_at: None,
+            live_entries: 0,
+            dirs: 0,
+            names_pool_bytes: 0,
             waker: Arc::new(OnceLock::new()),
         };
-        // 有缓存时先不扫常用目录：索引加载通常几十毫秒，兜底列表只是浪费内存。
-        if !index_cache_path().exists() {
+        if !has_cached_rfidx(&cache_dir) {
             finder.spawn_scan();
         }
-        finder.spawn_index();
-        finder.restart_watchers();
+        finder.start_indexer(cache_dir, force_immediate);
         finder
     }
 
-    /// 绑定 UI waker（仅首次生效），让后台建索引线程在进度更新与完成时主动唤醒事件循环。
+    /// 绑定 UI waker（仅首次生效），让后台索引线程主动唤醒事件循环。
     pub fn set_waker(&self, waker: cpui::Waker) {
         if self.waker.get().is_none() {
             let _ = self.waker.set(waker);
         }
     }
 
-    fn restart_watchers(&mut self) {
-        self.watchers.clear();
-        let (watch_tx, watch_rx) = mpsc::channel();
-        for root in scan_roots(&self.scan) {
-            self.watchers
-                .push(spawn_directory_watcher(root, watch_tx.clone()));
-        }
-        self.watch_events = Some(watch_rx);
-    }
-
-    /// 更新下一次重建使用的扫描设置；已有索引保留到用户点「重建」。
+    /// 更新扫描设置：`include_hidden` 即时生效；范围/排除/HDD 变更需重建后生效。
     pub fn set_scan_settings(&mut self, settings: FileSettings) -> bool {
         if self.scan == settings {
             return false;
         }
+        let structural_change = self.scan.scopes != settings.scopes
+            || self.scan.excludes != settings.excludes
+            || self.scan.index_hard_drives != settings.index_hard_drives;
         self.scan = settings;
-        self.scan_changed = true;
+        if structural_change {
+            self.scan_changed = true;
+        }
         true
     }
 
@@ -354,286 +396,170 @@ impl Finder {
         });
     }
 
-    fn spawn_index(&mut self) {
-        let (tx, rx) = mpsc::channel();
-        self.index_events = Some(rx);
+    fn start_indexer(&mut self, cache_dir: PathBuf, force_immediate: bool) {
+        let roots = drives::roots_for_settings(&self.scan);
+        if roots.is_empty() {
+            self.status = "未发现可索引目录；文件搜索暂用常用目录".to_string();
+            self.building = false;
+            return;
+        }
+        let rules = Arc::new(ExcludeRules::from_patterns(&self.scan.excludes));
+        self.cache_dir = cache_dir.clone();
         self.building = true;
         self.build_stats = None;
-        self.build_expected = None;
-        self.build_started = Some(Instant::now());
         self.build_elapsed_ms = None;
-        let path = index_cache_path();
-        let scan = self.scan.clone();
-        let waker = Arc::clone(&self.waker);
-        std::thread::spawn(move || {
-            let existing = FileIndex::load(&path);
-            let fresh = existing.as_ref().is_some_and(|index| {
-                now_secs().saturating_sub(index.built_at) < CACHE_MAX_AGE_SECS
-                    || std::env::var_os("RUTOOLS_NO_REBUILD").is_some()
-            });
-            if let Some(index) = existing {
-                index.warm_pinyin();
-                send_and_wake(&tx, &waker, IndexEvent::Loaded(index));
-                if fresh {
-                    send_and_wake(&tx, &waker, IndexEvent::Done);
-                    return;
-                }
-            }
-            match build_index(&scan, |stats| {
-                send_and_wake(&tx, &waker, IndexEvent::Progress(stats));
-            }) {
-                Some((index, stats)) => {
-                    index.warm_pinyin();
-                    let _ = index.save(&path);
-                    send_and_wake(&tx, &waker, IndexEvent::Built(index, stats));
-                }
-                None => {
-                    send_and_wake(
-                        &tx,
-                        &waker,
-                        IndexEvent::Failed("无法读取磁盘目录；文件搜索暂用常用目录".to_string()),
-                    );
-                }
-            }
-        });
+        self.status = "正在建立文件索引".to_string();
+        let indexer = Indexer::start(
+            roots,
+            cache_dir,
+            rules,
+            Arc::clone(&self.waker),
+            force_immediate,
+        );
+        self.last_seq = indexer.change_seq();
+        self.indexer = Some(indexer);
     }
 
-    /// 手动重建索引：保留当前索引继续可搜，新索引建好后热替换并同步重建目录监听器。
+    /// 手动重建索引：保留旧索引继续可搜，新索引就绪后平滑切换。
     pub fn rebuild(&mut self) {
-        self.rebuild_to(index_cache_path());
+        self.rebuild_to(self.cache_dir.clone());
     }
 
-    fn rebuild_to(&mut self, path: PathBuf) {
+    fn rebuild_to(&mut self, cache_dir: PathBuf) {
         if self.building {
             return;
         }
-        self.restart_watchers();
-        let (tx, rx) = mpsc::channel();
-        self.index_events = Some(rx);
-        self.building = true;
-        self.build_stats = None;
-        self.build_expected = if self.scan_changed {
+        let prev_expected = if self.scan_changed {
             None
         } else {
-            self.index.as_deref().map(FileIndex::len).filter(|&n| n > 0)
+            Some(self.live_entries).filter(|&n| n > 0)
         };
-        self.build_started = Some(Instant::now());
-        self.build_elapsed_ms = None;
-        self.status = "正在建立文件索引".to_string();
-        let scan = self.scan.clone();
-        let waker = Arc::clone(&self.waker);
-        std::thread::spawn(move || {
-            match build_index(&scan, |stats| {
-                send_and_wake(&tx, &waker, IndexEvent::Progress(stats));
-            }) {
-                Some((index, stats)) => {
-                    index.warm_pinyin();
-                    let _ = index.save(&path);
-                    send_and_wake(&tx, &waker, IndexEvent::Built(index, stats));
-                }
-                None => {
-                    send_and_wake(
-                        &tx,
-                        &waker,
-                        IndexEvent::Failed("无法读取磁盘目录；文件搜索暂用常用目录".to_string()),
-                    );
-                }
+        if let Some(old) = self.indexer.take() {
+            if let Some(earlier) = self.fallback_indexer.take() {
+                earlier.stop();
             }
-        });
+            if old.has_ready() {
+                self.fallback_indexer = Some(old);
+            } else {
+                old.stop();
+            }
+        }
+        self.build_expected = prev_expected;
+        self.scan_changed = false;
+        self.start_indexer(cache_dir, true);
     }
 
-    /// 每帧调用；后台扫描 / 索引有更新时返回 true。
+    /// 每次事件循环调用；后台索引状态或兜底列表变化时返回 `true`。
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
         if let Some(rx) = &self.pending
             && let Ok(files) = rx.try_recv()
         {
             self.pending = None;
-            self.files = Arc::new(files);
-            changed = true;
-        }
-        let mut need_fallback = false;
-        if let Some(rx) = &self.index_events {
-            loop {
-                match rx.try_recv() {
-                    Ok(IndexEvent::Loaded(index)) => {
-                        self.status = format!("文件索引 {} 项", index.len());
-                        if self.building && !self.scan_changed && self.build_expected.is_none() {
-                            self.build_expected = Some(index.len()).filter(|&n| n > 0);
-                        }
-                        self.index = Some(Arc::new(index));
-                        self.dirty = false;
-                        self.last_save = Instant::now();
-                        // 索引就绪后不再需要常用目录兜底列表，释放那几 MB。
-                        self.files = Arc::new(Vec::new());
-                        changed = true;
-                    }
-                    Ok(IndexEvent::Progress(stats)) => {
-                        self.status = format!("正在建立文件索引 {} 项", stats.entries);
-                        self.build_stats = Some(stats);
-                        changed = true;
-                    }
-                    Ok(IndexEvent::Built(index, stats)) => {
-                        self.status = format!("文件索引 {} 项", index.len());
-                        self.build_stats = Some(stats);
-                        self.build_expected = None;
-                        self.scan_changed = false;
-                        if let Some(started) = self.build_started.take() {
-                            self.build_elapsed_ms = Some(started.elapsed().as_millis() as u64);
-                        }
-                        self.index = Some(Arc::new(index));
-                        self.dirty = false;
-                        self.last_save = Instant::now();
-                        self.files = Arc::new(Vec::new());
-                        self.building = false;
-                        changed = true;
-                    }
-                    Ok(IndexEvent::Done) => {
-                        if let Some(started) = self.build_started.take() {
-                            self.build_elapsed_ms = Some(started.elapsed().as_millis() as u64);
-                        }
-                        self.build_expected = None;
-                        self.building = false;
-                        changed = true;
-                    }
-                    Ok(IndexEvent::Failed(message)) => {
-                        self.status = message;
-                        self.building = false;
-                        self.build_expected = None;
-                        self.build_started = None;
-                        need_fallback = self.files.is_empty();
-                        changed = true;
-                    }
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        self.index_events = None;
-                        self.build_expected = None;
-                        self.building = false;
-                        break;
-                    }
-                }
-            }
-        }
-        if need_fallback {
-            self.spawn_scan();
-        }
-        if let Some(rx) = &self.save_done {
-            match rx.try_recv() {
-                Ok(_) | Err(mpsc::TryRecvError::Disconnected) => {
-                    self.save_done = None;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
-        // 先将监听事件排入缓冲队列（上限 256）；仅在冷却 1s 且索引独占无后台读取时原地合并。
-        if let Some(rx) = &self.watch_events {
-            while self.pending_watch.len() < 256 {
-                match rx.try_recv() {
-                    Ok(path) => {
-                        self.pending_watch.insert(path);
-                    }
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        self.watch_events = None;
-                        break;
-                    }
-                }
-            }
-        }
-        let can_apply_watch = !self.pending_watch.is_empty()
-            && self.last_watch_apply.elapsed() >= Duration::from_secs(1)
-            && self
-                .index
-                .as_ref()
-                .is_none_or(|i| Arc::strong_count(i) == 1);
-        if can_apply_watch {
-            self.last_watch_apply = Instant::now();
-            let mut batch = Vec::with_capacity(8);
-            while batch.len() < 8
-                && let Some(path) = self.pending_watch.pop_first()
-            {
-                batch.push(path);
-            }
-            let mut watched_changed = false;
-            for path in batch {
-                watched_changed |= self.apply_watch_path(&path);
-            }
-            if watched_changed {
-                if let Some(index) = &self.index {
-                    self.status = format!("文件索引 {} 项 · 已增量更新", index.len());
-                }
-                self.dirty = true;
+            if self.live_entries == 0 {
+                self.files = Arc::new(files);
                 changed = true;
             }
         }
-        if self.dirty
-            && !self.building
-            && self.save_done.is_none()
-            && self.last_save.elapsed() >= Duration::from_secs(15)
-            && let Some(index) = &self.index
-        {
-            let index = Arc::clone(index);
-            let path = index_cache_path();
-            let (tx, rx) = mpsc::channel();
-            std::thread::spawn(move || {
-                let ok = index.save(&path).is_ok();
-                let _ = tx.send(ok);
-            });
-            self.save_done = Some(rx);
-            self.dirty = false;
-            self.last_save = Instant::now();
-        }
-        changed
-    }
-
-    /// 把一次文件系统事件落到内存索引：仅在独占 `Arc` 时原地更新，绝不触发 30MB 深拷贝。
-    fn apply_watch_path(&mut self, path: &Path) -> bool {
-        let scan = self.scan.clone();
-        if is_skipped_for_settings(path, &scan) {
-            return false;
-        }
-        let Some(index) = self.index.as_mut().and_then(Arc::get_mut) else {
-            return false;
+        let Some(indexer) = self.indexer.as_ref().map(Arc::clone) else {
+            return changed;
         };
-        let mut changed = false;
-        if !path.exists() {
-            changed |= index.remove_prefix(path);
+        let seq = indexer.change_seq();
+        if seq == self.last_seq && !self.building {
+            return changed;
         }
-        let mut dirs: Vec<PathBuf> = Vec::new();
-        if let Some(parent) = path.parent() {
-            dirs.push(parent.to_path_buf());
-        }
-        if path.is_dir() {
-            dirs.push(path.to_path_buf());
-        }
-        dirs.sort();
-        dirs.dedup();
-        for dir in dirs {
-            changed |= index.refresh_directory(&dir, &scan);
+        if seq != self.last_seq || self.building {
+            let summary = indexer.summary();
+            let prev_building = self.building;
+            let prev_entries = self.live_entries;
+            let prev_status = self.status.clone();
+            self.last_seq = seq;
+            self.building = summary.building;
+            self.live_entries = summary.live_entries;
+            self.dirs = summary.dirs;
+            self.names_pool_bytes = summary.names_pool_bytes;
+            self.updated_at = summary.updated_at;
+            self.build_stats = Some(summary.build_stats);
+            if summary.elapsed_ms.is_some() {
+                self.build_elapsed_ms = summary.elapsed_ms;
+            }
+            if summary.ready_roots > 0 {
+                // 新索引已就绪，释放常用目录兜底。
+                if !self.files.is_empty() {
+                    self.files = Arc::new(Vec::new());
+                }
+            }
+            if !summary.building
+                && let Some(old) = self.fallback_indexer.take()
+            {
+                std::thread::spawn(move || old.stop());
+            }
+            if summary.failed_all {
+                self.status = "无法读取磁盘目录；文件搜索暂用常用目录".to_string();
+                if self.files.is_empty() && self.pending.is_none() {
+                    self.spawn_scan();
+                }
+            } else if summary.building {
+                let count = summary.build_stats.entries;
+                self.status = if count > 0 {
+                    format!("正在建立文件索引 {count} 项")
+                } else {
+                    "正在建立文件索引".to_string()
+                };
+            } else if summary.incrementally_updated {
+                self.status = format!("文件索引 {} 项 · 已增量更新", summary.live_entries);
+            } else {
+                self.status = format!("文件索引 {} 项", summary.live_entries);
+            }
+            if !summary.building {
+                self.build_expected = None;
+            }
+            if prev_building != self.building
+                || prev_entries != self.live_entries
+                || prev_status != self.status
+            {
+                changed = true;
+            }
         }
         changed
     }
 
     pub fn snapshot(&self) -> FinderSnapshot {
+        let active_indexer = match (&self.indexer, &self.fallback_indexer) {
+            (Some(new), _) if !self.building && new.has_ready() => Some(Arc::clone(new)),
+            (_, Some(old)) if old.has_ready() => Some(Arc::clone(old)),
+            (Some(new), _) => Some(Arc::clone(new)),
+            (None, Some(old)) => Some(Arc::clone(old)),
+            (None, None) => None,
+        };
         FinderSnapshot {
-            index: self.index.as_ref().map(Arc::clone),
+            indexer: active_indexer,
             files: Arc::clone(&self.files),
-            everything: self.everything.as_ref().map(Arc::clone),
+            include_hidden: self.scan.include_hidden,
         }
     }
 
     pub fn len(&self) -> usize {
-        self.index
-            .as_deref()
-            .map_or(self.files.len(), FileIndex::len)
+        if self.live_entries > 0 {
+            self.live_entries
+        } else if let Some(old) = &self.fallback_indexer {
+            old.summary().live_entries
+        } else {
+            self.files.len()
+        }
     }
 
     pub fn status(&self) -> &str {
         &self.status
     }
 
+    /// 返回 `(条目数, 目录数, 唯一名池字节数, 单条定长字节数=9)`。
     pub fn index_stats(&self) -> Option<(usize, usize, usize, usize)> {
-        self.index.as_deref().map(FileIndex::stats)
+        if self.live_entries > 0 || self.indexer.as_ref().is_some_and(|ix| ix.has_ready()) {
+            Some((self.live_entries, self.dirs, self.names_pool_bytes, 9))
+        } else {
+            None
+        }
     }
 
     pub fn building(&self) -> bool {
@@ -661,13 +587,11 @@ impl Finder {
     }
 
     pub fn updated_at(&self) -> Option<u64> {
-        self.index.as_ref().map(|index| index.built_at)
+        self.updated_at
     }
 
     pub fn cache_size_bytes(&self) -> u64 {
-        std::fs::metadata(index_cache_path())
-            .map(|meta| meta.len())
-            .unwrap_or(0)
+        self.indexer.as_deref().map_or(0, Indexer::cache_size_bytes)
     }
 
     /// 建索引时给界面的一句话；建完返回 None。
@@ -690,7 +614,6 @@ impl Finder {
         Some("建索引中".to_string())
     }
 
-    /// 搜索文件：Everything 可用且返回足量结果时直接返回，否则合并兜底索引。
     pub fn search(&self, query: &str, limit: usize) -> Vec<(FileEntry, i32)> {
         self.snapshot().search(query, limit)
     }
@@ -698,49 +621,60 @@ impl Finder {
 
 impl Drop for Finder {
     fn drop(&mut self) {
-        if self.dirty
-            && let Some(index) = &self.index
-        {
-            let _ = index.save(&index_cache_path());
+        if let Some(old) = self.fallback_indexer.take() {
+            old.stop();
+        }
+        if let Some(ix) = self.indexer.take() {
+            ix.stop();
         }
     }
+}
+
+fn has_cached_rfidx(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|rd| {
+        rd.flatten().any(|entry| {
+            entry
+                .path()
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("rfidx"))
+        })
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
-    fn test_finder(scan: FileSettings) -> Finder {
+    fn test_finder(scan: FileSettings, cache_dir: PathBuf) -> Finder {
         Finder {
             files: Arc::new(Vec::new()),
             pending: None,
-            index: None,
-            index_events: None,
-            watch_events: None,
-            pending_watch: BTreeSet::new(),
-            last_watch_apply: Instant::now(),
-            watchers: Vec::new(),
-            save_done: None,
-            everything: None,
+            indexer: None,
+            fallback_indexer: None,
+            cache_dir,
+            last_seq: 0,
             status: String::new(),
             building: false,
             scan,
             scan_changed: false,
-            dirty: false,
-            last_save: Instant::now(),
             build_stats: None,
             build_expected: None,
-            build_started: None,
             build_elapsed_ms: None,
+            updated_at: None,
+            live_entries: 0,
+            dirs: 0,
+            names_pool_bytes: 0,
             waker: Arc::new(OnceLock::new()),
         }
     }
 
     #[test]
     fn entry_skips_hidden() {
-        assert!(FileEntry::new(PathBuf::from("C:\\tmp\\.git"), true).is_none());
-        let entry = FileEntry::new(PathBuf::from("C:\\tmp\\预算.xlsx"), false).unwrap();
+        assert!(FileEntry::new(PathBuf::from(r"C:\tmp\.git"), true).is_none());
+        let entry = FileEntry::new(PathBuf::from(r"C:\tmp\预算.xlsx"), false).unwrap();
         assert_eq!(entry.name, "预算.xlsx");
         assert!(entry.pinyin.is_some());
     }
@@ -756,7 +690,7 @@ mod tests {
 
     #[test]
     fn build_progress_reflects_known_and_unknown_totals() {
-        let mut finder = test_finder(FileSettings::default());
+        let mut finder = test_finder(FileSettings::default(), PathBuf::from("."));
         assert_eq!(finder.build_progress(), None);
 
         finder.building = true;
@@ -799,7 +733,7 @@ mod tests {
     fn rebuild_wakes_ui_and_updates_stats_without_touching_appdata() {
         let base = std::env::temp_dir().join(format!("rt-rebuild-wake-{}", std::process::id()));
         let scan_dir = base.join("scan");
-        let cache_path = base.join("file-index.bin");
+        let cache_dir = base.join("index");
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&scan_dir).unwrap();
         for i in 0..8 {
@@ -808,16 +742,20 @@ mod tests {
 
         let woke = Arc::new(AtomicUsize::new(0));
         let woke_counter = Arc::clone(&woke);
-        let mut finder = test_finder(FileSettings {
-            scopes: vec![scan_dir.to_string_lossy().to_string()],
-            excludes: Vec::new(),
-            include_hidden: false,
-        });
+        let mut finder = test_finder(
+            FileSettings {
+                scopes: vec![scan_dir.to_string_lossy().to_string()],
+                excludes: Vec::new(),
+                include_hidden: false,
+                index_hard_drives: false,
+            },
+            cache_dir.clone(),
+        );
         finder.set_waker(cpui::Waker::new(move || {
             woke_counter.fetch_add(1, Ordering::SeqCst);
         }));
 
-        finder.rebuild_to(cache_path.clone());
+        finder.rebuild_to(cache_dir.clone());
         let deadline = Instant::now() + Duration::from_secs(10);
         while finder.building() && Instant::now() < deadline {
             finder.poll();
@@ -835,10 +773,10 @@ mod tests {
             finder.build_stats().is_some_and(|s| s.entries >= 8),
             "重建完成后 build_stats 应记录条目数"
         );
-        assert!(cache_path.exists(), "应写入指定的临时缓存路径");
+        assert!(has_cached_rfidx(&cache_dir), "应在缓存目录生成 .rfidx 文件");
+        assert_eq!(finder.index_stats().map(|s| s.3), Some(9));
 
-        // 再次触发重建时应立即清零旧的 build_stats，避免残留上次计数。
-        finder.rebuild_to(cache_path);
+        finder.rebuild_to(cache_dir);
         assert!(finder.build_stats().is_none());
         let deadline = Instant::now() + Duration::from_secs(10);
         while finder.building() && Instant::now() < deadline {
@@ -848,7 +786,7 @@ mod tests {
             }
         }
         assert!(!finder.building());
-        finder.watchers.clear();
+        drop(finder);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -77,6 +77,16 @@ fn file_kind_at(index: usize) -> Option<finder::FileKind> {
     }
 }
 
+pub(super) fn file_filter_glyph(index: usize) -> &'static str {
+    if index == 0 {
+        "全"
+    } else {
+        file_kind_at(index)
+            .map(finder::FileKind::glyph)
+            .unwrap_or("件")
+    }
+}
+
 fn palette_window() -> Window {
     Window::named("palette")
 }
@@ -124,21 +134,23 @@ enum View {
 }
 
 impl View {
-    fn is_plugin(self) -> bool {
-        matches!(self, View::Plugin(_))
+    fn auto_collapses_sidebar(self) -> bool {
+        matches!(self, View::Plugin(_) | View::FileSearch)
     }
 }
 
 /// 侧栏展开/收起状态。
 ///
 /// 导航页（主页、快捷启动、分类、设置、关于等）默认展示，并记住用户的手动切换；
-/// 打开具体插件页时默认收起以拓展显示区域，在插件页内仍可手动展开或收起。
+/// 搜索时以及打开插件页或 Search Files 视图时默认收起以拓展显示区域，期间仍可手动展开或收起。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SidebarState {
     /// 当前是否展示侧栏。
     open: bool,
-    /// 非插件页的侧栏偏好状态（默认展开）。
+    /// 非沉浸、非搜索态下的侧栏偏好状态（默认展开）。
     nav_open: bool,
+    /// 当前是否处于工作台搜索态。
+    searching: bool,
 }
 
 impl SidebarState {
@@ -146,25 +158,46 @@ impl SidebarState {
         Self {
             open: true,
             nav_open: true,
+            searching: false,
         }
     }
 
     fn toggle(&mut self, view: View) {
         self.open = !self.open;
-        if !view.is_plugin() {
+        if !self.searching && !view.auto_collapses_sidebar() {
             self.nav_open = self.open;
         }
     }
 
     fn on_view_change(&mut self, from: View, to: View) {
-        if to.is_plugin() {
+        if to.auto_collapses_sidebar() {
             self.open = false;
-        } else if from.is_plugin() {
+        } else if from.auto_collapses_sidebar() {
+            if self.searching {
+                // 搜索期间不强行展开侧栏，保持当前状态。
+            } else if self.open {
+                self.nav_open = true;
+            } else {
+                self.open = self.nav_open;
+            }
+        }
+    }
+
+    fn on_search_change(&mut self, active: bool, view: View) {
+        if active == self.searching {
+            return;
+        }
+        self.searching = active;
+        if active {
+            self.open = false;
+        } else if !view.auto_collapses_sidebar() {
             if self.open {
                 self.nav_open = true;
             } else {
                 self.open = self.nav_open;
             }
+        } else {
+            self.open = false;
         }
     }
 }
@@ -204,13 +237,144 @@ struct SearchCacheKey {
     query: String,
     file_kind: usize,
     file_sort: finder::FileSort,
+    file_limit: usize,
     hits_version: u64,
     content_search: bool,
+}
+
+/// 虚拟列表行描述符（仅在结果变更时构建，每帧渲染 O(1)）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ResultRow {
+    Header(String),
+    Hit(usize),
+    Footer(String),
+}
+
+fn file_header_label(meta: launcher::FileSearchMeta) -> String {
+    if meta.loaded == 0 {
+        return "文件".to_string();
+    }
+    match meta.total {
+        Some(total) if total > meta.loaded => {
+            format!("文件（已加载 {} / 共 {total} 项）", meta.loaded)
+        }
+        Some(total) => format!("文件（共 {total} 项）"),
+        None if meta.has_more => format!("文件（已加载 {} 项…）", meta.loaded),
+        None => format!("文件（共 {} 项）", meta.loaded),
+    }
+}
+
+pub(super) fn build_result_rows(
+    hits: &[Hit],
+    show_headers: bool,
+    meta: launcher::FileSearchMeta,
+    loading_more: bool,
+) -> Vec<ResultRow> {
+    let mut rows = Vec::with_capacity(hits.len() + 4);
+    let mut last_group: Option<launcher::Group> = None;
+    let mut seen_file_header = false;
+    let has_file_hit = hits.iter().any(|h| h.group == launcher::Group::File);
+    for (pos, hit) in hits.iter().enumerate() {
+        if show_headers && last_group != Some(hit.group) {
+            last_group = Some(hit.group);
+            let title = if hit.group == launcher::Group::File {
+                if !seen_file_header {
+                    seen_file_header = true;
+                    file_header_label(meta)
+                } else {
+                    "更多文件".to_string()
+                }
+            } else {
+                hit.group.label().to_string()
+            };
+            rows.push(ResultRow::Header(title));
+        }
+        rows.push(ResultRow::Hit(pos));
+    }
+    if has_file_hit && (meta.loaded > 0 || loading_more) {
+        let footer = if loading_more {
+            "正在加载更多文件…".to_string()
+        } else if meta.has_more {
+            match meta.total {
+                Some(total) => format!(
+                    "已加载 {} / 共 {total} 个文件 · 继续向下滚动自动加载",
+                    meta.loaded
+                ),
+                None => format!("已加载 {} 个文件 · 继续向下滚动自动加载", meta.loaded),
+            }
+        } else {
+            format!(
+                "已展示全部 {} 个匹配文件",
+                meta.total.unwrap_or(meta.loaded)
+            )
+        };
+        rows.push(ResultRow::Footer(footer));
+    }
+    rows
+}
+
+pub(super) fn row_index_of_hit(rows: &[ResultRow], hit_pos: usize) -> usize {
+    rows.iter()
+        .position(|r| matches!(r, ResultRow::Hit(p) if *p == hit_pos))
+        .unwrap_or(0)
+}
+
+pub(super) fn result_count_label(
+    n: usize,
+    meta: launcher::FileSearchMeta,
+    loading_more: bool,
+) -> String {
+    if let Some(total) = meta.total
+        && total > meta.loaded
+    {
+        let more = if loading_more {
+            " · 加载更多…"
+        } else {
+            ""
+        };
+        return format!("已加载 {} / 共 {total} 个文件{more}", meta.loaded);
+    }
+    if meta.has_more {
+        let more = if loading_more {
+            " · 加载更多…"
+        } else {
+            ""
+        };
+        return format!("已加载 {} 个文件{more}", meta.loaded);
+    }
+    format!("{n} 个结果")
+}
+
+pub(super) fn next_file_limit(current: usize) -> usize {
+    let step = if current < 500 {
+        100
+    } else if current < 2_000 {
+        200
+    } else {
+        500
+    };
+    current.saturating_add(step)
+}
+
+pub(super) fn should_load_more_from_metrics(
+    metrics: Option<cpui::ScrollMetrics>,
+    selected_near_end: bool,
+) -> bool {
+    if selected_near_end {
+        return true;
+    }
+    metrics.is_some_and(|m| {
+        (m.max_offset() > 0.0 && m.max_offset() - m.offset < 280.0)
+            || (m.max_offset() <= 0.0 && m.viewport > 0.0)
+    })
 }
 
 struct CachedSearch {
     key: SearchCacheKey,
     hits: Arc<Vec<Hit>>,
+    rows: Arc<Vec<ResultRow>>,
+    file_meta: launcher::FileSearchMeta,
+    file_loading_more: bool,
     file_pending: bool,
     query_ms: f32,
     cached_at: std::time::Instant,
@@ -285,6 +449,14 @@ struct State {
     clip_thumbs: std::collections::HashMap<u64, Option<Bitmap>>,
     /// 各搜索界面最近一次的文件模式结果，异步搜索中暂留显示避免闪烁为空。
     last_file_hits: [Option<Arc<Vec<Hit>>>; 3],
+    last_file_rows: [Option<Arc<Vec<ResultRow>>>; 3],
+    /// 各搜索面的分页状态：0=工作台，1=悬浮条，2=Search Files 大视图。
+    file_page_key: [Option<(String, usize, finder::FileSort)>; 3],
+    file_page_limit: [usize; 3],
+    file_meta: [launcher::FileSearchMeta; 3],
+    file_loading_more: [bool; 3],
+    reset_list_scroll: [bool; 3],
+    scroll_selected_into_view: [bool; 3],
     /// 索引版本：应用、剪贴板、文件、设置或使用记录有更新时自增，用来让结果缓存失效。
     hits_version: u64,
     /// 搜索结果缓存：避免鼠标移动或重绘时每帧重跑检索与数百次 metadata 查询。
@@ -418,7 +590,8 @@ fn hit_row(
         }
         ui.text(hit.tag.as_deref().unwrap_or(hit.group.label()))
             .text_size(font_px(9.0))
-            .text_color(t.muted);
+            .text_color(t.muted)
+            .truncate();
     });
     resp
 }
@@ -628,14 +801,61 @@ impl State {
         self.clip_thumbs.clear();
     }
 
+    /// 复位指定搜索面的分页与滚动位置。
+    pub(super) fn reset_file_page(&mut self, surface: u8, initial: usize) {
+        let slot = (surface as usize).min(2);
+        self.file_page_key[slot] = None;
+        self.file_page_limit[slot] = initial;
+        self.file_meta[slot] = launcher::FileSearchMeta::default();
+        self.file_loading_more[slot] = false;
+        self.reset_list_scroll[slot] = true;
+        self.scroll_selected_into_view[slot] = false;
+    }
+
+    /// 依据当前查询、类型与排序返回分页上限；条件变化时自动重置到首页与顶部。
+    pub(super) fn prepare_file_limit(&mut self, surface: u8, raw: &str, initial: usize) -> usize {
+        let slot = (surface as usize).min(2);
+        let key = (raw.to_string(), self.file_kind, self.file_sort);
+        if self.file_page_key[slot].as_ref() != Some(&key) {
+            self.file_page_key[slot] = Some(key);
+            self.file_page_limit[slot] = initial;
+            self.file_meta[slot] = launcher::FileSearchMeta::default();
+            self.file_loading_more[slot] = false;
+            self.reset_list_scroll[slot] = true;
+            self.scroll_selected_into_view[slot] = false;
+        }
+        self.file_page_limit[slot].max(1)
+    }
+
+    /// 触底或选中项接近末尾时自动递增分页上限，触发后台会话增量拉取下一页。
+    pub(super) fn maybe_load_more_files(
+        &mut self,
+        surface: u8,
+        ui: &mut Ui<'_>,
+        list_resp: &Response,
+        selected_near_end: bool,
+    ) {
+        let slot = (surface as usize).min(2);
+        if !self.file_meta[slot].has_more || self.file_loading_more[slot] {
+            return;
+        }
+        if should_load_more_from_metrics(ui.scroll_metrics(list_resp), selected_near_end) {
+            self.file_page_limit[slot] = next_file_limit(self.file_page_limit[slot]);
+            self.file_loading_more[slot] = true;
+            ui.request_repaint();
+        }
+    }
+
     /// 瞬时检索 + 可覆盖异步文件搜索：绝不在 UI 主线程执行全盘扫描或磁盘 metadata。
     fn cached_search(
         &mut self,
         surface: u8,
         raw: &str,
         opts: launcher::SearchOptions,
-    ) -> (Arc<Vec<Hit>>, bool) {
+    ) -> (Arc<Vec<Hit>>, Arc<Vec<ResultRow>>, bool) {
         let parsed = crate::search::parse(raw);
+        let show_headers = surface != 2;
+        let slot = (surface as usize).min(2);
         let content_bypass = parsed.mode == crate::search::Mode::Content
             && self.launcher.content_pending(&parsed.text);
         let key = SearchCacheKey {
@@ -643,6 +863,7 @@ impl State {
             query: raw.to_string(),
             file_kind: self.file_kind,
             file_sort: self.file_sort,
+            file_limit: opts.file_limit,
             hits_version: self.hits_version,
             content_search: self.store.content_search,
         };
@@ -653,89 +874,131 @@ impl State {
             && cached.cached_at.elapsed() < std::time::Duration::from_secs(3)
         {
             self.query_ms = cached.query_ms;
-            return (Arc::clone(&cached.hits), false);
+            self.file_meta[slot] = cached.file_meta;
+            self.file_loading_more[slot] = cached.file_loading_more;
+            return (Arc::clone(&cached.hits), Arc::clone(&cached.rows), false);
         }
         let started = std::time::Instant::now();
         let now = crate::store::now_secs();
         if parsed.mode == crate::search::Mode::Content {
             let hits = Arc::new(self.launcher.search(raw, &self.store, now, opts));
+            let meta = launcher::FileSearchMeta::default();
+            let rows = Arc::new(build_result_rows(&hits, show_headers, meta, false));
             let ms = started.elapsed().as_secs_f32() * 1000.0;
             self.query_ms = ms;
+            self.file_meta[slot] = meta;
+            self.file_loading_more[slot] = false;
             if !content_bypass {
                 self.search_cache = Some(CachedSearch {
                     key,
                     hits: Arc::clone(&hits),
+                    rows: Arc::clone(&rows),
+                    file_meta: meta,
+                    file_loading_more: false,
                     file_pending: false,
                     query_ms: ms,
                     cached_at: std::time::Instant::now(),
                 });
             }
-            return (hits, false);
+            return (hits, rows, false);
         }
 
         let instant = self.launcher.search_instant(raw, &self.store, now, opts);
         let instant_ms = started.elapsed().as_secs_f32() * 1000.0;
-        let slot = (surface as usize).min(2);
         if !instant.wants_files {
             let hits = Arc::new(Launcher::merge_with_files(&instant, &[], opts));
+            let meta = launcher::FileSearchMeta::default();
+            let rows = Arc::new(build_result_rows(&hits, show_headers, meta, false));
             self.query_ms = instant_ms;
+            self.file_meta[slot] = meta;
+            self.file_loading_more[slot] = false;
             self.search_cache = Some(CachedSearch {
                 key,
                 hits: Arc::clone(&hits),
+                rows: Arc::clone(&rows),
+                file_meta: meta,
+                file_loading_more: false,
                 file_pending: false,
                 query_ms: instant_ms,
                 cached_at: std::time::Instant::now(),
             });
-            return (hits, false);
+            return (hits, rows, false);
         }
 
         let file_key = launcher::FileSearchKey {
-            query: instant.parsed.text.clone(),
-            recent_mode: instant.recent_files_mode,
-            file_kind: instant.file_kind,
-            file_sort: instant.file_sort,
+            base: launcher::FileSearchBaseKey {
+                query: instant.parsed.text.clone(),
+                recent_mode: instant.recent_files_mode,
+                file_kind: instant.file_kind,
+                file_sort: instant.file_sort,
+                index_version: self.hits_version,
+            },
             file_limit: instant.file_limit,
-            index_version: self.hits_version,
         };
         let snapshot = self.launcher.files.snapshot();
         match self
             .file_search
             .lookup_or_dispatch(file_key, snapshot, &self.store, now)
         {
-            launcher::FileSearchPoll::Ready(file_hits, file_ms) => {
+            launcher::FileSearchPoll::Ready {
+                hits: file_hits,
+                meta,
+                elapsed_ms: file_ms,
+                loading_more,
+            } => {
                 let hits = Arc::new(Launcher::merge_with_files(&instant, file_hits, opts));
+                let rows = Arc::new(build_result_rows(&hits, show_headers, meta, loading_more));
                 let ms = instant_ms + file_ms;
                 self.query_ms = ms;
+                self.file_meta[slot] = meta;
+                self.file_loading_more[slot] = loading_more;
                 if instant.parsed.mode == crate::search::Mode::Files {
                     self.last_file_hits[slot] = Some(Arc::clone(&hits));
+                    self.last_file_rows[slot] = Some(Arc::clone(&rows));
                 }
                 self.search_cache = Some(CachedSearch {
                     key,
                     hits: Arc::clone(&hits),
-                    file_pending: false,
+                    rows: Arc::clone(&rows),
+                    file_meta: meta,
+                    file_loading_more: loading_more,
+                    file_pending: loading_more,
                     query_ms: ms,
                     cached_at: std::time::Instant::now(),
                 });
-                (hits, false)
+                (hits, rows, loading_more)
             }
             launcher::FileSearchPoll::Pending => {
+                let meta = launcher::FileSearchMeta::default();
                 self.query_ms = instant_ms;
-                let hits = if instant.parsed.mode == crate::search::Mode::Files {
-                    self.last_file_hits[slot]
+                self.file_meta[slot] = meta;
+                self.file_loading_more[slot] = false;
+                let (hits, rows) = if instant.parsed.mode == crate::search::Mode::Files {
+                    let h = self.last_file_hits[slot]
                         .as_ref()
                         .map(Arc::clone)
-                        .unwrap_or_else(|| Arc::new(Vec::new()))
+                        .unwrap_or_else(|| Arc::new(Vec::new()));
+                    let r = self.last_file_rows[slot]
+                        .as_ref()
+                        .map(Arc::clone)
+                        .unwrap_or_else(|| Arc::new(Vec::new()));
+                    (h, r)
                 } else {
-                    Arc::new(Launcher::merge_with_files(&instant, &[], opts))
+                    let h = Arc::new(Launcher::merge_with_files(&instant, &[], opts));
+                    let r = Arc::new(build_result_rows(&h, show_headers, meta, false));
+                    (h, r)
                 };
                 self.search_cache = Some(CachedSearch {
                     key,
                     hits: Arc::clone(&hits),
+                    rows: Arc::clone(&rows),
+                    file_meta: meta,
+                    file_loading_more: false,
                     file_pending: true,
                     query_ms: instant_ms,
                     cached_at: std::time::Instant::now(),
                 });
-                (hits, true)
+                (hits, rows, true)
             }
         }
     }
@@ -1782,6 +2045,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             file_search: launcher::AsyncFileSearch::new(),
             clip_thumbs: std::collections::HashMap::new(),
             last_file_hits: [None, None, None],
+            last_file_rows: [None, None, None],
+            file_page_key: [None, None, None],
+            file_page_limit: [
+                launcher::FILE_PAGE_INITIAL,
+                launcher::FILE_PAGE_INITIAL,
+                launcher::FILE_VIEW_PAGE_INITIAL,
+            ],
+            file_meta: [launcher::FileSearchMeta::default(); 3],
+            file_loading_more: [false; 3],
+            reset_list_scroll: [false; 3],
+            scroll_selected_into_view: [false; 3],
             hits_version: 0,
             search_cache: None,
             action_panel: false,
@@ -2143,11 +2417,84 @@ mod tests {
     }
 
     #[test]
+    fn collapses_sidebar_while_searching_and_restores_after_clearing() {
+        let mut s = SidebarState::new();
+        assert!(s.open);
+
+        s.on_search_change(true, View::Home);
+        assert!(!s.open, "开始搜索时应自动收起侧栏");
+        assert!(s.nav_open, "不应覆盖用户原导航页展开偏好");
+
+        // 持续处于搜索态不会反复变更状态。
+        s.on_search_change(true, View::Home);
+        assert!(!s.open);
+
+        // 清空搜索回到主页后自动恢复展开。
+        s.on_search_change(false, View::Home);
+        assert!(s.open, "清空搜索后应恢复导航页原展开状态");
+    }
+
+    #[test]
+    fn allows_manual_sidebar_toggle_during_search_and_keeps_manual_collapse() {
+        let mut s = SidebarState::new();
+
+        // 搜索期间手动展开侧栏后，下一帧持续搜索不应被强制收起。
+        s.on_search_change(true, View::Home);
+        assert!(!s.open);
+        s.toggle(View::Home);
+        assert!(s.open, "搜索期间允许手动展开侧栏");
+        s.on_search_change(true, View::Home);
+        assert!(s.open, "手动展开后下一帧不应被覆盖收起");
+
+        // 点击侧栏切到其他导航页并清空搜索后保持展开。
+        s.on_view_change(View::Home, View::Settings);
+        s.on_search_change(false, View::Settings);
+        assert!(s.open);
+        assert!(s.nav_open);
+
+        // 若导航页原本就已手动收起，搜索再清空后仍保持收起。
+        s.toggle(View::Settings);
+        assert!(!s.open);
+        assert!(!s.nav_open);
+        s.on_search_change(true, View::Settings);
+        assert!(!s.open);
+        s.on_search_change(false, View::Settings);
+        assert!(!s.open, "原有手动收起偏好在清空搜索后应继续保留");
+    }
+
+    #[test]
+    fn collapses_sidebar_in_file_search_view_and_restores_on_return() {
+        let mut s = SidebarState::new();
+        assert!(s.open);
+
+        s.on_view_change(View::Home, View::FileSearch);
+        assert!(!s.open, "进入 Search Files 视图时应自动收起主导航侧栏");
+
+        // 从搜索态点击进入 Search Files 并清空顶栏搜索，仍保持收起。
+        s.on_search_change(true, View::Home);
+        s.on_view_change(View::Home, View::FileSearch);
+        s.on_search_change(false, View::FileSearch);
+        assert!(!s.open);
+
+        // 返回主页后按 nav_open 恢复展开。
+        s.on_view_change(View::FileSearch, View::Home);
+        assert!(s.open, "从 Search Files 返回主页后应恢复侧栏");
+    }
+
+    #[test]
     fn alt_space_round_trips_and_matches_exact_combo() {
         let alt_space = Shortcut::new(Key::Space).alt();
         assert_eq!(Shortcut::parse("alt-space"), Some(alt_space));
+        assert_eq!(
+            Shortcut::parse(crate::store::DEFAULT_SUMMON),
+            Some(alt_space)
+        );
         assert_eq!(alt_space.to_text().as_deref(), Some("alt-space"));
         assert_eq!(alt_space.to_string(), "Alt+Space");
+        assert_eq!(
+            super::summon_tooltip(crate::store::DEFAULT_SUMMON),
+            "rutools · Alt+Space 唤起"
+        );
         assert!(is_alt_space(alt_space));
         assert!(!is_alt_space(alt_space.ctrl()));
         assert!(!is_alt_space(alt_space.shift()));
@@ -2168,5 +2515,116 @@ mod tests {
             summon_register_error(&DesktopError::Unavailable("x".into())),
             "系统拒绝了该组合键，可能已被占用"
         );
+    }
+
+    #[test]
+    fn virtual_list_wheel_scroll_auto_loads_all_pages_without_snapping_back() {
+        struct PagedListHarness {
+            total: usize,
+            limit: usize,
+            selected: usize,
+            has_more: bool,
+            scroll_selected: bool,
+            last_offset: f32,
+            load_triggers: usize,
+        }
+
+        impl App for PagedListHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let tokens = at(DEFAULT_THEME).tokens;
+                let loaded = self.limit.min(self.total);
+                self.has_more = loaded < self.total;
+                let meta = crate::search::launcher::FileSearchMeta {
+                    loaded,
+                    total: Some(self.total),
+                    has_more: self.has_more,
+                };
+                let hits: Vec<Hit> = (0..loaded)
+                    .map(|i| Hit {
+                        id: format!("file:{i}"),
+                        group: Group::File,
+                        glyph: "文".to_string(),
+                        icon: None,
+                        title: format!("report_{i:03}.pdf"),
+                        subtitle: "1.0 KB · D:\\docs".to_string(),
+                        tag: Some("文档".to_string()),
+                        target: Target::File {
+                            path: std::path::PathBuf::from(format!("D:\\docs\\report_{i:03}.pdf")),
+                            is_dir: false,
+                        },
+                    })
+                    .collect();
+                let rows = super::build_result_rows(&hits, true, meta, false);
+                let list_resp = ui
+                    .list(rows.len())
+                    .estimated_row_height(48.0)
+                    .w(420.0)
+                    .h(300.0)
+                    .show(|ui, row_idx| match &rows[row_idx] {
+                        super::ResultRow::Header(title) => {
+                            ui.text(title.as_str()).my(3.0);
+                        }
+                        super::ResultRow::Hit(pos) => {
+                            let h = &hits[*pos];
+                            ui.column().w_fill().pb(OPTION_ROW_GAP).children(|ui| {
+                                let _ = hit_row(ui, h, *pos == self.selected, false, &tokens, None);
+                            });
+                        }
+                        super::ResultRow::Footer(text) => {
+                            ui.text(text.as_str()).my(6.0);
+                        }
+                    });
+                if std::mem::take(&mut self.scroll_selected) {
+                    let row = super::row_index_of_hit(&rows, self.selected);
+                    ui.scroll_to_row(&list_resp, row);
+                }
+                let metrics = ui.scroll_metrics(&list_resp);
+                self.last_offset = metrics.map_or(0.0, |m| m.offset);
+                if self.has_more && super::should_load_more_from_metrics(metrics, false) {
+                    self.limit = super::next_file_limit(self.limit);
+                    self.load_triggers += 1;
+                }
+            }
+        }
+
+        let tokens = at(DEFAULT_THEME).tokens;
+        let mut target = Offscreen::new(420.0, 300.0, 1.0).unwrap();
+        let mut ctx = Context::new(tokens.cpui());
+        let mut app = PagedListHarness {
+            total: 260,
+            limit: 60,
+            selected: 0,
+            has_more: true,
+            scroll_selected: false,
+            last_offset: 0.0,
+            load_triggers: 0,
+        };
+        let mut now = Instant::now();
+        ctx.input.time = Some(now);
+        let _ = ctx.frame(&mut target, &mut app);
+        assert_eq!(app.limit, 60);
+
+        // 连续向下滚轮：即使 selected 始终为 0，滚动偏移也应持续增大而不会被拉回顶部。
+        let mut saw_positive_offset = false;
+        for _ in 0..40 {
+            now += Duration::from_millis(16);
+            ctx.input.time = Some(now);
+            ctx.input.pointer = Some((200.0, 150.0));
+            ctx.input.scroll = 500.0;
+            let _ = ctx.frame(&mut target, &mut app);
+            if app.last_offset > 100.0 {
+                saw_positive_offset = true;
+            }
+            if !app.has_more {
+                break;
+            }
+        }
+        assert!(
+            saw_positive_offset,
+            "滚轮向下滚动不应被 selected=0 拉回顶部"
+        );
+        assert!(!app.has_more, "滚动触底应自动加载全部 260 条结果");
+        assert!(app.limit >= 260);
+        assert!(app.load_triggers >= 2);
     }
 }

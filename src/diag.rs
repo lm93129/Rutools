@@ -134,14 +134,14 @@ pub fn dump_stats() -> Result<(), Box<dyn std::error::Error>> {
 /// --scan：等文件索引建完，打印条目数、耗时与几条文件查询的延迟。仅供脚本自检。
 pub fn scan_stats() -> Result<(), Box<dyn std::error::Error>> {
     let store = Store::load();
-    let mut finder = finder::Finder::build_with(store.file.clone());
+    let mut finder = finder::Finder::build_for_scan(store.file.clone());
     let started = std::time::Instant::now();
     while started.elapsed() < std::time::Duration::from_secs(300) {
         finder.poll();
-        if !finder.building() && finder.len() > 0 {
+        if !finder.building() {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
     let mut report = String::new();
     let line = format!(

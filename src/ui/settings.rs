@@ -1044,12 +1044,25 @@ fn file_search_settings(ui: &mut Ui<'_>, state: &mut State, t: &Tokens) {
         });
         let mut hidden = draft.include_hidden;
         if ui
-            .checkbox(&mut hidden, "包含隐藏文件和系统文件（默认否，始终排除内置缓存目录）")
+            .checkbox(
+                &mut hidden,
+                "包含隐藏文件和系统文件（默认否，切换后即时生效）",
+            )
             .changed()
         {
             draft.include_hidden = hidden;
         }
-        ui.text("范围、排除与隐藏改动会写入 state.tsv；点上方「立即重建」后才会按新设置重扫索引。内容搜索开关在「隐私与权限」页。")
+        let mut hdd = draft.index_hard_drives;
+        if ui
+            .checkbox(
+                &mut hdd,
+                "同时索引机械硬盘（HDD，默认仅自动索引内置 SSD，开启后空闲时低优先级单线程扫描）",
+            )
+            .changed()
+        {
+            draft.index_hard_drives = hdd;
+        }
+        ui.text("索引按卷保存为 .rfidx 并使用免提权 USN 日志增量追赶；范围、排除与 HDD 改动点上方「立即重建」后生效，隐藏开关即时生效。内容搜索开关在「隐私与权限」页。")
             .text_size(font_px(9.0))
             .text_color(t.muted);
     });
@@ -1088,11 +1101,18 @@ fn file_search_settings(ui: &mut Ui<'_>, state: &mut State, t: &Tokens) {
         local.excludes_draft = Some(excludes);
     });
     if draft != state.store.file {
+        let needs_rebuild = draft.scopes != state.store.file.scopes
+            || draft.excludes != state.store.file.excludes
+            || draft.index_hard_drives != state.store.file.index_hard_drives;
         state.launcher.files.set_scan_settings(draft.clone());
         state.store.set_file_settings(draft);
         state.invalidate_search_cache();
-        ui.toast("已保存文件搜索设置，点「立即重建」后生效")
-            .key("settings-file-index");
+        let msg = if needs_rebuild {
+            "已保存文件搜索设置，点「立即重建」后生效"
+        } else {
+            "已保存文件搜索设置并即时生效"
+        };
+        ui.toast(msg).key("settings-file-index");
     }
 }
 

@@ -304,6 +304,8 @@ impl State {
 
         let maximized = self.main_maximized;
         let mut toggle_max = false;
+        self.sidebar
+            .on_search_change(!self.search.trim().is_empty(), self.view);
         window_shell(ui, &tokens, maximized).children(|ui| {
             // ── 顶栏：贴合窗口边缘，未最大化时空白区可拖动，双击走安全模拟最大化 ──
             let topbar = workbench_topbar_ui(
@@ -314,6 +316,12 @@ impl State {
                 focus_search,
                 &tokens,
             );
+            let prev_sidebar_open = self.sidebar.open;
+            self.sidebar
+                .on_search_change(!self.search.trim().is_empty(), self.view);
+            if self.sidebar.open != prev_sidebar_open {
+                ui.request_repaint();
+            }
             if topbar.toggle_sidebar {
                 self.toggle_sidebar();
                 ui.request_repaint();
@@ -366,6 +374,7 @@ impl State {
                 .w_fill()
                 .items_center()
                 .justify_between()
+                .gap(10)
                 .px(14)
                 .py(7)
                 .children(|ui| {
@@ -387,13 +396,15 @@ impl State {
                             )
                         }
                     };
-                    ui.text(status).text_size(font_px(10.0)).text_color(
-                        if self.last_launch.is_some() {
+                    ui.text(status)
+                        .text_size(font_px(10.0))
+                        .text_color(if self.last_launch.is_some() {
                             accent
                         } else {
                             muted
-                        },
-                    );
+                        })
+                        .w_fill()
+                        .truncate();
                     ui.row().items_center().gap(10).children(|ui| {
                         hint(ui, "打开", "Enter", &tokens);
                         if !self.search.trim().is_empty()
@@ -893,11 +904,13 @@ impl State {
         let raw = self.search.clone();
         let parsed = search::parse(&raw);
         let composing = !ui.input().preedit.is_empty();
-        let (hits, file_pending) = self.cached_search(
+        let page_limit = self.prepare_file_limit(0, &raw, launcher::FILE_PAGE_INITIAL);
+        let (hits, rows, file_pending) = self.cached_search(
             0,
             &raw,
             launcher::SearchOptions::WORKBENCH
-                .with_files(file_kind_at(self.file_kind), self.file_sort),
+                .with_files(file_kind_at(self.file_kind), self.file_sort)
+                .with_file_limit(page_limit),
         );
         let n = hits.len();
         if n == 0 {
@@ -905,10 +918,17 @@ impl State {
         } else if self.selected >= n {
             self.selected = n - 1;
         }
+        let has_more = self.file_meta[0].has_more;
+        let blocking_pending = file_pending && !self.file_loading_more[0];
         if parsed.mode == search::Mode::Files {
-            let valid: std::collections::BTreeSet<std::path::PathBuf> =
-                hits.iter().filter_map(hit_file_path).cloned().collect();
-            self.file_selection.retain(|path| valid.contains(path));
+            if !self.file_selection.is_empty() {
+                let valid: std::collections::HashSet<&std::path::Path> = hits
+                    .iter()
+                    .filter_map(|h| hit_file_path(h).map(|p| p.as_path()))
+                    .collect();
+                self.file_selection
+                    .retain(|path| valid.contains(path.as_path()));
+            }
             if self.file_selection.is_empty() || self.file_anchor >= n {
                 self.file_anchor = self.selected;
             }
@@ -939,7 +959,7 @@ impl State {
                 close_actions = true;
             }
             if ui.take_key(Key::Enter)
-                && !(parsed.mode == search::Mode::Files && file_pending)
+                && !(parsed.mode == search::Mode::Files && blocking_pending)
                 && let Some(hit) = hits.get(self.selected).cloned()
                 && let Some(action) = actions.get(self.action_index)
             {
@@ -950,11 +970,14 @@ impl State {
             let extend = parsed.mode == search::Mode::Files && ui.input().shift;
             if ui.take_key(Key::Down) && n > 0 {
                 let before = self.selected;
-                self.selected = if extend {
+                self.selected = if extend || has_more {
                     (before + 1).min(n - 1)
                 } else {
                     (before + 1) % n
                 };
+                if self.selected != before {
+                    self.scroll_selected_into_view[0] = true;
+                }
                 if parsed.mode == search::Mode::Files {
                     if extend {
                         if self.file_selection.is_empty() {
@@ -975,6 +998,9 @@ impl State {
                 } else {
                     (before + n - 1) % n
                 };
+                if self.selected != before {
+                    self.scroll_selected_into_view[0] = true;
+                }
                 if parsed.mode == search::Mode::Files {
                     if extend {
                         if self.file_selection.is_empty() {
@@ -1006,7 +1032,7 @@ impl State {
                 self.action_index = 0;
             }
             let enter = ui.take_key(Key::Enter) || submitted;
-            if enter && n > 0 && !(parsed.mode == search::Mode::Files && file_pending) {
+            if enter && n > 0 && !(parsed.mode == search::Mode::Files && blocking_pending) {
                 let ctrl = ui.input().command;
                 if let Some(hit) = hits.get(self.selected).cloned() {
                     let kind = if ctrl {
@@ -1053,6 +1079,7 @@ impl State {
             .w_fill()
             .items_center()
             .justify_between()
+            .gap(10)
             .children(|ui| {
                 let heading = match parsed.mode {
                     search::Mode::All => "文件、书签、应用、剪贴板与插件",
@@ -1063,7 +1090,8 @@ impl State {
                     .text_size(font_px(12.0))
                     .font_weight(t.title_weight())
                     .letter_spacing(t.title_tracking())
-                    .text_color(t.text);
+                    .text_color(t.text)
+                    .truncate();
                 let note = self
                     .launcher
                     .files
@@ -1072,26 +1100,29 @@ impl State {
                     .unwrap_or_default();
                 let pending = if content_pending {
                     " · 内容搜索中…"
-                } else if file_pending {
+                } else if file_pending && !self.file_loading_more[0] {
                     " · 文件搜索中…"
                 } else {
                     ""
                 };
-                ui.text(format!(
-                    "{n} 个结果 · {:.1} ms{note}{pending}",
-                    self.query_ms
-                ))
-                .text_size(font_px(10.0))
-                .text_color(t.muted);
+                let count =
+                    super::result_count_label(n, self.file_meta[0], self.file_loading_more[0]);
+                ui.text(format!("{count} · {:.1} ms{note}{pending}", self.query_ms))
+                    .text_size(font_px(10.0))
+                    .text_color(t.muted)
+                    .w_fill()
+                    .text_align(cpui::Align::End)
+                    .truncate();
             });
 
         if parsed.mode == search::Mode::Files {
             self.context_bar_ui(ui, t);
-            self.file_controls_ui(ui, t);
+            self.file_sort_bar_ui(ui, t, true);
             self.invalid_file_syntax_bar(ui, &parsed.text, t);
         }
 
-        if n == 0 {
+        let is_files_mode = parsed.mode == search::Mode::Files;
+        let render_empty = |state: &Self, ui: &mut Ui<'_>| {
             t.card(
                 ui.column()
                     .w_fill()
@@ -1102,7 +1133,7 @@ impl State {
                 t.radius,
             )
             .children(|ui| {
-                let empty_title = if parsed.mode == search::Mode::Files && file_pending {
+                let empty_title = if is_files_mode && file_pending {
                     "正在搜索文件…"
                 } else {
                     "没有找到匹配的结果"
@@ -1111,18 +1142,18 @@ impl State {
                     .text_size(font_px(12.0))
                     .text_color(t.text);
                 let empty_hint = if parsed.mode == search::Mode::Content {
-                    if !self.store.content_search {
+                    if !state.store.content_search {
                         "内容搜索未开启：设置 → 隐私与权限 → 文件内容搜索".to_string()
                     } else if content_pending {
                         "正在查询 Windows Search 系统索引…".to_string()
-                    } else if let Some(err) = self.launcher.content_error(&parsed.text) {
+                    } else if let Some(err) = state.launcher.content_error(&parsed.text) {
                         err
                     } else {
                         "Windows Search 索引中没有匹配的文件内容".to_string()
                     }
-                } else if parsed.mode == search::Mode::Files && file_pending {
+                } else if is_files_mode && file_pending {
                     "正在检索本地文件索引…".to_string()
-                } else if parsed.mode == search::Mode::Files && self.file_kind != 0 {
+                } else if is_files_mode && state.file_kind != 0 {
                     "当前类型没有匹配；按 Tab 切换类型".to_string()
                 } else {
                     match parsed.mode {
@@ -1136,62 +1167,82 @@ impl State {
                     .text_size(font_px(10.0))
                     .text_color(t.muted);
             });
-        } else {
+        };
+
+        let render_results = |state: &mut Self,
+                              ui: &mut Ui<'_>,
+                              activate: &mut Option<(Hit, ActionKind)>,
+                              action_click: &mut Option<ActionKind>| {
+            let selected_near_end = n > 0 && has_more && state.selected + 6 >= n;
             ui.row().w_fill().h_fill().gap(8).children(|ui| {
-                ui.scroll().w_fill().h_fill().children(|ui| {
-                    ui.column().w_fill().gap(OPTION_ROW_GAP).children(|ui| {
-                        let mut last_group: Option<launcher::Group> = None;
-                        for (index, hit) in hits.iter().enumerate() {
-                            if last_group != Some(hit.group) {
-                                last_group = Some(hit.group);
-                                ui.text(hit.group.label())
+                let list_resp =
+                    ui.list(rows.len())
+                        .estimated_row_height(48.0)
+                        .fill()
+                        .show(|ui, row_idx| match &rows[row_idx] {
+                            super::ResultRow::Header(title) => {
+                                ui.text(title.as_str())
                                     .text_size(font_px(9.0))
                                     .text_color(t.muted)
                                     .my(4.0);
                             }
-                            let active = index == self.selected;
-                            let clip = match &hit.target {
-                                launcher::Target::Clip(hash) => self.clip_thumb(*hash),
-                                _ => None,
-                            };
-                            let thumb = hit.icon.as_ref().or(clip.as_ref());
-                            let selected_multi = hit_file_path(hit)
-                                .is_some_and(|path| self.file_selection.contains(path));
-                            let resp = hit_row(ui, hit, active, selected_multi, t, thumb);
-                            if let Some(path) = hit_file_path(hit) {
-                                let paths: Vec<std::path::PathBuf> =
-                                    if selected_multi && !self.file_selection.is_empty() {
-                                        self.file_selection.iter().cloned().collect()
-                                    } else {
-                                        vec![path.clone()]
-                                    };
-                                let _ = ui.drag_out(&resp, || DragOut::files(paths));
+                            super::ResultRow::Hit(index) => {
+                                let index = *index;
+                                let hit = &hits[index];
+                                let active = index == state.selected;
+                                let clip = match &hit.target {
+                                    launcher::Target::Clip(hash) => state.clip_thumb(*hash),
+                                    _ => None,
+                                };
+                                let thumb = hit.icon.as_ref().or(clip.as_ref());
+                                let selected_multi = hit_file_path(hit)
+                                    .is_some_and(|path| state.file_selection.contains(path));
+                                ui.column().w_fill().pb(OPTION_ROW_GAP).children(|ui| {
+                                    let resp = hit_row(ui, hit, active, selected_multi, t, thumb);
+                                    if let Some(path) = hit_file_path(hit) {
+                                        let paths: Vec<std::path::PathBuf> =
+                                            if selected_multi && !state.file_selection.is_empty() {
+                                                state.file_selection.iter().cloned().collect()
+                                            } else {
+                                                vec![path.clone()]
+                                            };
+                                        let _ = ui.drag_out(&resp, || DragOut::files(paths));
+                                    }
+                                    if resp.clicked() {
+                                        if is_files_mode && ui.input().shift {
+                                            let anchor = if state.file_selection.is_empty() {
+                                                state.selected
+                                            } else {
+                                                state.file_anchor
+                                            };
+                                            state.select_file_range(&hits, anchor, index);
+                                            state.selected = index;
+                                        } else {
+                                            state.file_selection.clear();
+                                            state.file_anchor = index;
+                                            state.selected = index;
+                                            *activate = Some((hit.clone(), ActionKind::Open));
+                                        }
+                                    }
+                                });
                             }
-                            if resp.clicked() {
-                                if parsed.mode == search::Mode::Files && ui.input().shift {
-                                    let anchor = if self.file_selection.is_empty() {
-                                        self.selected
-                                    } else {
-                                        self.file_anchor
-                                    };
-                                    self.select_file_range(&hits, anchor, index);
-                                    self.selected = index;
-                                } else {
-                                    self.file_selection.clear();
-                                    self.file_anchor = index;
-                                    self.selected = index;
-                                    activate = Some((hit.clone(), ActionKind::Open));
-                                }
+                            super::ResultRow::Footer(text) => {
+                                ui.row().w_fill().justify_center().py(8).children(|ui| {
+                                    ui.text(text.as_str())
+                                        .text_size(font_px(9.0))
+                                        .text_color(t.muted);
+                                });
                             }
-                            if active {
-                                ui.scroll_into_view(&resp);
-                            }
-                        }
-                    });
-                });
-                if self.action_panel {
+                        });
+                if std::mem::take(&mut state.reset_list_scroll[0]) {
+                    ui.set_scroll_offset(&list_resp, 0.0);
+                } else if std::mem::take(&mut state.scroll_selected_into_view[0]) {
+                    ui.scroll_to_row(&list_resp, super::row_index_of_hit(&rows, state.selected));
+                }
+                state.maybe_load_more_files(0, ui, &list_resp, selected_near_end);
+                if state.action_panel {
                     let actions = hits
-                        .get(self.selected)
+                        .get(state.selected)
                         .map(launcher::actions)
                         .unwrap_or_default();
                     t.panel(
@@ -1202,9 +1253,10 @@ impl State {
                         ui.text("动作 · Tab 收起")
                             .text_size(font_px(9.0))
                             .text_color(t.muted)
-                            .my(3.0);
+                            .my(3.0)
+                            .truncate();
                         for (index, action) in actions.iter().enumerate() {
-                            let active = index == self.action_index;
+                            let active = index == state.action_index;
                             let (_, resp) = apply_option_row_bg(
                                 ui.row().w_fill().px(8).py(5).rounded(t.radius_md),
                                 active,
@@ -1214,16 +1266,32 @@ impl State {
                             .children_with_response(|ui| {
                                 ui.text(action.label)
                                     .text_size(font_px(10.0))
-                                    .text_color(if active { t.text } else { t.muted });
+                                    .text_color(if active { t.text } else { t.muted })
+                                    .truncate();
                             });
                             if resp.clicked() {
-                                self.action_index = index;
-                                action_click = Some(action.kind);
+                                state.action_index = index;
+                                *action_click = Some(action.kind);
                             }
                         }
                     });
                 }
             });
+        };
+
+        if is_files_mode {
+            ui.row().w_fill().h_fill().gap(10).children(|ui| {
+                self.file_kind_sidebar_ui(ui, t, false);
+                if n == 0 {
+                    render_empty(self, ui);
+                } else {
+                    render_results(self, ui, &mut activate, &mut action_click);
+                }
+            });
+        } else if n == 0 {
+            render_empty(self, ui);
+        } else {
+            render_results(self, ui, &mut activate, &mut action_click);
         }
 
         if close_actions {

@@ -69,6 +69,7 @@ pub struct FileSettings {
     pub scopes: Vec<String>,
     pub excludes: Vec<String>,
     pub include_hidden: bool,
+    pub index_hard_drives: bool,
 }
 
 /// 翻译插件设置：优先级覆盖、禁用源、首次提示确认与可选端点/模型。
@@ -83,8 +84,8 @@ pub struct TranslateSettings {
     pub openai_model: String,
 }
 
-/// 全局唤醒热键默认组合（Ctrl+Shift+Space）。
-pub const DEFAULT_SUMMON: &str = "mod-shift-space";
+/// 全局唤醒热键默认组合（Alt+Space）。
+pub const DEFAULT_SUMMON: &str = "alt-space";
 pub const DEFAULT_FOCUS_SEARCH: &str = "mod-f";
 pub const DEFAULT_OPEN_SETTINGS: &str = "mod-,";
 pub const DEFAULT_PALETTE: &str = "mod-k";
@@ -261,6 +262,7 @@ impl Store {
                         Some("minimize_to_tray") => store.toggles.minimize_to_tray = on,
                         Some("fullscreen_guard") => store.keys.fullscreen_guard = on,
                         Some("file_hidden") => store.file.include_hidden = on,
+                        Some("file_hdd") => store.file.index_hard_drives = on,
                         Some("file_appdata") => {}
                         Some("content_search") => store.content_search = on,
                         _ => {}
@@ -382,8 +384,9 @@ impl Store {
             u8::from(self.keys.fullscreen_guard),
         ));
         out.push_str(&format!(
-            "pref\tfile_hidden\t{}\n",
-            u8::from(self.file.include_hidden)
+            "pref\tfile_hidden\t{}\npref\tfile_hdd\t{}\n",
+            u8::from(self.file.include_hidden),
+            u8::from(self.file.index_hard_drives),
         ));
         out.push_str(&format!(
             "pref\tcontent_search\t{}\n",
@@ -696,7 +699,7 @@ mod tests {
             "recent\tcmd\t1700000000\n",
             "theme\tglass\n",
             "accent\tglacier\n",
-            "key\tsummon\talt-space\n",
+            "key\tsummon\tmod-shift-space\n",
             "key\tsummon_mode\tworkbench\n",
             "key\tfocus_search\talt-f\n",
             "key\topen_settings\talt-,\n",
@@ -718,7 +721,7 @@ mod tests {
         assert!(s.is_favorite("calculator"));
         assert!(!s.is_favorite("cmd"));
         assert_eq!(s.theme, "glass");
-        assert_eq!(s.keys.summon, "alt-space");
+        assert_eq!(s.keys.summon, "mod-shift-space");
         assert_eq!(s.keys.summon_mode, SUMMON_WORKBENCH);
         assert_eq!(s.keys.focus_search, "alt-f");
         assert_eq!(s.keys.open_settings, "alt-,");
@@ -760,6 +763,7 @@ mod tests {
     fn keymap_defaults_and_empty_values() {
         let defaults = Store::empty();
         assert_eq!(defaults.keys.summon, DEFAULT_SUMMON);
+        assert_eq!(defaults.keys.summon, "alt-space");
         assert_eq!(defaults.keys.summon_mode, SUMMON_PALETTE);
         assert_eq!(defaults.keys.focus_search, DEFAULT_FOCUS_SEARCH);
         assert_eq!(defaults.keys.open_settings, DEFAULT_OPEN_SETTINGS);
@@ -789,7 +793,7 @@ mod tests {
     #[test]
     fn resetting_common_keys_keeps_global_and_mode() {
         let mut s = Store::parse(concat!(
-            "key\tsummon\talt-space\n",
+            "key\tsummon\tmod-shift-space\n",
             "key\tsummon_mode\tworkbench\n",
             "key\tfocus_search\talt-f\n",
             "key\topen_settings\talt-,\n",
@@ -797,7 +801,7 @@ mod tests {
             "pref\tfullscreen_guard\t0\n",
         ));
         s.reset_common_keys();
-        assert_eq!(s.keys.summon, "alt-space");
+        assert_eq!(s.keys.summon, "mod-shift-space");
         assert_eq!(s.keys.summon_mode, SUMMON_WORKBENCH);
         assert_eq!(s.keys.focus_search, DEFAULT_FOCUS_SEARCH);
         assert_eq!(s.keys.open_settings, DEFAULT_OPEN_SETTINGS);
@@ -906,6 +910,7 @@ mod tests {
     fn file_settings_round_trip() {
         let text = concat!(
             "pref\tfile_hidden\t1\n",
+            "pref\tfile_hdd\t1\n",
             "pref\tfile_appdata\t1\n",
             "pref\tcontent_search\t1\n",
             "file_scope\tC:\\\\\n",
@@ -916,6 +921,7 @@ mod tests {
         );
         let mut s = Store::parse(text);
         assert!(s.file.include_hidden);
+        assert!(s.file.index_hard_drives);
         assert!(s.content_search);
         assert_eq!(s.file.scopes, vec!["C:\\\\", "D:\\\\"]);
         assert_eq!(s.file.excludes, vec!["*.tmp", "node_modules"]);

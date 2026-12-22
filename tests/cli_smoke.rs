@@ -109,10 +109,27 @@ fn scan_cli_indexes_scoped_dir_and_writes_report() {
     let (hits, _) = parse_query_block(&stdout, "query \"报告\" -> ");
     assert!(hits >= 1, "报告查询命中数应至少为 1，stdout:\n{stdout}");
 
-    let cache_path = sandbox.appdata.join("rutools").join("file-index.bin");
-    let cache_meta = fs::metadata(&cache_path)
-        .unwrap_or_else(|e| panic!("未生成隔离缓存 {}: {e}", cache_path.display()));
-    assert!(cache_meta.len() > 0, "隔离索引缓存文件不应为空");
+    let cache_dir = sandbox.appdata.join("rutools").join("index");
+    let rfidx_files: Vec<_> = fs::read_dir(&cache_dir)
+        .unwrap_or_else(|e| panic!("未生成隔离索引目录 {}: {e}", cache_dir.display()))
+        .flatten()
+        .filter(|entry| {
+            entry
+                .path()
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("rfidx"))
+        })
+        .collect();
+    assert!(
+        !rfidx_files.is_empty(),
+        "隔离索引目录 {} 中应至少生成一个 .rfidx 文件",
+        cache_dir.display()
+    );
+    let cache_meta = rfidx_files[0]
+        .metadata()
+        .unwrap_or_else(|e| panic!("读取 .rfidx 元数据失败: {e}"));
+    assert!(cache_meta.len() > 0, "隔离 .rfidx 缓存文件不应为空");
 
     let report_path = sandbox.tmp.join("rutools-scan.txt");
     let report = fs::read_to_string(&report_path)

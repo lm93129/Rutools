@@ -36,11 +36,14 @@ pub struct TimeFilter {
     pub before: Option<u64>,
 }
 
+use super::finder::matcher::NameFilter;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileQuery {
     pub keywords: Vec<String>,
     pub globs: Vec<String>,
     pub in_terms: Vec<String>,
+    pub ext_filter: NameFilter,
     pub size: Option<SizeFilter>,
     pub modified: Option<TimeFilter>,
     pub invalid: Vec<String>,
@@ -49,9 +52,16 @@ pub struct FileQuery {
 impl FileQuery {
     pub fn parse(raw: &str, now: u64) -> Self {
         let mut query = Self::default();
+        let mut ext_words = Vec::new();
         for token in tokenize(raw) {
             let lower = token.to_lowercase();
-            if let Some(rest) = lower.strip_prefix("size:") {
+            if lower.starts_with("ext:") || lower.starts_with("-ext:") {
+                if NameFilter::has_ext_word(&token) {
+                    ext_words.push(token);
+                } else {
+                    query.keywords.push(lower);
+                }
+            } else if let Some(rest) = lower.strip_prefix("size:") {
                 if let Some(filter) = parse_size(rest) {
                     query.size = Some(filter);
                 } else {
@@ -75,12 +85,16 @@ impl FileQuery {
                 query.keywords.push(lower);
             }
         }
+        if !ext_words.is_empty() {
+            query.ext_filter = NameFilter::parse(&ext_words.join(" "));
+        }
         query
     }
 
     pub fn has_filters(&self) -> bool {
         !self.globs.is_empty()
             || !self.in_terms.is_empty()
+            || self.ext_filter.has_ext_filters()
             || self.size.is_some()
             || self.modified.is_some()
     }
@@ -110,12 +124,24 @@ impl FileQuery {
                 return Some(segment.to_string());
             }
         }
+        if let Some(ext) = self
+            .ext_filter
+            .exts
+            .iter()
+            .filter(|e| e.chars().count() >= 2)
+            .max_by_key(|e| e.chars().count())
+        {
+            return Some(format!(".{ext}"));
+        }
         None
     }
 
     /// 不需要读文件元数据的过滤（文件名、路径、通配符）。
     pub fn matches_pre(&self, name: &str, path: &str, is_dir: bool) -> bool {
-        if is_dir && !self.globs.is_empty() {
+        if is_dir && (!self.globs.is_empty() || !self.ext_filter.exts.is_empty()) {
+            return false;
+        }
+        if !self.ext_filter.ext_ok(name) {
             return false;
         }
         let name_lower = name.to_lowercase();
@@ -166,7 +192,19 @@ impl FileQuery {
     }
 }
 
-fn in_term_matches(term: &str, path: &str) -> bool {
+pub(crate) fn in_term_aliases(term: &str) -> &'static [&'static str] {
+    match term {
+        "下载" => &["downloads"],
+        "桌面" => &["desktop"],
+        "文档" => &["documents"],
+        "图片" => &["pictures"],
+        "音乐" => &["music"],
+        "视频" => &["videos"],
+        _ => &[],
+    }
+}
+
+pub(crate) fn in_term_matches(term: &str, path: &str) -> bool {
     let dir_part = path.rsplit_once('\\').map_or("", |(dir, _)| dir);
     let term = term.trim_end_matches('\\');
     if term.is_empty() || dir_part.is_empty() {
@@ -181,15 +219,7 @@ fn in_term_matches(term: &str, path: &str) -> bool {
     if dir_part.split('\\').any(|seg| seg == term) {
         return true;
     }
-    let aliases: &[&str] = match term {
-        "下载" => &["downloads"],
-        "桌面" => &["desktop"],
-        "文档" => &["documents"],
-        "图片" => &["pictures"],
-        "音乐" => &["music"],
-        "视频" => &["videos"],
-        _ => &[],
-    };
+    let aliases = in_term_aliases(term);
     if aliases
         .iter()
         .any(|alias| dir_part.split('\\').any(|seg| seg == *alias))
@@ -396,5 +426,18 @@ mod tests {
         let only_in = FileQuery::parse("iN:report", 0);
         assert!(!only_in.matches_pre("report.txt", "C:\\other\\report.txt", false));
         assert!(only_in.matches_pre("a.txt", "C:\\report\\a.txt", false));
+    }
+
+    #[test]
+    fn ext_and_minus_ext_filter_match_and_candidate() {
+        let q = FileQuery::parse("报告 ext:pdf,docx -ext:docx", 0);
+        assert!(q.has_filters());
+        assert!(q.matches_pre("年度报告.PDF", "D:\\docs\\年度报告.PDF", false));
+        assert!(!q.matches_pre("年度报告.docx", "D:\\docs\\年度报告.docx", false));
+        assert!(!q.matches_pre("年度报告.pdf", "D:\\docs\\年度报告.pdf", true));
+        assert_eq!(
+            FileQuery::parse("ext:pdf", 0).candidate_text().as_deref(),
+            Some(".pdf")
+        );
     }
 }

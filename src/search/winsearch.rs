@@ -142,11 +142,53 @@ fn sanitize_contains_term(query: &str) -> String {
     cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// 将 `content:` 改写为跨语言规范属性名 `System.Search.Contents:`，避免非英文 Windows 失配。
+fn canonical_keywords(query: &str) -> String {
+    const KEYWORD: &str = "content:";
+    let mut out = String::with_capacity(query.len() + 16);
+    let mut quoted = false;
+    let mut at_start = true;
+    let mut rest = query;
+    while let Some(c) = rest.chars().next() {
+        if !quoted
+            && at_start
+            && rest
+                .get(..KEYWORD.len())
+                .is_some_and(|k| k.eq_ignore_ascii_case(KEYWORD))
+        {
+            out.push_str("System.Search.Contents:");
+            rest = &rest[KEYWORD.len()..];
+            at_start = false;
+            continue;
+        }
+        if c == '"' {
+            quoted = !quoted;
+        }
+        at_start = c.is_whitespace() || c == '(' || (c == '-' && at_start);
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
+/// 将 Windows Search 返回的 `System.ItemUrl` 转为真实文件系统路径（避开本地化显示名）。
+fn path_of_item_url(url: &str) -> Option<PathBuf> {
+    let rest = url.strip_prefix("file:")?;
+    let path = if let Some(local) = rest.strip_prefix("///") {
+        local.replace('/', "\\")
+    } else if let Some(unc) = rest.strip_prefix("//") {
+        format!(r"\\{}", unc.replace('/', "\\"))
+    } else {
+        rest.replace('/', "\\")
+    };
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
 fn search_with_cancel(query: &str, cancel: &AtomicBool) -> Result<Vec<PathBuf>, String> {
     use std::io::{Read, Write};
     use std::os::windows::process::CommandExt;
     use std::process::Stdio;
-    let safe_query = sanitize_contains_term(query);
+    let safe_query = sanitize_contains_term(&canonical_keywords(query));
     if safe_query.is_empty() {
         return Ok(Vec::new());
     }
@@ -159,7 +201,7 @@ fn search_with_cancel(query: &str, cancel: &AtomicBool) -> Result<Vec<PathBuf>, 
         "$conn=New-Object System.Data.OleDb.OleDbConnection; ",
         "$conn.ConnectionString=\"Provider=Search.CollatorDSO;Extended Properties='Application=Windows';\"; ",
         "$conn.Open(); $cmd=$conn.CreateCommand(); ",
-        "$cmd.CommandText=\"SELECT TOP $limit System.ItemPathDisplay FROM SYSTEMINDEX WHERE CONTAINS('\"\"\" + $escaped + \"\"\"')\"; ",
+        "$cmd.CommandText=\"SELECT TOP $limit System.ItemUrl FROM SYSTEMINDEX WHERE CONTAINS('\"\"\" + $escaped + \"\"\"')\"; ",
         "$r=$cmd.ExecuteReader(); ",
         "while($r.Read()){ if(-not $r.IsDBNull(0)){ $p=$r.GetValue(0).ToString(); if($p){ Write-Output $p } } }; ",
         "$r.Close(); $conn.Close()"
@@ -237,7 +279,7 @@ fn search_with_cancel(query: &str, cancel: &AtomicBool) -> Result<Vec<PathBuf>, 
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .map(PathBuf::from)
+        .filter_map(|line| path_of_item_url(line).or_else(|| Some(PathBuf::from(line))))
         .filter(|path| !super::finder::is_always_excluded_path(path))
         .filter(|path| seen.insert(path.clone()))
         .take(RESULT_LIMIT)
@@ -264,6 +306,31 @@ mod tests {
             "hello world"
         );
         assert_eq!(sanitize_contains_term("\"\""), "");
+    }
+
+    #[test]
+    fn item_url_and_canonical_content_keyword() {
+        assert_eq!(
+            path_of_item_url("file:C:/Users/me/桌面/a b.txt"),
+            Some(PathBuf::from(r"C:\Users\me\桌面\a b.txt"))
+        );
+        assert_eq!(
+            path_of_item_url("file:///C:/Users/x.txt"),
+            Some(PathBuf::from(r"C:\Users\x.txt"))
+        );
+        assert_eq!(
+            path_of_item_url("file://nas/share/x.txt"),
+            Some(PathBuf::from(r"\\nas\share\x.txt"))
+        );
+        assert_eq!(path_of_item_url("mapi://other"), None);
+        assert_eq!(
+            canonical_keywords("content:Kardex"),
+            "System.Search.Contents:Kardex"
+        );
+        assert_eq!(
+            canonical_keywords(r#"report (content:x OR -content:y) "content:z""#),
+            r#"report (System.Search.Contents:x OR -System.Search.Contents:y) "content:z""#
+        );
     }
 
     #[test]
