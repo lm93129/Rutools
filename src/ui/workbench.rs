@@ -1462,22 +1462,12 @@ impl State {
                         }
                     });
                 }
-                if state.inline_preview.is_open() {
-                    super::preview::render_inline_preview(
-                        ui,
-                        &state.inline_preview,
-                        t,
-                        super::preview::INLINE_PREVIEW_W,
-                    );
-                }
             });
         };
 
         if is_files_mode {
             ui.row().w_fill().h_fill().gap(10).children(|ui| {
-                if !self.inline_preview.is_open() {
-                    self.file_kind_sidebar_ui(ui, t, false);
-                }
+                self.file_kind_sidebar_ui(ui, t, false);
                 if n == 0 {
                     render_empty(self, ui);
                 } else {

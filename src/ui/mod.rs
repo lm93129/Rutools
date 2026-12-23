@@ -638,6 +638,14 @@ impl State {
         self.inline_preview.close();
     }
 
+    /// 当前搜索窗口的预览弹窗。
+    fn search_preview_dialog(&mut self, ui: &mut Ui<'_>) {
+        let tokens = self.tokens();
+        if preview::render_preview_dialog(ui, &self.inline_preview, &tokens) {
+            self.inline_preview.close();
+        }
+    }
+
     /// 在绘制输入框之前消费 Space，避免它先被 text_input 写进查询。
     pub(super) fn take_preview_space(&mut self, ui: &mut Ui<'_>) -> bool {
         if !preview_space_eligible(
@@ -1798,6 +1806,9 @@ impl App for State {
             self.color.loupe_ui(ui, &tokens);
         } else {
             self.main_ui(ui);
+        }
+        if window == palette_window() || window == Window::MAIN {
+            self.search_preview_dialog(ui);
         }
     }
 

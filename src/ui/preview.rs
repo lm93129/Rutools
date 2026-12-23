@@ -1,4 +1,4 @@
-//! 搜索结果的内嵌预览：文本前 64 KiB、常见图片解码为位图，以及其他结果的信息卡。
+//! 搜索结果的预览弹窗：文本前 64 KiB、常见图片解码为位图，以及其他结果的信息卡。
 //! 磁盘读取和图片解码都在单一后台 worker 上完成，UI 只轮询结果。
 
 use std::io::Read;
@@ -17,9 +17,6 @@ pub const TEXT_LIMIT: u64 = 64 * 1024;
 const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_IMAGE_SIDE: u32 = 12_000;
 const MAX_IMAGE_PIXELS: u64 = 48_000_000;
-/// 搜索结果内嵌预览面板的宽度（逻辑像素）。
-pub const INLINE_PREVIEW_W: f32 = 300.0;
-
 pub enum PreviewBody {
     Text {
         text: String,
@@ -458,7 +455,7 @@ impl PreviewWorker {
     }
 }
 
-/// 同窗口内嵌预览的会话状态。State 持有它，三个搜索界面只负责绘制和派发。
+/// 搜索结果预览弹窗的会话状态。State 持有它，三个搜索界面只负责绘制和派发。
 pub struct InlinePreview {
     open: bool,
     target: Option<PreviewKey>,
@@ -593,28 +590,38 @@ impl InlinePreview {
     }
 }
 
-/// 内嵌预览面板的绘制。调用方负责把它放在结果列表右侧。
-pub fn render_inline_preview(ui: &mut Ui<'_>, preview: &InlinePreview, t: &Tokens, width: f32) {
-    t.panel(ui.column().w(width).h_fill().p(10).gap(6), t.radius_md)
-        .children(|ui| {
-            let Some(state) = preview.state() else {
-                ui.column()
-                    .w_fill()
-                    .h_fill()
-                    .justify_center()
-                    .items_center()
-                    .children(|ui| {
-                        ui.text("没有可预览的内容")
-                            .text_size(font_px(10.0))
-                            .text_color(t.muted);
-                    });
-                return;
-            };
-            ui.text(state.title.as_str())
-                .text_size(font_px(13.0))
-                .font_weight(t.title_weight())
-                .text_color(t.text)
-                .truncate();
+/// 预览弹窗：同一个窗口内的 CPUI 模态弹窗，居中显示，不再挤占列表宽度。
+pub const PREVIEW_DIALOG_ID: &str = "search-preview";
+
+pub fn render_preview_dialog(ui: &mut Ui<'_>, preview: &InlinePreview, t: &Tokens) -> bool {
+    if !preview.is_open() {
+        if ui.is_dialog_open(PREVIEW_DIALOG_ID) {
+            ui.close_dialog(PREVIEW_DIALOG_ID);
+        }
+        return false;
+    }
+    ui.open_dialog(PREVIEW_DIALOG_ID);
+    let title = preview
+        .state()
+        .map(|state| state.title.clone())
+        .unwrap_or_else(|| "文件预览".to_string());
+    let (_, window_h) = ui.window_size();
+    let content_h = (window_h - 150.0).clamp(220.0, 420.0);
+    let _ = ui.dialog(PREVIEW_DIALOG_ID).title(title).children(|ui| {
+        let Some(state) = preview.state() else {
+            ui.column()
+                .w_fill()
+                .h(content_h)
+                .justify_center()
+                .items_center()
+                .children(|ui| {
+                    ui.text("没有可预览的内容")
+                        .text_size(font_px(10.0))
+                        .text_color(t.muted);
+                });
+            return;
+        };
+        ui.column().w_fill().h(content_h).gap(6).children(|ui| {
             ui.text(state.subtitle.as_str())
                 .text_size(font_px(9.0))
                 .text_color(t.muted)
@@ -651,8 +658,8 @@ pub fn render_inline_preview(ui: &mut Ui<'_>, preview: &InlinePreview, t: &Token
                         height: original_height,
                     } => {
                         let (bw, bh) = bitmap.size();
-                        let max_w = (width - 24.0).max(80.0);
-                        let max_h = 230.0;
+                        let max_w = 440.0;
+                        let max_h = 300.0;
                         let scale = (max_w / bw.max(1) as f32)
                             .min(max_h / bh.max(1) as f32)
                             .min(1.0);
@@ -703,19 +710,24 @@ pub fn render_inline_preview(ui: &mut Ui<'_>, preview: &InlinePreview, t: &Token
                 }
             }
             ui.separator();
-            ui.text("Space 关闭 · Enter / 双击打开")
+            ui.text("Space 关闭 · ↑↓ 切换 · Enter / 双击打开 · 点击外部关闭")
                 .text_size(font_px(8.5))
                 .text_color(t.muted)
                 .truncate();
         });
+    });
+    ui.dialog_dismissed(PREVIEW_DIALOG_ID)
 }
 
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
 
+    use cpui::{App, Context, Key, Offscreen};
+
     use super::*;
     use crate::search::launcher::Group;
+    use crate::theme::DEFAULT_THEME;
 
     fn sample_file_hit(path: &Path) -> Hit {
         Hit {
@@ -908,5 +920,53 @@ mod tests {
             preview.state().map(|s| &s.body),
             Some(PreviewBody::Info { .. })
         ));
+    }
+
+    struct PreviewDialogHarness {
+        preview: InlinePreview,
+        dismissed: bool,
+    }
+
+    impl App for PreviewDialogHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let tokens = crate::theme::at(DEFAULT_THEME).tokens;
+            if render_preview_dialog(ui, &self.preview, &tokens) {
+                self.preview.close();
+                self.dismissed = true;
+            }
+        }
+    }
+
+    #[test]
+    fn preview_dialog_opens_and_escape_dismisses_it() {
+        let hit = Hit {
+            id: "bookmark:dialog".to_string(),
+            group: Group::Bookmark,
+            glyph: "书".to_string(),
+            icon: None,
+            title: "Example".to_string(),
+            subtitle: "https://example.com".to_string(),
+            tag: None,
+            target: Target::Bookmark {
+                url: "https://example.com".to_string(),
+                title: "Example".to_string(),
+            },
+        };
+        let mut preview = InlinePreview::new();
+        preview.toggle_hit(&hit, Waker::new(|| {}));
+        let mut app = PreviewDialogHarness {
+            preview,
+            dismissed: false,
+        };
+        let mut target = Offscreen::new(760.0, 560.0, 1.0).unwrap();
+        let mut ctx = Context::new(crate::theme::at(DEFAULT_THEME).tokens.cpui());
+        ctx.input.time = Some(Instant::now());
+        let _ = ctx.frame(&mut target, &mut app);
+        assert!(!app.dismissed);
+        ctx.input.push_key(Key::Escape);
+        ctx.input.time = Some(Instant::now() + Duration::from_millis(16));
+        let _ = ctx.frame(&mut target, &mut app);
+        assert!(app.dismissed);
+        assert!(!app.preview.is_open());
     }
 }

@@ -1,4 +1,4 @@
-//! 文件大视图：多选、筛选切换、详情面板与同窗口内嵌预览。
+//! 文件大视图：多选、筛选切换、详情面板与搜索结果预览弹窗。
 
 use cpui::{CursorIcon, DragOut, Key, Shortcut, Sizing, Ui};
 
@@ -289,9 +289,7 @@ impl State {
 
         let selected_near_end = n > 0 && has_more && self.file_view_selected + 6 >= n;
         ui.row().w_fill().h_fill().gap(10).children(|ui| {
-            if !self.inline_preview.is_open() {
-                self.file_kind_sidebar_ui(ui, t, false);
-            }
+            self.file_kind_sidebar_ui(ui, t, false);
             if n == 0 {
                 t.card(
                     ui.column()
@@ -411,14 +409,7 @@ impl State {
                 self.maybe_load_more_files(2, ui, &list_resp, selected_near_end);
                 let mut action_click: Option<(Hit, ActionKind)> = None;
                 let mut copy_multi = false;
-                if self.inline_preview.is_open() {
-                    super::preview::render_inline_preview(
-                        ui,
-                        &self.inline_preview,
-                        t,
-                        super::preview::INLINE_PREVIEW_W,
-                    );
-                } else if let Some(hit) = hits.get(self.file_view_selected) {
+                if let Some(hit) = hits.get(self.file_view_selected) {
                     t.panel(
                         ui.scroll()
                             .w(Sizing::Grow(0.55))

@@ -1071,9 +1071,7 @@ impl State {
                         .px(6)
                         .py(6)
                         .children(|ui| {
-                            if !self.inline_preview.is_open() {
-                                self.file_kind_sidebar_ui(ui, &tokens, true);
-                            }
+                            self.file_kind_sidebar_ui(ui, &tokens, true);
                             if n == 0 {
                                 ui.column()
                                     .w_fill()
@@ -1224,14 +1222,6 @@ impl State {
                                         }
                                     });
                                 list_resp = Some(resp);
-                            }
-                            if self.inline_preview.is_open() {
-                                super::preview::render_inline_preview(
-                                    ui,
-                                    &self.inline_preview,
-                                    &tokens,
-                                    super::preview::INLINE_PREVIEW_W,
-                                );
                             }
                         });
                     if let Some(list_resp) = list_resp {
@@ -1418,14 +1408,6 @@ impl State {
                                     })
                             });
                         list_resp = Some(resp);
-                        if self.inline_preview.is_open() {
-                            super::preview::render_inline_preview(
-                                ui,
-                                &self.inline_preview,
-                                &tokens,
-                                super::preview::INLINE_PREVIEW_W,
-                            );
-                        }
                     });
                     if let Some(list_resp) = list_resp {
                         if std::mem::take(&mut self.reset_list_scroll[1]) {
