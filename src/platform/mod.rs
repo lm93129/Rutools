@@ -25,7 +25,7 @@ pub use clipboard::{
     clipboard_image_size, clipboard_text, set_clipboard_dib, set_clipboard_files,
     set_clipboard_text,
 };
-pub use icons::{apps_folder_icons, file_icon};
+pub use icons::{apps_folder_icons, file_icon, file_type_icon};
 pub use shell::{app_paths, open_path, open_terminal, recycle_path, reveal_path, shell_execute};
 pub use window::{
     WindowInfo, activate_window, begin_alt_space_capture, cursor_pos, end_alt_space_capture,

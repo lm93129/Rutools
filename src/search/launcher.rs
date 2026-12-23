@@ -1882,13 +1882,44 @@ fn file_hit(
     Hit {
         id: format!("file:{}", path.to_string_lossy()),
         group: Group::File,
-        icon: None,
+        icon: file_type_icon_cached(&name, is_dir),
         glyph: kind.map_or("件", FileKind::glyph).to_string(),
         title: name.clone(),
         subtitle: parts.join(" · "),
         tag: Some(kind.map_or("文件", FileKind::label).to_string()),
         target: Target::File { path, is_dir },
     }
+}
+
+/// 文件类型图标缓存：扩展名（文件夹用固定 key）→ 图标。
+/// `None` 表示 Shell 没有给出图标，界面回退到 FileKind 字形。
+static FILE_TYPE_ICONS: OnceLock<Mutex<HashMap<String, Option<cpui::Bitmap>>>> = OnceLock::new();
+
+/// 取文件类型图标：只按扩展名查一次 Windows Shell，后续同一类型的结果复用同一个 Bitmap。
+fn file_type_icon_cached(name: &str, is_dir: bool) -> Option<cpui::Bitmap> {
+    let key = if is_dir {
+        String::from("<folder>")
+    } else {
+        Path::new(name)
+            .extension()?
+            .to_string_lossy()
+            .to_ascii_lowercase()
+    };
+    let cache = FILE_TYPE_ICONS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(icon) = cache
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&key)
+    {
+        return icon.clone();
+    }
+    let icon = platform::file_type_icon(name, is_dir, 28)
+        .and_then(|(width, height, rgba)| cpui::Bitmap::from_rgba(width, height, rgba));
+    cache
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(key, icon.clone());
+    icon
 }
 
 fn sort_file_cards(cards: &mut [FileCard], sort: FileSort) {
@@ -2501,6 +2532,26 @@ mod tests {
         assert_eq!(format_file_size(900), "900 B");
         assert_eq!(format_file_size(1536), "1.5 KB");
         assert_eq!(format_file_size(1024 * 1024), "1.0 MB");
+    }
+
+    #[test]
+    fn file_hits_carry_shell_type_icons() {
+        let hit = file_hit(
+            PathBuf::from("C:\\tmp\\报告.xlsx"),
+            String::from("报告.xlsx"),
+            false,
+            FileKind::of("报告.xlsx", false),
+            None,
+        );
+        assert!(hit.icon.is_some(), "有扩展名的文件结果应带系统图标");
+        let no_ext = file_hit(
+            PathBuf::from("C:\\tmp\\README"),
+            String::from("README"),
+            false,
+            None,
+            None,
+        );
+        assert!(no_ext.icon.is_none(), "无扩展名时保留字形回退");
     }
 
     #[test]

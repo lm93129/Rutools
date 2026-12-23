@@ -6,6 +6,9 @@ use super::wide;
 
 const SHGFI_ICON: u32 = 0x0000_0100;
 const SHGFI_LARGEICON: u32 = 0x0000_0000;
+const SHGFI_USEFILEATTRIBUTES: u32 = 0x0000_0010;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
 const DIB_RGB_COLORS: u32 = 0;
 
 #[repr(C)]
@@ -317,6 +320,60 @@ pub fn file_icon(path: &OsStr, max_side: u32) -> Option<(u32, u32, Vec<u8>)> {
         return None;
     }
     let icon = info.h_icon;
+    hicon_to_rgba(icon, max_side)
+}
+
+/// 只按扩展名（或文件夹属性）取 Windows 文件类型图标，不访问磁盘上的具体文件。
+///
+/// 搜索结果这类批量列表里同一扩展名的图标完全一致，调用方应按扩展名缓存。
+/// `is_dir` 为真时返回系统文件夹图标；没有扩展名的文件返回 `None`。
+pub fn file_type_icon(name: &str, is_dir: bool, max_side: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let (probe, attributes) = if is_dir {
+        (String::from("folder"), FILE_ATTRIBUTE_DIRECTORY)
+    } else {
+        let extension = std::path::Path::new(name).extension()?;
+        if extension.is_empty() {
+            return None;
+        }
+        (
+            format!("x.{}", extension.to_string_lossy()),
+            FILE_ATTRIBUTE_NORMAL,
+        )
+    };
+    let wide_probe = wide(OsStr::new(&probe));
+    let mut info = ShFileInfoW {
+        h_icon: 0,
+        i_icon: 0,
+        attributes: 0,
+        display_name: [0; 260],
+        type_name: [0; 80],
+    };
+    // SAFETY: probe 是以 0 结尾的路径；USEFILEATTRIBUTES 让 Shell 只按扩展名/属性查图标，
+    // 不要求该文件真实存在。成功返回的 HICON 由 hicon_to_rgba 销毁。
+    let ok = unsafe {
+        SHGetFileInfoW(
+            wide_probe.as_ptr(),
+            attributes,
+            &mut info,
+            std::mem::size_of::<ShFileInfoW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
+        )
+    };
+    if ok == 0 || info.h_icon == 0 {
+        if std::env::var_os("RUTOOLS_ICON_DEBUG").is_some() {
+            eprintln!(
+                "icon: type probe failed ok={ok} hicon={} err={} name={name}",
+                info.h_icon,
+                unsafe { GetLastError() }
+            );
+        }
+        return None;
+    }
+    hicon_to_rgba(info.h_icon, max_side)
+}
+
+/// 把 HICON 解成 RGBA 并销毁句柄；所有成功取得的图标都从这里释放。
+fn hicon_to_rgba(icon: isize, max_side: u32) -> Option<(u32, u32, Vec<u8>)> {
     let result = icon_to_rgba(icon, max_side);
     // SAFETY: SHGetFileInfoW 返回的图标句柄由调用方销毁。
     unsafe { DestroyIcon(icon) };
@@ -426,4 +483,21 @@ fn color_bitmap_rgba(bitmap: isize, max_side: u32) -> Option<(u32, u32, Vec<u8>)
         ReleaseDC(0, screen);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_type_icon;
+
+    #[test]
+    fn file_type_icon_uses_extension_or_folder_attributes() {
+        for name in ["报告.xlsx", "报告.docx", "README.md"] {
+            let (width, height, rgba) =
+                file_type_icon(name, false, 28).expect("扩展名应能取到系统图标");
+            assert!(width > 0 && height > 0);
+            assert_eq!(rgba.len(), (width * height * 4) as usize);
+        }
+        assert!(file_type_icon("README", false, 28).is_none());
+        assert!(file_type_icon("任意目录", true, 28).is_some());
+    }
 }
