@@ -205,6 +205,8 @@ fn palette_quick_launch_ui(
 struct PaletteHeaderOutcome {
     enter_workbench: bool,
     capture_text: bool,
+    query_changed: bool,
+    search_clicked: bool,
 }
 
 /// 悬浮条顶部搜索栏：点击左侧品牌标进入工作台，拖拽空白区移动窗口（不响应双击放大）。
@@ -214,45 +216,53 @@ fn palette_header_ui(
     reset: bool,
     tokens: &Tokens,
 ) -> PaletteHeaderOutcome {
-    let ((child_pressed, open_workbench, capture_text), bar_resp) = ui
-        .row()
-        .w_fill()
-        .items_center()
-        .gap(8)
-        .px(8)
-        .py(8)
-        .children_with_response(|ui| {
-            let (_, logo_btn) = ui
-                .row()
-                .size(28, 28)
-                .rounded(tokens.radius_sm)
-                .items_center()
-                .justify_center()
-                .hover(|s| s.bg(tokens.hover))
-                .children_with_response(|ui| {
-                    brand_logo(ui, 22.0);
-                });
-            if logo_btn.hovered() {
-                ui.set_cursor(CursorIcon::Pointer);
-            }
-            ui.tooltip_with(&logo_btn, "进入工作台")
-                .side(Side::Right)
-                .align(Align::Center);
-            let input = ui
-                .text_input(query)
-                .placeholder(
-                    "搜索文件、书签、应用、设置与插件 · > @ # ~文件 ?内容 = · 本地搜索 / find",
+    let ((child_pressed, open_workbench, capture_text, query_changed, search_clicked), bar_resp) =
+        ui.row()
+            .w_fill()
+            .items_center()
+            .gap(8)
+            .px(8)
+            .py(8)
+            .children_with_response(|ui| {
+                let (_, logo_btn) = ui
+                    .row()
+                    .size(28, 28)
+                    .rounded(tokens.radius_sm)
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(tokens.hover))
+                    .children_with_response(|ui| {
+                        brand_logo(ui, 22.0);
+                    });
+                if logo_btn.hovered() {
+                    ui.set_cursor(CursorIcon::Pointer);
+                }
+                ui.tooltip_with(&logo_btn, "进入工作台")
+                    .side(Side::Right)
+                    .align(Align::Center);
+                let input = ui
+                    .text_input(query)
+                    .placeholder(
+                        "搜索文件、书签、应用、设置与插件 · > @ # ~文件 ?内容 = · 本地搜索 / find",
+                    )
+                    .w_fill()
+                    .autofocus();
+                let resp = input.response();
+                let query_changed = resp.changed();
+                let search_clicked = resp.clicked();
+                if reset {
+                    ui.focus(&resp);
+                }
+                let capture_btn = ui.button("取选中").ghost().small().response();
+                let child_pressed = logo_btn.pressed() || resp.pressed() || capture_btn.pressed();
+                (
+                    child_pressed,
+                    logo_btn.clicked(),
+                    capture_btn.clicked(),
+                    query_changed,
+                    search_clicked,
                 )
-                .w_fill()
-                .autofocus();
-            let resp = input.response();
-            if reset {
-                ui.focus(&resp);
-            }
-            let capture_btn = ui.button("取选中").ghost().small().response();
-            let child_pressed = logo_btn.pressed() || resp.pressed() || capture_btn.pressed();
-            (child_pressed, logo_btn.clicked(), capture_btn.clicked())
-        });
+            });
     // 悬浮条固定尺寸，不能通过 Container::drag_window() 触发系统的双击最大化。
     if bar_resp.pressed() && !child_pressed {
         ui.drag_window();
@@ -260,6 +270,8 @@ fn palette_header_ui(
     PaletteHeaderOutcome {
         enter_workbench: open_workbench,
         capture_text,
+        query_changed,
+        search_clicked,
     }
 }
 
@@ -364,6 +376,7 @@ impl State {
             self.file_view_selected = 0;
             self.file_selection.clear();
             self.file_anchor = 0;
+            self.reset_search_preview();
             ui.request_repaint();
         }
     }
@@ -374,6 +387,7 @@ impl State {
             self.file_view_selected = 0;
             self.file_selection.clear();
             self.file_anchor = 0;
+            self.reset_search_preview();
             ui.request_repaint();
         }
     }
@@ -425,11 +439,10 @@ impl State {
     /// 执行一条结果；插件结果切到插件页，其余交给 launcher。返回是否成功。
     pub(super) fn open_hit(&mut self, ui: &mut Ui<'_>, hit: &Hit, action: ActionKind) -> bool {
         let now = store::now_secs();
-        if action == ActionKind::Preview
-            && let launcher::Target::File { path, .. } = &hit.target
-        {
+        if action == ActionKind::Preview && matches!(hit.target, launcher::Target::File { .. }) {
             self.action_panel = false;
-            self.open_file_preview(ui, path);
+            self.toggle_inline_preview(hit, ui.waker().clone());
+            ui.request_repaint();
             return true;
         }
         if action == ActionKind::HashFile
@@ -566,6 +579,7 @@ impl State {
                 self.search = text;
             }
             self.selected = 0;
+            self.reset_search_preview();
             self.file_kind = 0;
             self.file_sort = finder::FileSort::Relevance;
             self.action_panel = false;
@@ -691,6 +705,7 @@ impl State {
             self.file_selection.clear();
             self.file_anchor = 0;
             self.reset_file_page(1, launcher::FILE_PAGE_INITIAL);
+            self.reset_search_preview();
         }
 
         // 悬浮条里再按一次「动作面板」快捷键即收起，和全局唤醒热键的开关语义一致。
@@ -705,6 +720,11 @@ impl State {
             ui.toast(toast);
         }
         let empty = self.query.trim().is_empty();
+        let preview_space = if empty {
+            false
+        } else {
+            self.take_preview_space(ui)
+        };
         let quick_total = self.store.quick_launch.len();
         let show_quick = empty && quick_total > 0;
         let target_h = if empty {
@@ -826,9 +846,15 @@ impl State {
         } else {
             let extend = parsed.mode == search::Mode::Files && ui.input().shift;
             if ui.take_key(Key::Escape) {
-                self.hide_palette(ui);
+                if self.inline_preview.is_open() {
+                    self.inline_preview.close();
+                    ui.request_repaint();
+                } else {
+                    self.hide_palette(ui);
+                }
             }
             if ui.take_key(Key::Down) && n > 0 {
+                self.result_focus = true;
                 let before = self.selected;
                 self.selected = if extend || has_more {
                     (before + 1).min(n - 1)
@@ -852,6 +878,7 @@ impl State {
                 }
             }
             if ui.take_key(Key::Up) && n > 0 {
+                self.result_focus = true;
                 let before = self.selected;
                 self.selected = if extend {
                     before.saturating_sub(1)
@@ -911,14 +938,10 @@ impl State {
             && n > 0
             && let Some(shortcut) = Shortcut::parse("ctrl-shift-y")
             && ui.shortcut_pressed(shortcut)
+            && let Some(hit) = hits.get(self.selected)
         {
-            let path = hits.get(self.selected).and_then(|hit| match &hit.target {
-                launcher::Target::File { path, .. } => Some(path.clone()),
-                _ => None,
-            });
-            if let Some(path) = path {
-                self.open_file_preview(ui, &path);
-            }
+            self.toggle_inline_preview(hit, ui.waker().clone());
+            ui.request_repaint();
         }
         let copy_files_shortcut = Shortcut::parse("ctrl-shift-c")
             .is_some_and(|s| ui.shortcut_pressed(s))
@@ -949,9 +972,26 @@ impl State {
             .bg(tokens.card)
             .border(1.0, border)
             .children(|ui| {
+                let query_before = self.query.clone();
                 let header = palette_header_ui(ui, &mut self.query, reset, &tokens);
+                if preview_space {
+                    self.query = query_before;
+                }
                 enter_workbench = header.enter_workbench;
                 capture_text = header.capture_text;
+                let header_query_changed = header.query_changed && !preview_space;
+                let header_search_clicked = header.search_clicked && !preview_space;
+                if header_query_changed || header_search_clicked {
+                    self.reset_search_preview();
+                }
+                if preview_space && !header_query_changed && !header_search_clicked {
+                    if let Some(hit) = hits.get(self.selected) {
+                        self.inline_preview.toggle_hit(hit, ui.waker().clone());
+                    } else {
+                        ui.toast("没有可预览的结果");
+                    }
+                }
+                self.sync_inline_preview(&hits, self.selected, ui.waker().clone());
                 if empty {
                     if show_quick {
                         ui.separator();
@@ -1031,7 +1071,9 @@ impl State {
                         .px(6)
                         .py(6)
                         .children(|ui| {
-                            self.file_kind_sidebar_ui(ui, &tokens, true);
+                            if !self.inline_preview.is_open() {
+                                self.file_kind_sidebar_ui(ui, &tokens, true);
+                            }
                             if n == 0 {
                                 ui.column()
                                     .w_fill()
@@ -1114,6 +1156,7 @@ impl State {
                                                     }
                                                     if row.secondary_clicked() {
                                                         self.selected = pos;
+                                                        self.result_focus = true;
                                                         self.action_panel = false;
                                                         if !selected_multi {
                                                             self.file_selection.clear();
@@ -1141,7 +1184,14 @@ impl State {
                                                     if let Some(kind) = menu.action {
                                                         activate = Some((hit.clone(), kind));
                                                     }
-                                                    if row.clicked() {
+                                                    if row.double_clicked() {
+                                                        self.selected = pos;
+                                                        self.file_selection.clear();
+                                                        self.file_anchor = pos;
+                                                        self.result_focus = true;
+                                                        activate =
+                                                            Some((hit.clone(), ActionKind::Open));
+                                                    } else if row.clicked() {
                                                         if ui.input().shift {
                                                             let anchor =
                                                                 if self.file_selection.is_empty() {
@@ -1157,11 +1207,8 @@ impl State {
                                                             self.file_selection.clear();
                                                             self.file_anchor = pos;
                                                             self.selected = pos;
-                                                            activate = Some((
-                                                                hit.clone(),
-                                                                ActionKind::Open,
-                                                            ));
                                                         }
+                                                        self.result_focus = true;
                                                     }
                                                 },
                                             );
@@ -1177,6 +1224,14 @@ impl State {
                                         }
                                     });
                                 list_resp = Some(resp);
+                            }
+                            if self.inline_preview.is_open() {
+                                super::preview::render_inline_preview(
+                                    ui,
+                                    &self.inline_preview,
+                                    &tokens,
+                                    super::preview::INLINE_PREVIEW_W,
+                                );
                             }
                         });
                     if let Some(list_resp) = list_resp {
@@ -1226,121 +1281,160 @@ impl State {
                         });
                 } else {
                     let selected_near_end = n > 0 && has_more && self.selected + 6 >= n;
-                    let (list_resp, _) = ui
-                        .column()
-                        .w_fill()
-                        .h_fill()
-                        .px(6)
-                        .py(6)
-                        .children_with_response(|ui| {
-                            ui.list(rows.len())
-                                .estimated_row_height(48.0)
-                                .h_fill()
-                                .show(|ui, row_idx| match &rows[row_idx] {
-                                    ResultRow::Header(title) => {
-                                        ui.text(title.as_str())
-                                            .text_size(font_px(9.0))
-                                            .text_color(muted)
-                                            .my(3.0);
-                                    }
-                                    ResultRow::Hit(pos) => {
-                                        let pos = *pos;
-                                        let hit = &hits[pos];
-                                        let active = self.selected == pos;
-                                        let clip = match &hit.target {
-                                            launcher::Target::Clip(hash) => self.clip_thumb(*hash),
-                                            _ => None,
-                                        };
-                                        let thumb = hit.icon.as_ref().or(clip.as_ref());
-                                        let selected_multi = hit_file_path(hit)
-                                            .is_some_and(|path| self.file_selection.contains(path));
-                                        ui.column().w_fill().pb(OPTION_ROW_GAP).children(|ui| {
-                                            let row = hit_row(
-                                                ui,
-                                                hit,
-                                                active,
-                                                selected_multi,
-                                                &tokens,
-                                                thumb,
-                                            );
-                                            if let Some(path) = hit_file_path(hit) {
-                                                let paths: Vec<std::path::PathBuf> =
-                                                    if selected_multi
-                                                        && !self.file_selection.is_empty()
-                                                    {
-                                                        self.file_selection
-                                                            .iter()
-                                                            .cloned()
-                                                            .collect()
-                                                    } else {
-                                                        vec![path.clone()]
-                                                    };
-                                                let _ = ui.drag_out(&row, || DragOut::files(paths));
-                                            }
-                                            if row.secondary_clicked() {
-                                                self.selected = pos;
-                                                self.action_panel = false;
-                                                if parsed.mode == search::Mode::Files
-                                                    && !selected_multi
-                                                {
-                                                    self.file_selection.clear();
-                                                    self.file_anchor = pos;
-                                                }
-                                            }
-                                            let multi_count = if parsed.mode == search::Mode::Files
-                                                && selected_multi
-                                                && self.file_selection.len() > 1
-                                            {
-                                                self.file_selection.len()
-                                            } else {
-                                                0
-                                            };
-                                            let actions = self.actions_for_hit(hit);
-                                            let menu =
-                                                hit_context_menu(ui, &row, &actions, multi_count);
-                                            menu_open_now |= menu.open;
-                                            if menu.copy_multi_files {
-                                                copy_multi = true;
-                                            }
-                                            if let Some(kind) = menu.action {
-                                                activate = Some((hit.clone(), kind));
-                                            }
-                                            if row.clicked() {
-                                                if parsed.mode == search::Mode::Files
-                                                    && ui.input().shift
-                                                {
-                                                    let anchor = if self.file_selection.is_empty() {
-                                                        self.selected
-                                                    } else {
-                                                        self.file_anchor
-                                                    };
-                                                    self.select_file_range(&hits, anchor, pos);
-                                                    self.selected = pos;
-                                                } else {
-                                                    self.file_selection.clear();
-                                                    self.file_anchor = pos;
-                                                    self.selected = pos;
-                                                    activate =
-                                                        Some((hit.clone(), ActionKind::Open));
-                                                }
-                                            }
-                                        });
-                                    }
-                                    ResultRow::Footer(text) => {
-                                        ui.row().w_fill().justify_center().py(8).children(|ui| {
-                                            ui.text(text.as_str())
+                    let mut list_resp = None;
+                    ui.row().w_fill().h_fill().gap(8).children(|ui| {
+                        let (resp, _) = ui
+                            .column()
+                            .w_fill()
+                            .h_fill()
+                            .px(6)
+                            .py(6)
+                            .children_with_response(|ui| {
+                                ui.list(rows.len())
+                                    .estimated_row_height(48.0)
+                                    .h_fill()
+                                    .show(|ui, row_idx| match &rows[row_idx] {
+                                        ResultRow::Header(title) => {
+                                            ui.text(title.as_str())
                                                 .text_size(font_px(9.0))
-                                                .text_color(muted);
-                                        });
-                                    }
-                                })
-                        });
-                    if std::mem::take(&mut self.reset_list_scroll[1]) {
-                        ui.set_scroll_offset(&list_resp, 0.0);
-                    } else if std::mem::take(&mut self.scroll_selected_into_view[1]) {
-                        ui.scroll_to_row(&list_resp, row_index_of_hit(&rows, self.selected));
+                                                .text_color(muted)
+                                                .my(3.0);
+                                        }
+                                        ResultRow::Hit(pos) => {
+                                            let pos = *pos;
+                                            let hit = &hits[pos];
+                                            let active = self.selected == pos;
+                                            let clip = match &hit.target {
+                                                launcher::Target::Clip(hash) => {
+                                                    self.clip_thumb(*hash)
+                                                }
+                                                _ => None,
+                                            };
+                                            let thumb = hit.icon.as_ref().or(clip.as_ref());
+                                            let selected_multi =
+                                                hit_file_path(hit).is_some_and(|path| {
+                                                    self.file_selection.contains(path)
+                                                });
+                                            ui.column().w_fill().pb(OPTION_ROW_GAP).children(
+                                                |ui| {
+                                                    let row = hit_row(
+                                                        ui,
+                                                        hit,
+                                                        active,
+                                                        selected_multi,
+                                                        &tokens,
+                                                        thumb,
+                                                    );
+                                                    if let Some(path) = hit_file_path(hit) {
+                                                        let paths: Vec<std::path::PathBuf> =
+                                                            if selected_multi
+                                                                && !self.file_selection.is_empty()
+                                                            {
+                                                                self.file_selection
+                                                                    .iter()
+                                                                    .cloned()
+                                                                    .collect()
+                                                            } else {
+                                                                vec![path.clone()]
+                                                            };
+                                                        let _ = ui.drag_out(&row, || {
+                                                            DragOut::files(paths)
+                                                        });
+                                                    }
+                                                    if row.secondary_clicked() {
+                                                        self.selected = pos;
+                                                        self.result_focus = true;
+                                                        self.action_panel = false;
+                                                        if parsed.mode == search::Mode::Files
+                                                            && !selected_multi
+                                                        {
+                                                            self.file_selection.clear();
+                                                            self.file_anchor = pos;
+                                                        }
+                                                    }
+                                                    let multi_count = if parsed.mode
+                                                        == search::Mode::Files
+                                                        && selected_multi
+                                                        && self.file_selection.len() > 1
+                                                    {
+                                                        self.file_selection.len()
+                                                    } else {
+                                                        0
+                                                    };
+                                                    let actions = self.actions_for_hit(hit);
+                                                    let menu = hit_context_menu(
+                                                        ui,
+                                                        &row,
+                                                        &actions,
+                                                        multi_count,
+                                                    );
+                                                    menu_open_now |= menu.open;
+                                                    if menu.copy_multi_files {
+                                                        copy_multi = true;
+                                                    }
+                                                    if let Some(kind) = menu.action {
+                                                        activate = Some((hit.clone(), kind));
+                                                    }
+                                                    if row.double_clicked() {
+                                                        self.selected = pos;
+                                                        self.file_selection.clear();
+                                                        self.file_anchor = pos;
+                                                        self.result_focus = true;
+                                                        activate =
+                                                            Some((hit.clone(), ActionKind::Open));
+                                                    } else if row.clicked() {
+                                                        if parsed.mode == search::Mode::Files
+                                                            && ui.input().shift
+                                                        {
+                                                            let anchor =
+                                                                if self.file_selection.is_empty() {
+                                                                    self.selected
+                                                                } else {
+                                                                    self.file_anchor
+                                                                };
+                                                            self.select_file_range(
+                                                                &hits, anchor, pos,
+                                                            );
+                                                            self.selected = pos;
+                                                        } else {
+                                                            self.file_selection.clear();
+                                                            self.file_anchor = pos;
+                                                            self.selected = pos;
+                                                        }
+                                                        self.result_focus = true;
+                                                    }
+                                                },
+                                            );
+                                        }
+                                        ResultRow::Footer(text) => {
+                                            ui.row().w_fill().justify_center().py(8).children(
+                                                |ui| {
+                                                    ui.text(text.as_str())
+                                                        .text_size(font_px(9.0))
+                                                        .text_color(muted);
+                                                },
+                                            );
+                                        }
+                                    })
+                            });
+                        list_resp = Some(resp);
+                        if self.inline_preview.is_open() {
+                            super::preview::render_inline_preview(
+                                ui,
+                                &self.inline_preview,
+                                &tokens,
+                                super::preview::INLINE_PREVIEW_W,
+                            );
+                        }
+                    });
+                    if let Some(list_resp) = list_resp {
+                        if std::mem::take(&mut self.reset_list_scroll[1]) {
+                            ui.set_scroll_offset(&list_resp, 0.0);
+                        } else if std::mem::take(&mut self.scroll_selected_into_view[1]) {
+                            ui.scroll_to_row(&list_resp, row_index_of_hit(&rows, self.selected));
+                        }
+                        self.maybe_load_more_files(1, ui, &list_resp, selected_near_end);
                     }
-                    self.maybe_load_more_files(1, ui, &list_resp, selected_near_end);
                 }
 
                 ui.separator();
@@ -1383,11 +1477,23 @@ impl State {
                             if parsed.mode == search::Mode::Files {
                                 hint(ui, "类型", "Tab", &tokens);
                                 hint(ui, "动作", "Ctrl →", &tokens);
-                                hint(ui, "预览", "Ctrl Shift Y", &tokens);
+                                hint(
+                                    ui,
+                                    "预览",
+                                    if self.result_focus || self.inline_preview.is_open() {
+                                        "Space"
+                                    } else {
+                                        "Ctrl Shift Y"
+                                    },
+                                    &tokens,
+                                );
                             } else {
                                 hint(ui, "动作", "Tab", &tokens);
+                                if self.result_focus || self.inline_preview.is_open() {
+                                    hint(ui, "预览", "Space", &tokens);
+                                }
                             }
-                            hint(ui, "打开", "Enter", &tokens);
+                            hint(ui, "打开", "Enter / 双击", &tokens);
                             hint(ui, "关闭", "Esc", &tokens);
                         });
                     });
@@ -1457,6 +1563,7 @@ impl State {
                 Some(text) => {
                     self.query = text;
                     self.selected = 0;
+                    self.reset_search_preview();
                     ui.request_repaint();
                 }
                 None => {

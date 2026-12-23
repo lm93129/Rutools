@@ -55,7 +55,6 @@ const PALETTE_COMPACT_H: f32 = 64.0;
 const PALETTE_EXPANDED_H: f32 = 456.0;
 /// 悬浮条在显示器可用区域里的落点：按展开高度算顶部位置，输入展开时不跳动。
 const PALETTE_TOP: f32 = 0.40;
-const PREVIEW_SIZE: (u32, u32) = (820, 560);
 
 /// 文件类型筛选的显示顺序；下标 0 是「全部」，1.. 对应 FileKind::ALL。
 const FILE_FILTER_LABELS: [&str; 8] = [
@@ -95,24 +94,6 @@ fn palette_options(height: f32) -> Options {
     theme::ui_font(
         Options::new("rutools 悬浮条")
             .size(PALETTE_W as u32, height as u32)
-            .decorations(false)
-            .transparent(true)
-            .always_on_top(true)
-            .skip_taskbar(true)
-            .resizable(false)
-            .visible(true),
-    )
-}
-
-fn preview_window() -> Window {
-    Window::named("file-preview")
-}
-
-fn preview_options(position: (f32, f32)) -> Options {
-    theme::ui_font(
-        Options::new("rutools 文件预览")
-            .size(PREVIEW_SIZE.0, PREVIEW_SIZE.1)
-            .position(position.0, position.1)
             .decorations(false)
             .transparent(true)
             .always_on_top(true)
@@ -483,16 +464,10 @@ struct State {
     file_kind: usize,
     /// 文件模式下的排序方式。
     file_sort: finder::FileSort,
-    /// 文件预览浮窗的内容；Some 表示有可显示的结果。
-    preview: Option<preview::PreviewState>,
-    /// 后台预览解码接收通道，避免大图/磁盘读取阻塞 UI 主线程。
-    preview_rx: Option<std::sync::mpsc::Receiver<preview::PreviewState>>,
-    /// 预览浮窗打开时的屏幕位置（在 UI 线程算好，创建窗口时必须给定）。
-    preview_pos: (f32, f32),
-    /// 下一次 update 创建并聚焦预览浮窗。
-    want_preview: bool,
-    /// 下一次 update 关闭预览浮窗。
-    close_preview: bool,
+    /// 搜索结果是否已进入结果态：↑/↓ 或点击结果行后，Space 才归预览使用。
+    result_focus: bool,
+    /// 搜索结果在当前窗口内的预览会话（文本、图片、信息卡）。
+    inline_preview: preview::InlinePreview,
     /// 等待确认移入回收站的文件路径。
     recycle_ask: Option<std::path::PathBuf>,
     /// 当前可用的上下文目录（前台资源管理器或剪贴板里的文件夹）。
@@ -658,6 +633,55 @@ impl State {
             .hit_actions(hit, self.store.is_favorite(&hit.id))
     }
 
+    pub(super) fn reset_search_preview(&mut self) {
+        self.result_focus = false;
+        self.inline_preview.close();
+    }
+
+    /// 在绘制输入框之前消费 Space，避免它先被 text_input 写进查询。
+    pub(super) fn take_preview_space(&mut self, ui: &mut Ui<'_>) -> bool {
+        if !preview_space_eligible(
+            self.result_focus,
+            self.action_panel,
+            self.context_menu_open,
+            !ui.input().preedit.is_empty(),
+            ui.input().shift,
+            ui.input().command,
+            ui.shortcut_pressed(Shortcut::new(Key::Space).alt()),
+        ) {
+            return false;
+        }
+        if !ui.take_key(Key::Space) {
+            return false;
+        }
+        if self.file_selection.len() > 1 {
+            ui.toast("仅支持单选预览");
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn toggle_inline_preview(&mut self, hit: &Hit, waker: cpui::Waker) {
+        self.result_focus = true;
+        self.inline_preview.toggle_hit(hit, waker);
+    }
+
+    pub(super) fn sync_inline_preview(
+        &mut self,
+        hits: &[Hit],
+        selected: usize,
+        waker: cpui::Waker,
+    ) {
+        if !self.inline_preview.is_open() {
+            return;
+        }
+        if self.file_selection.len() > 1 {
+            self.inline_preview.close();
+            return;
+        }
+        self.inline_preview.follow_hit(hits.get(selected), waker);
+    }
+
     pub(super) fn search_in_directory(&mut self, ui: &mut Ui<'_>, dir: &std::path::Path) {
         let query = format!("~in:\"{}\" ", dir.to_string_lossy());
         if ui.window() == palette_window() {
@@ -678,6 +702,7 @@ impl State {
         self.file_selection.clear();
         self.action_panel = false;
         self.context_menu_open = false;
+        self.reset_search_preview();
         ui.request_repaint();
     }
 
@@ -685,6 +710,7 @@ impl State {
         let prev = self.view;
         self.view = next;
         self.sidebar.on_view_change(prev, next);
+        self.reset_search_preview();
     }
 
     fn toggle_sidebar(&mut self) {
@@ -698,6 +724,7 @@ impl State {
     /// 呼出主工作台：同时关闭悬浮条，确保屏幕上只保留一个窗口。
     /// 从隐藏恢复时标记重新居中，已经可见的窗口不动，免得把用户自己拖到的位置拽回来。
     fn show_main(&mut self, app: &mut AppControl<'_>) {
+        self.reset_search_preview();
         let from_palette = self.palette_visible;
         self.dismiss_palette_window(app);
         if !self.main_visible {
@@ -715,6 +742,7 @@ impl State {
 
     /// 同 [`State::show_main`]，但带上桌面交给第二次启动的激活令牌。
     fn focus_main(&mut self, app: &mut AppControl<'_>, token: Option<&str>) {
+        self.reset_search_preview();
         self.dismiss_palette_window(app);
         if !self.main_visible {
             self.main_visible = true;
@@ -732,6 +760,7 @@ impl State {
         self.action_panel = false;
         self.context_menu_open = false;
         self.hide_main = false;
+        self.reset_search_preview();
         app.hide_window(Window::MAIN);
         self.restore_focus();
     }
@@ -742,6 +771,7 @@ impl State {
         self.palette_visible = false;
         self.action_panel = false;
         self.context_menu_open = false;
+        self.reset_search_preview();
         if app.windows().contains(&palette_window()) {
             app.close_window(palette_window());
         }
@@ -749,6 +779,7 @@ impl State {
 
     /// 呼出悬浮条：隐藏主工作台，只显示单个紧凑悬浮条。
     fn show_palette(&mut self, app: &mut AppControl<'_>) {
+        self.reset_search_preview();
         if !self.palette_visible && !self.main_visible {
             self.remember_focus();
             self.refresh_context(app.waker());
@@ -781,6 +812,7 @@ impl State {
         self.palette_visible = false;
         self.action_panel = false;
         self.context_menu_open = false;
+        self.reset_search_preview();
         self.close_palette = false;
         self.palette_restore_focus = false;
         if app.windows().contains(&palette_window()) {
@@ -814,6 +846,7 @@ impl State {
 
     /// 从悬浮条切回主工作台：交给 `update` 统一关闭悬浮条并展示工作台。
     pub(super) fn enter_workbench(&mut self, ui: &mut Ui<'_>) {
+        self.reset_search_preview();
         self.want_main = true;
         self.want_palette = false;
         ui.waker().wake();
@@ -821,6 +854,7 @@ impl State {
 
     /// 收起悬浮条：关闭浮窗，并把焦点还给唤起前的窗口。
     fn hide_palette(&mut self, ui: &mut Ui<'_>) {
+        self.reset_search_preview();
         self.palette_visible = false;
         self.action_panel = false;
         self.context_menu_open = false;
@@ -831,6 +865,7 @@ impl State {
 
     /// 启动候选后收起悬浮条：焦点交给目标应用，不还原。
     fn hide_palette_after_launch(&mut self, ui: &mut Ui<'_>) {
+        self.reset_search_preview();
         self.palette_visible = false;
         self.action_panel = false;
         self.context_menu_open = false;
@@ -1545,6 +1580,25 @@ fn is_alt_space(shortcut: Shortcut) -> bool {
     shortcut == Shortcut::new(Key::Space).alt()
 }
 
+/// Space 只有在结果态、无遮挡层、无输入法组合、无修饰键时才用于预览。
+fn preview_space_eligible(
+    result_focus: bool,
+    action_panel: bool,
+    context_menu_open: bool,
+    composing: bool,
+    shift: bool,
+    command: bool,
+    alt_space: bool,
+) -> bool {
+    result_focus
+        && !action_panel
+        && !context_menu_open
+        && !composing
+        && !shift
+        && !command
+        && !alt_space
+}
+
 fn window_hwnd(ui: &Ui<'_>) -> Option<isize> {
     use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -1733,11 +1787,10 @@ impl App for State {
         if self.file_search.poll() {
             self.search_cache = None;
         }
+        self.inline_preview.poll();
         let window = ui.window();
         if window == palette_window() {
             self.palette_ui(ui);
-        } else if window == preview_window() {
-            self.preview_ui(ui);
         } else if window == plugins::media::color::loupe_window() {
             // 系统圆角：透明主窗与悬浮条自绘圆角，仅对不透明的取色浮窗走 DWM 圆角。
             round_window(ui, &mut self.rounded);
@@ -1749,12 +1802,6 @@ impl App for State {
     }
 
     fn close_requested(&mut self, window: Window) -> bool {
-        if window == preview_window() {
-            self.preview = None;
-            self.preview_rx = None;
-            self.close_preview = false;
-            return true;
-        }
         if window != Window::MAIN {
             if window == palette_window() {
                 self.palette_visible = false;
@@ -1790,6 +1837,7 @@ impl App for State {
         if self.file_search.poll() {
             self.search_cache = None;
         }
+        self.inline_preview.poll();
         if self.launcher.refresh_windows(crate::store::now_secs()) {
             self.invalidate_search_cache();
         }
@@ -1807,18 +1855,6 @@ impl App for State {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.context_rx = None;
-                }
-            }
-        }
-        if let Some(rx) = &self.preview_rx {
-            match rx.try_recv() {
-                Ok(loaded) => {
-                    self.preview = Some(loaded);
-                    self.preview_rx = None;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.preview_rx = None;
                 }
             }
         }
@@ -1855,26 +1891,6 @@ impl App for State {
             app.close_window(palette_window());
             if std::mem::take(&mut self.palette_restore_focus) {
                 self.restore_focus();
-            }
-        }
-        if std::mem::take(&mut self.want_preview) {
-            if app.windows().contains(&preview_window()) {
-                app.focus_window(preview_window());
-            } else {
-                app.open_window(preview_window(), preview_options(self.preview_pos));
-                app.focus_window(preview_window());
-            }
-        }
-        if std::mem::take(&mut self.close_preview) {
-            if app.windows().contains(&preview_window()) {
-                app.close_window(preview_window());
-            }
-            self.preview = None;
-            self.preview_rx = None;
-            if self.palette_visible {
-                app.focus_window(palette_window());
-            } else if self.main_visible {
-                app.focus_window(Window::MAIN);
             }
         }
         let loupe = plugins::media::color::loupe_window();
@@ -2113,11 +2129,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             quick_icons: std::collections::HashMap::new(),
             file_kind: 0,
             file_sort: finder::FileSort::Relevance,
-            preview: None,
-            preview_rx: None,
-            preview_pos: (100.0, 100.0),
-            want_preview: false,
-            close_preview: false,
+            result_focus: false,
+            inline_preview: preview::InlinePreview::new(),
             recycle_ask: None,
             context_dir: None,
             context_source: "",
@@ -2144,7 +2157,8 @@ mod tests {
 
     use super::{
         DesktopError, Key, NAV, OPTION_ROW_GAP, Shortcut, SidebarState, View,
-        calc_paper_plugin_index, hit_row, is_alt_space, summon_register_error,
+        calc_paper_plugin_index, hit_row, is_alt_space, preview_space_eligible,
+        summon_register_error,
     };
     use crate::search::launcher::{Group, Hit, Target};
     use crate::theme::{DEFAULT_THEME, THEMES, at};
@@ -2543,6 +2557,89 @@ mod tests {
         assert!(!is_alt_space(alt_space.ctrl()));
         assert!(!is_alt_space(alt_space.shift()));
         assert!(!is_alt_space(Shortcut::new(Key::Space)));
+    }
+
+    #[test]
+    fn preview_space_needs_result_focus_and_no_overlay_or_modifier() {
+        assert!(!preview_space_eligible(
+            false, false, false, false, false, false, false
+        ));
+        assert!(preview_space_eligible(
+            true, false, false, false, false, false, false
+        ));
+        assert!(!preview_space_eligible(
+            true, true, false, false, false, false, false
+        ));
+        assert!(!preview_space_eligible(
+            true, false, true, false, false, false, false
+        ));
+        assert!(!preview_space_eligible(
+            true, false, false, true, false, false, false
+        ));
+        assert!(!preview_space_eligible(
+            true, false, false, false, true, false, false
+        ));
+        assert!(!preview_space_eligible(
+            true, false, false, false, false, false, true
+        ));
+    }
+
+    struct PreviewSpaceHarness {
+        query: String,
+        result_focus: bool,
+        previews: usize,
+    }
+
+    impl App for PreviewSpaceHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let take_space = self.result_focus && ui.take_key(Key::Space);
+            let query_before = self.query.clone();
+            let input = ui.text_input(&mut self.query).autofocus().response();
+            if take_space {
+                self.query = query_before;
+            }
+            let query_changed = input.changed() && !take_space;
+            if query_changed {
+                self.result_focus = false;
+            }
+            if take_space && !query_changed {
+                self.previews += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn space_is_typed_only_in_input_mode_and_consumed_space_can_be_removed_before_preview() {
+        let tokens = at(DEFAULT_THEME).tokens;
+        let mut target = Offscreen::new(420.0, 160.0, 1.0).unwrap();
+        let mut ctx = Context::new(tokens.cpui());
+        let t0 = Instant::now();
+
+        let mut input_mode = PreviewSpaceHarness {
+            query: "abc".to_string(),
+            result_focus: false,
+            previews: 0,
+        };
+        ctx.input.time = Some(t0);
+        let _ = ctx.frame(&mut target, &mut input_mode);
+        ctx.input.push_shortcut(Shortcut::new(Key::Space));
+        ctx.input.time = Some(t0 + Duration::from_millis(16));
+        let _ = ctx.frame(&mut target, &mut input_mode);
+        assert_eq!(input_mode.query, "abc ");
+        assert_eq!(input_mode.previews, 0);
+
+        let mut result_mode = PreviewSpaceHarness {
+            query: "abc".to_string(),
+            result_focus: true,
+            previews: 0,
+        };
+        ctx.input.time = Some(t0 + Duration::from_millis(32));
+        let _ = ctx.frame(&mut target, &mut result_mode);
+        ctx.input.push_shortcut(Shortcut::new(Key::Space));
+        ctx.input.time = Some(t0 + Duration::from_millis(48));
+        let _ = ctx.frame(&mut target, &mut result_mode);
+        assert_eq!(result_mode.query, "abc");
+        assert_eq!(result_mode.previews, 1);
     }
 
     #[test]

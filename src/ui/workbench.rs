@@ -20,6 +20,8 @@ struct TopbarOutcome {
     toggle_sidebar: bool,
     open_palette: bool,
     toggle_maximize: bool,
+    query_changed: bool,
+    search_clicked: bool,
 }
 
 /// 工作台顶栏：未最大化时空白区可拖动；双击顶栏空白/品牌标区走无边框工作区模拟最大化，
@@ -35,52 +37,63 @@ fn workbench_topbar_ui(
     let text = tokens.text;
     let muted = tokens.muted;
     let accent = tokens.accent;
-    let ((child_pressed, submitted, toggle_sidebar, open_palette, toggle_maximize), topbar_resp) =
-        ui.row()
-            .w_fill()
-            .items_center()
-            .gap(10)
-            .px(14)
-            .py(9)
-            .children_with_response(|ui| {
-                brand_logo(ui, 22.0);
-                ui.text("RUTOOLS")
-                    .text_size(font_px(15.0))
-                    .font_bold()
-                    .letter_spacing(tokens.title_tracking())
-                    .text_color(text);
-                let sidebar_resp = sidebar_toggle(ui, tokens, sidebar_open);
-                let search = ui
-                    .text_input(search_text)
-                    .placeholder(
-                        "搜索文件、书签、应用与插件 · > @ # ~文件 ?内容 = · 本地搜索 / find",
-                    )
-                    .w_fill()
-                    .response();
-                if let Some(shortcut) = focus_search
-                    && ui.shortcut_pressed(shortcut)
-                {
-                    ui.focus(&search);
-                }
-                let (_, chip) = tokens
-                    .card(ui.row().items_center().gap(4).px(10).py(5), 12.0)
-                    .children_with_response(|ui| {
-                        ui.text("▭").text_size(font_px(10.0)).text_color(accent);
-                        ui.text("悬浮条").text_size(font_px(11.0)).text_color(muted);
-                    });
-                let controls = window_controls(ui, tokens, maximized);
-                let child_pressed = sidebar_resp.pressed()
-                    || search.pressed()
-                    || chip.pressed()
-                    || controls.pressed;
-                (
-                    child_pressed,
-                    search.submitted(),
-                    sidebar_resp.clicked(),
-                    chip.clicked(),
-                    controls.toggle_maximize,
-                )
-            });
+    let (
+        (
+            child_pressed,
+            submitted,
+            toggle_sidebar,
+            open_palette,
+            toggle_maximize,
+            query_changed,
+            search_clicked,
+        ),
+        topbar_resp,
+    ) = ui
+        .row()
+        .w_fill()
+        .items_center()
+        .gap(10)
+        .px(14)
+        .py(9)
+        .children_with_response(|ui| {
+            brand_logo(ui, 22.0);
+            ui.text("RUTOOLS")
+                .text_size(font_px(15.0))
+                .font_bold()
+                .letter_spacing(tokens.title_tracking())
+                .text_color(text);
+            let sidebar_resp = sidebar_toggle(ui, tokens, sidebar_open);
+            let search = ui
+                .text_input(search_text)
+                .placeholder("搜索文件、书签、应用与插件 · > @ # ~文件 ?内容 = · 本地搜索 / find")
+                .w_fill()
+                .response();
+            let query_changed = search.changed();
+            let search_clicked = search.clicked();
+            if let Some(shortcut) = focus_search
+                && ui.shortcut_pressed(shortcut)
+            {
+                ui.focus(&search);
+            }
+            let (_, chip) = tokens
+                .card(ui.row().items_center().gap(4).px(10).py(5), 12.0)
+                .children_with_response(|ui| {
+                    ui.text("▭").text_size(font_px(10.0)).text_color(accent);
+                    ui.text("悬浮条").text_size(font_px(11.0)).text_color(muted);
+                });
+            let controls = window_controls(ui, tokens, maximized);
+            let child_pressed =
+                sidebar_resp.pressed() || search.pressed() || chip.pressed() || controls.pressed;
+            (
+                child_pressed,
+                search.submitted(),
+                sidebar_resp.clicked(),
+                chip.clicked(),
+                controls.toggle_maximize,
+                query_changed,
+                search_clicked,
+            )
+        });
     if !maximized && topbar_resp.pressed() && !child_pressed {
         ui.drag_window();
     }
@@ -89,6 +102,8 @@ fn workbench_topbar_ui(
         toggle_sidebar,
         open_palette,
         toggle_maximize: toggle_maximize || topbar_resp.double_clicked(),
+        query_changed,
+        search_clicked,
     }
 }
 
@@ -333,12 +348,15 @@ impl State {
             && !page_blocks_escape
             && ui.take_key(Key::Escape)
         {
-            if !self.dropped.is_empty() {
+            if self.inline_preview.is_open() {
+                self.inline_preview.close();
+            } else if !self.dropped.is_empty() {
                 self.dropped.clear();
             } else if self.action_panel {
                 self.action_panel = false;
             } else if !self.search.is_empty() {
                 self.search.clear();
+                self.reset_search_preview();
             } else if self.view != View::Home {
                 self.set_view(View::Home);
             } else {
@@ -346,6 +364,12 @@ impl State {
             }
             ui.request_repaint();
         }
+        let preview_space =
+            if !self.search.trim().is_empty() || matches!(self.view, View::FileSearch) {
+                self.take_preview_space(ui)
+            } else {
+                false
+            };
         let tokens = self.tokens();
         let muted = tokens.muted;
         let accent = tokens.accent;
@@ -356,14 +380,18 @@ impl State {
             .on_search_change(!self.search.trim().is_empty(), self.view);
         window_shell(ui, &tokens, maximized).children(|ui| {
             // ── 顶栏：贴合窗口边缘，未最大化时空白区可拖动，双击走安全模拟最大化 ──
+            let mut search_view = self.search.clone();
             let topbar = workbench_topbar_ui(
                 ui,
-                &mut self.search,
+                &mut search_view,
                 self.sidebar.open,
                 maximized,
                 focus_search,
                 &tokens,
             );
+            if !preview_space {
+                self.search = search_view;
+            }
             let prev_sidebar_open = self.sidebar.open;
             self.sidebar
                 .on_search_change(!self.search.trim().is_empty(), self.view);
@@ -380,7 +408,12 @@ impl State {
             if topbar.toggle_maximize {
                 toggle_max = true;
             }
-            let submitted = topbar.submitted;
+            let topbar_query_changed = topbar.query_changed && !preview_space;
+            let topbar_search_clicked = topbar.search_clicked && !preview_space;
+            if topbar_query_changed || topbar_search_clicked {
+                self.reset_search_preview();
+            }
+            let submitted = topbar.submitted && !preview_space;
             ui.separator();
 
             // ── 主体：侧栏 + 正文，细分隔线衔接 ──
@@ -401,7 +434,7 @@ impl State {
                         .gap(8)
                         .children(|ui| {
                             if !self.search.trim().is_empty() {
-                                self.search_ui(ui, submitted, &tokens);
+                                self.search_ui(ui, submitted, &tokens, preview_space);
                             } else {
                                 if !matches!(self.view, View::FileSearch) {
                                     self.context_menu_open = false;
@@ -411,7 +444,9 @@ impl State {
                                     View::QuickLaunch => self.quick_launch_ui(ui, &tokens),
                                     View::Category(cat) => self.category_ui(ui, cat, &tokens),
                                     View::Plugin(i) => self.plugin_ui(ui, i, &tokens),
-                                    View::FileSearch => self.file_search_view(ui, &tokens),
+                                    View::FileSearch => {
+                                        self.file_search_view(ui, &tokens, preview_space)
+                                    }
                                     View::Settings => settings::ui(self, ui, &tokens),
                                     View::About => about::ui(ui, &tokens),
                                 }
@@ -457,15 +492,19 @@ impl State {
                         .w_fill()
                         .truncate();
                     ui.row().items_center().gap(10).children(|ui| {
-                        hint(ui, "打开", "Enter", &tokens);
-                        if !self.search.trim().is_empty()
-                            && search::parse(&self.search).mode == search::Mode::Files
-                        {
+                        hint(ui, "打开", "Enter / 双击", &tokens);
+                        let file_mode = !self.search.trim().is_empty()
+                            && search::parse(&self.search).mode == search::Mode::Files;
+                        if file_mode {
                             hint(ui, "类型", "Tab", &tokens);
                             hint(ui, "动作", "Ctrl →", &tokens);
-                            hint(ui, "预览", "Ctrl Shift Y", &tokens);
                         } else {
                             hint(ui, "动作", "Tab", &tokens);
+                        }
+                        if self.result_focus || self.inline_preview.is_open() {
+                            hint(ui, "预览", "Space", &tokens);
+                        } else if file_mode {
+                            hint(ui, "预览", "Ctrl Shift Y", &tokens);
                         }
                         hint(ui, "关闭", "Esc", &tokens);
                         hint(ui, "热键", "Ctrl Shift Space", &tokens);
@@ -996,7 +1035,13 @@ impl State {
         });
     }
 
-    pub(super) fn search_ui(&mut self, ui: &mut Ui<'_>, submitted: bool, t: &Tokens) {
+    pub(super) fn search_ui(
+        &mut self,
+        ui: &mut Ui<'_>,
+        submitted: bool,
+        t: &Tokens,
+        preview_space: bool,
+    ) {
         let raw = self.search.clone();
         let parsed = search::parse(&raw);
         let composing = !ui.input().preedit.is_empty();
@@ -1068,6 +1113,7 @@ impl State {
         } else {
             let extend = parsed.mode == search::Mode::Files && ui.input().shift;
             if ui.take_key(Key::Down) && n > 0 {
+                self.result_focus = true;
                 let before = self.selected;
                 self.selected = if extend || has_more {
                     (before + 1).min(n - 1)
@@ -1091,6 +1137,7 @@ impl State {
                 }
             }
             if ui.take_key(Key::Up) && n > 0 {
+                self.result_focus = true;
                 let before = self.selected;
                 self.selected = if extend {
                     before.saturating_sub(1)
@@ -1150,14 +1197,10 @@ impl State {
             && n > 0
             && let Some(shortcut) = Shortcut::parse("ctrl-shift-y")
             && ui.shortcut_pressed(shortcut)
+            && let Some(hit) = hits.get(self.selected)
         {
-            let path = hits.get(self.selected).and_then(|hit| match &hit.target {
-                launcher::Target::File { path, .. } => Some(path.clone()),
-                _ => None,
-            });
-            if let Some(path) = path {
-                self.open_file_preview(ui, &path);
-            }
+            self.toggle_inline_preview(hit, ui.waker().clone());
+            ui.request_repaint();
         }
         let copy_files_shortcut = Shortcut::parse("ctrl-shift-c")
             .is_some_and(|s| ui.shortcut_pressed(s))
@@ -1170,6 +1213,14 @@ impl State {
         {
             self.copy_file_selection(ui);
         }
+        if preview_space && self.result_focus && !self.action_panel && !self.context_menu_open {
+            if let Some(hit) = hits.get(self.selected) {
+                self.inline_preview.toggle_hit(hit, ui.waker().clone());
+            } else {
+                ui.toast("没有可预览的结果");
+            }
+        }
+        self.sync_inline_preview(&hits, self.selected, ui.waker().clone());
         let content_pending =
             parsed.mode == search::Mode::Content && self.launcher.content_pending(&parsed.text);
         if content_pending {
@@ -1313,6 +1364,7 @@ impl State {
                                     }
                                     if resp.secondary_clicked() {
                                         state.selected = index;
+                                        state.result_focus = true;
                                         state.action_panel = false;
                                         if is_files_mode && !selected_multi {
                                             state.file_selection.clear();
@@ -1336,7 +1388,13 @@ impl State {
                                     if let Some(kind) = menu.action {
                                         *activate = Some((hit.clone(), kind));
                                     }
-                                    if resp.clicked() {
+                                    if resp.double_clicked() {
+                                        state.selected = index;
+                                        state.file_selection.clear();
+                                        state.file_anchor = index;
+                                        state.result_focus = true;
+                                        *activate = Some((hit.clone(), ActionKind::Open));
+                                    } else if resp.clicked() {
                                         if is_files_mode && ui.input().shift {
                                             let anchor = if state.file_selection.is_empty() {
                                                 state.selected
@@ -1349,8 +1407,8 @@ impl State {
                                             state.file_selection.clear();
                                             state.file_anchor = index;
                                             state.selected = index;
-                                            *activate = Some((hit.clone(), ActionKind::Open));
                                         }
+                                        state.result_focus = true;
                                     }
                                 });
                             }
@@ -1404,12 +1462,22 @@ impl State {
                         }
                     });
                 }
+                if state.inline_preview.is_open() {
+                    super::preview::render_inline_preview(
+                        ui,
+                        &state.inline_preview,
+                        t,
+                        super::preview::INLINE_PREVIEW_W,
+                    );
+                }
             });
         };
 
         if is_files_mode {
             ui.row().w_fill().h_fill().gap(10).children(|ui| {
-                self.file_kind_sidebar_ui(ui, t, false);
+                if !self.inline_preview.is_open() {
+                    self.file_kind_sidebar_ui(ui, t, false);
+                }
                 if n == 0 {
                     render_empty(self, ui);
                 } else {

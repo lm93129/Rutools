@@ -1,38 +1,15 @@
-//! 文件大视图与轻量预览窗口：多选、筛选切换、详情面板、文本/图片预览。
+//! 文件大视图：多选、筛选切换、详情面板与同窗口内嵌预览。
 
 use cpui::{CursorIcon, DragOut, Key, Shortcut, Sizing, Ui};
 
-use super::preview;
 use super::{
-    FILE_FILTER_LABELS, OPTION_ROW_GAP, PREVIEW_SIZE, ResultRow, State, View, current_monitor,
-    file_kind_at, hit_context_menu, hit_file_path, hit_row, option_hover_bg, palette_window,
-    result_count_label, row_index_of_hit, window_shell,
+    FILE_FILTER_LABELS, OPTION_ROW_GAP, ResultRow, State, View, file_kind_at, hit_context_menu,
+    hit_file_path, hit_row, option_hover_bg, palette_window, result_count_label, row_index_of_hit,
 };
 use crate::platform;
 use crate::search::launcher;
 use crate::search::launcher::{ActionKind, Hit};
 use crate::theme::{Tokens, font_px};
-
-/// 预览浮窗顶栏：仅支持空白处拖动，不响应双击最大化以免透明分层窗触发 `SW_MAXIMIZE`。
-fn preview_header_ui(ui: &mut Ui<'_>, t: &Tokens) -> bool {
-    let ((close_pressed, close_clicked), bar_resp) = ui
-        .row()
-        .w_fill()
-        .items_center()
-        .gap(10)
-        .children_with_response(|ui| {
-            ui.text("文件预览")
-                .text_size(font_px(10.0))
-                .text_color(t.muted);
-            ui.spacer();
-            let close_btn = ui.button("关闭 Esc").ghost().small().response();
-            (close_btn.pressed(), close_btn.clicked())
-        });
-    if bar_resp.pressed() && !close_pressed {
-        ui.drag_window();
-    }
-    close_clicked
-}
 
 impl State {
     pub(super) fn cycle_file_kind(&mut self, backwards: bool) {
@@ -46,6 +23,7 @@ impl State {
         self.action_panel = false;
         self.file_selection.clear();
         self.file_anchor = 0;
+        self.reset_search_preview();
     }
 
     pub(super) fn select_file_range(&mut self, hits: &[Hit], from: usize, to: usize) {
@@ -104,7 +82,7 @@ impl State {
         ui.request_repaint();
     }
 
-    pub(super) fn file_search_view(&mut self, ui: &mut Ui<'_>, t: &Tokens) {
+    pub(super) fn file_search_view(&mut self, ui: &mut Ui<'_>, t: &Tokens, preview_space: bool) {
         let mut back = false;
         ui.row().w_fill().items_center().gap(10).children(|ui| {
             if ui.button("← 返回").ghost().small().clicked() {
@@ -117,7 +95,7 @@ impl State {
                     .letter_spacing(t.title_tracking())
                     .text_color(t.text)
                     .truncate();
-                ui.text("宽列表 + 详情 · Tab 类型 · Shift 多选 · Ctrl+Shift+C 复制文件 · Ctrl+Shift+Y 预览")
+                ui.text("宽列表 + 详情 · ↑↓ 选择 · Space 预览 · 双击打开 · Tab 类型 · Shift 多选")
                     .text_size(font_px(9.0))
                     .text_color(t.muted)
                     .truncate();
@@ -127,18 +105,26 @@ impl State {
                 .text_color(t.link)
                 .truncate();
         });
+        let mut query_view = self.file_view_query.clone();
         let input = ui
-            .text_input(&mut self.file_view_query)
+            .text_input(&mut query_view)
             .placeholder("文件名或语法：报告、*.pdf、size:>10M、modified:today、in:下载")
             .w_fill()
             .autofocus();
         let input_response = input.response();
-        if input_response.changed() {
+        if !preview_space {
+            self.file_view_query = query_view;
+        }
+        if input_response.changed() && !preview_space {
             self.file_view_selected = 0;
             self.file_anchor = 0;
             self.file_selection.clear();
+            self.reset_search_preview();
         }
-        let submitted = input_response.submitted();
+        if input_response.clicked() && !preview_space {
+            self.reset_search_preview();
+        }
+        let submitted = input_response.submitted() && !preview_space;
         if back {
             self.set_view(View::Home);
             self.file_selection.clear();
@@ -193,6 +179,7 @@ impl State {
         let extend = ui.input().shift;
         if !composing && !menu_open_before {
             if ui.take_key(Key::Down) && n > 0 {
+                self.result_focus = true;
                 let before = self.file_view_selected;
                 self.file_view_selected = if extend || has_more {
                     (before + 1).min(n - 1)
@@ -214,6 +201,7 @@ impl State {
                 }
             }
             if ui.take_key(Key::Up) && n > 0 {
+                self.result_focus = true;
                 let before = self.file_view_selected;
                 self.file_view_selected = if extend {
                     before.saturating_sub(1)
@@ -259,10 +247,19 @@ impl State {
             && n > 0
             && let Some(shortcut) = Shortcut::parse("ctrl-shift-y")
             && ui.shortcut_pressed(shortcut)
-            && let Some(path) = hits.get(self.file_view_selected).and_then(hit_file_path)
+            && let Some(hit) = hits.get(self.file_view_selected)
         {
-            self.open_file_preview(ui, path);
+            self.toggle_inline_preview(hit, ui.waker().clone());
+            ui.request_repaint();
         }
+        if preview_space && self.result_focus && !self.action_panel && !self.context_menu_open {
+            if let Some(hit) = hits.get(self.file_view_selected) {
+                self.inline_preview.toggle_hit(hit, ui.waker().clone());
+            } else {
+                ui.toast("没有可预览的结果");
+            }
+        }
+        self.sync_inline_preview(&hits, self.file_view_selected, ui.waker().clone());
 
         self.context_bar_ui(ui, t);
         ui.row().w_fill().items_center().gap(8).children(|ui| {
@@ -292,7 +289,9 @@ impl State {
 
         let selected_near_end = n > 0 && has_more && self.file_view_selected + 6 >= n;
         ui.row().w_fill().h_fill().gap(10).children(|ui| {
-            self.file_kind_sidebar_ui(ui, t, false);
+            if !self.inline_preview.is_open() {
+                self.file_kind_sidebar_ui(ui, t, false);
+            }
             if n == 0 {
                 t.card(
                     ui.column()
@@ -352,6 +351,7 @@ impl State {
                                 }
                                 if resp.secondary_clicked() {
                                     self.file_view_selected = index;
+                                    self.result_focus = true;
                                     if !selected_multi {
                                         self.file_selection.clear();
                                         self.file_anchor = index;
@@ -386,9 +386,11 @@ impl State {
                                         self.file_anchor = index;
                                         self.file_view_selected = index;
                                     }
+                                    self.result_focus = true;
                                 }
                                 if resp.double_clicked() {
                                     self.file_view_selected = index;
+                                    self.result_focus = true;
                                     activate = Some((hit.clone(), ActionKind::Open));
                                 }
                             });
@@ -409,7 +411,14 @@ impl State {
                 self.maybe_load_more_files(2, ui, &list_resp, selected_near_end);
                 let mut action_click: Option<(Hit, ActionKind)> = None;
                 let mut copy_multi = false;
-                if let Some(hit) = hits.get(self.file_view_selected) {
+                if self.inline_preview.is_open() {
+                    super::preview::render_inline_preview(
+                        ui,
+                        &self.inline_preview,
+                        t,
+                        super::preview::INLINE_PREVIEW_W,
+                    );
+                } else if let Some(hit) = hits.get(self.file_view_selected) {
                     t.panel(
                         ui.scroll()
                             .w(Sizing::Grow(0.55))
@@ -495,132 +504,6 @@ impl State {
             self.open_hit(ui, &hit, kind);
         }
     }
-
-    pub(super) fn open_file_preview(&mut self, ui: &mut Ui<'_>, path: &std::path::Path) {
-        let (w, h) = (PREVIEW_SIZE.0 as f32, PREVIEW_SIZE.1 as f32);
-        let (x, y) = current_monitor(ui)
-            .map(|monitor| {
-                let area = monitor.work_area;
-                (
-                    area.x + ((area.w - w) * 0.5).max(0.0),
-                    area.y + ((area.h - h) * 0.5).max(0.0),
-                )
-            })
-            .unwrap_or((80.0, 80.0));
-        self.preview_pos = (x.round(), y.round());
-        let title = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| path.to_string_lossy().to_string());
-        self.preview = Some(preview::PreviewState {
-            title,
-            subtitle: path.to_string_lossy().to_string(),
-            body: preview::PreviewBody::Message("正在加载预览…".to_string()),
-        });
-        let path_owned = path.to_path_buf();
-        let waker = ui.waker().clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let state = preview::load(&path_owned);
-            let _ = tx.send(state);
-            waker.wake();
-        });
-        self.preview_rx = Some(rx);
-        self.want_preview = true;
-        ui.request_repaint();
-        ui.waker().wake();
-    }
-
-    pub(super) fn preview_ui(&mut self, ui: &mut Ui<'_>) {
-        if let Some(rx) = &self.preview_rx {
-            match rx.try_recv() {
-                Ok(loaded) => {
-                    self.preview = Some(loaded);
-                    self.preview_rx = None;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    ui.request_repaint_after(std::time::Duration::from_millis(50));
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.preview_rx = None;
-                }
-            }
-        }
-        let t = self.tokens();
-        let mut close = ui.take_key(Key::Escape);
-        let preview = self.preview.as_ref();
-        window_shell(ui, &t, false).children(|ui| {
-            ui.column().w_fill().h_fill().p(14).gap(8).children(|ui| {
-                if preview_header_ui(ui, &t) {
-                    close = true;
-                }
-                match preview {
-                    Some(state) => {
-                        ui.text(state.title.as_str())
-                            .text_size(font_px(16.0))
-                            .font_weight(t.title_weight())
-                            .letter_spacing(t.title_tracking())
-                            .text_color(t.text)
-                            .truncate();
-                        ui.text(state.subtitle.as_str())
-                            .text_size(font_px(9.0))
-                            .text_color(t.muted)
-                            .truncate();
-                        ui.separator();
-                        match &state.body {
-                            preview::PreviewBody::Text { text, truncated } => {
-                                if *truncated {
-                                    ui.text("仅显示前 64 KB")
-                                        .text_size(font_px(9.0))
-                                        .text_color(t.muted);
-                                }
-                                ui.scroll().w_fill().h_fill().children(|ui| {
-                                    ui.text(text.as_str())
-                                        .text_size(font_px(10.0))
-                                        .text_color(t.text);
-                                });
-                            }
-                            preview::PreviewBody::Image {
-                                bitmap,
-                                width,
-                                height,
-                            } => {
-                                ui.text(format!("原图 {width} × {height} · 已等比缩放"))
-                                    .text_size(font_px(9.0))
-                                    .text_color(t.muted);
-                                ui.scroll().w_fill().h_fill().children(|ui| {
-                                    ui.column().w_fill().items_center().children(|ui| {
-                                        ui.image(bitmap);
-                                    });
-                                });
-                            }
-                            preview::PreviewBody::Message(message) => {
-                                ui.column()
-                                    .w_fill()
-                                    .h_fill()
-                                    .justify_center()
-                                    .items_center()
-                                    .children(|ui| {
-                                        ui.text(message.as_str())
-                                            .text_size(font_px(11.0))
-                                            .text_color(t.text);
-                                    });
-                            }
-                        }
-                    }
-                    None => {
-                        ui.text("没有可预览的内容")
-                            .text_size(font_px(11.0))
-                            .text_color(t.muted);
-                    }
-                }
-            });
-        });
-        if close {
-            self.close_preview = true;
-            ui.waker().wake();
-        }
-    }
 }
 
 #[cfg(test)]
@@ -628,75 +511,13 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
-    use cpui::{Align, App, Context, FrameOutput, Offscreen, Rect, Sizing, Ui};
+    use cpui::{Align, App, Context, Offscreen, Rect, Sizing, Ui};
 
     use super::super::palette::{render_file_kind_sidebar, render_file_sort_controls};
     use super::super::{FILE_FILTER_LABELS, OPTION_ROW_GAP, hit_row, option_hover_bg};
-    use super::preview_header_ui;
     use crate::search::finder::FileSort;
     use crate::search::launcher::{Group, Hit, Target};
     use crate::theme::{DEFAULT_THEME, at, font_px};
-
-    struct PreviewHeaderHarness;
-
-    impl App for PreviewHeaderHarness {
-        fn ui(&mut self, ui: &mut Ui<'_>) {
-            let tokens = at(DEFAULT_THEME).tokens;
-            let _ = preview_header_ui(ui, &tokens);
-        }
-    }
-
-    fn step(
-        ctx: &mut Context,
-        target: &mut Offscreen,
-        app: &mut PreviewHeaderHarness,
-        now: Instant,
-    ) -> FrameOutput {
-        ctx.input.time = Some(now);
-        ctx.frame(target, app)
-    }
-
-    #[test]
-    fn preview_header_drags_without_double_click_maximize() {
-        let tokens = at(DEFAULT_THEME).tokens;
-        let mut target = Offscreen::new(600.0, 200.0, 1.0).unwrap();
-        let mut ctx = Context::new(tokens.cpui());
-        let mut app = PreviewHeaderHarness;
-        let t0 = Instant::now();
-        let _ = step(&mut ctx, &mut target, &mut app, t0);
-
-        for dt in [50, 120] {
-            let at = t0 + Duration::from_millis(dt);
-            ctx.input.pointer = Some((40.0, 12.0));
-            ctx.input.pressed = true;
-            ctx.input.down = true;
-            let _ = step(&mut ctx, &mut target, &mut app, at);
-            ctx.input.released = true;
-            ctx.input.down = false;
-            let out = step(
-                &mut ctx,
-                &mut target,
-                &mut app,
-                at + Duration::from_millis(16),
-            );
-            assert!(!out.title_bar_double_click);
-            assert_eq!(out.window_maximized, None);
-        }
-
-        let t_drag = t0 + Duration::from_millis(400);
-        ctx.input.pointer = Some((40.0, 12.0));
-        ctx.input.pressed = true;
-        ctx.input.down = true;
-        let _ = step(&mut ctx, &mut target, &mut app, t_drag);
-        ctx.input.pointer = Some((60.0, 12.0));
-        let drag_out = step(
-            &mut ctx,
-            &mut target,
-            &mut app,
-            t_drag + Duration::from_millis(16),
-        );
-        assert!(drag_out.drag_window);
-    }
 
     fn sample_file_hits() -> Vec<Hit> {
         (0..4)
