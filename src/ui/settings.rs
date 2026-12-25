@@ -16,11 +16,12 @@ use crate::store;
 use crate::theme::{self, Tokens, font_px};
 
 /// 顶部分页；顺序与设置页一一对应。
-const TABS: [(usize, &str); 4] = [
+const TABS: [(usize, &str); 5] = [
     (0, "常规与外观"),
     (1, "快捷键"),
     (2, "隐私与权限"),
     (3, "工具与存储"),
+    (4, "更新"),
 ];
 
 pub(super) fn ui(state: &mut State, ui: &mut Ui<'_>, t: &Tokens) {
@@ -56,7 +57,8 @@ pub(super) fn ui(state: &mut State, ui: &mut Ui<'_>, t: &Tokens) {
                 0 => general_page(ui, state, t),
                 1 => shortcuts_page(ui, state, t),
                 2 => privacy_page(ui, state, t),
-                _ => storage_page(ui, state, t),
+                3 => storage_page(ui, state, t),
+                _ => update_page(ui, state, t),
             });
     });
     if tab_before != state.settings_tab {
@@ -632,8 +634,13 @@ fn privacy_page(ui: &mut Ui<'_>, state: &mut State, t: &Tokens) {
     t.card(ui.column().w_fill().px(14).py(2), t.radius)
         .children(|ui| {
             setting_row(ui, t).children(|ui| {
-                row_text(ui, t, "网络访问", "插件不发起网络请求，也不下载远程内容。");
-                ui.badge("离线").success();
+                row_text(
+                    ui,
+                    t,
+                    "网络访问",
+                    "仅在翻译插件或启用自动更新检查时按需连接网络；其余插件全程离线运行。",
+                );
+                ui.badge("按需").warning();
             });
             ui.separator();
             setting_row(ui, t).children(|ui| {
@@ -1544,6 +1551,329 @@ fn translate_settings(ui: &mut Ui<'_>, state: &mut State, t: &Tokens) {
     if draft != state.store.translate {
         state.store.set_translate_settings(draft);
     }
+}
+
+// ── 更新 ─────────────────────────────────────────────────────────────────
+
+fn update_page(ui: &mut Ui<'_>, state: &mut State, t: &Tokens) {
+    use crate::updater::state::UpdatePhase;
+    use crate::updater::{self, transport};
+
+    let status = state.updater.status();
+    let version = env!("CARGO_PKG_VERSION");
+    let build_label = if cfg!(debug_assertions) {
+        "调试构建"
+    } else if version.contains('-') {
+        "测试版"
+    } else {
+        "稳定版"
+    };
+
+    section_header(
+        ui,
+        t,
+        "版本与状态",
+        "从 GitHub Releases 获取新版本，经 Ed25519 + SHA-256 严格验签后原地替换并重启。",
+    );
+    t.card(ui.column().w_fill().p(14).gap(10), t.radius)
+        .children(|ui| {
+            ui.row()
+                .w_fill()
+                .items_center()
+                .justify_between()
+                .gap(10)
+                .children(|ui| {
+                    ui.row().items_center().gap(8).children(|ui| {
+                        ui.text(format!("rutools v{version}"))
+                            .text_size(font_px(13.0))
+                            .font_weight(t.title_weight())
+                            .text_color(t.text);
+                        ui.badge(build_label);
+                    });
+                    match status.state {
+                        UpdatePhase::Disabled => ui.badge("未启用"),
+                        UpdatePhase::Idle => ui.badge("待检查"),
+                        UpdatePhase::Checking => ui.badge("检查中…"),
+                        UpdatePhase::UpToDate => ui.badge("已是最新").success(),
+                        UpdatePhase::Downloading => ui.badge("下载中…"),
+                        UpdatePhase::Ready => ui.badge("可安装").success(),
+                        UpdatePhase::Installing => ui.badge("安装中…"),
+                        UpdatePhase::Error => ui.badge("检查失败").danger(),
+                    };
+                });
+
+            let summary = match status.state {
+                UpdatePhase::Disabled => status
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "当前构建已禁用更新检查".to_string()),
+                UpdatePhase::Idle => "尚未检查更新，可点击下方按钮立即检查。".to_string(),
+                UpdatePhase::Checking => "正在查询最新更新清单…".to_string(),
+                UpdatePhase::UpToDate => {
+                    let src = status
+                        .source
+                        .as_deref()
+                        .map(|s| format!("（来源：{s}）"))
+                        .unwrap_or_default();
+                    format!("当前 v{version} 已是最新版本{src}。")
+                }
+                UpdatePhase::Downloading => {
+                    let target = status.version.as_deref().unwrap_or("新版本");
+                    format!("正在后台下载 v{target}…")
+                }
+                UpdatePhase::Ready => {
+                    let target = status.version.as_deref().unwrap_or("新版本");
+                    let src = status
+                        .source
+                        .as_deref()
+                        .map(|s| format!(" · 来源：{s}"))
+                        .unwrap_or_default();
+                    format!("v{target} 已下载并通过 Ed25519 + SHA-256 校验{src}。")
+                }
+                UpdatePhase::Installing => "正在校验缓存并启动更新助手…".to_string(),
+                UpdatePhase::Error => status
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "更新检查失败".to_string()),
+            };
+            ui.text(summary).text_size(font_px(9.5)).text_color(
+                if status.state == UpdatePhase::Error {
+                    t.danger
+                } else {
+                    t.muted
+                },
+            );
+
+            if status.state == UpdatePhase::Downloading {
+                let ratio = match status.total {
+                    Some(total) if total > 0 => {
+                        Some((status.received as f64 / total as f64).clamp(0.0, 1.0))
+                    }
+                    _ => None,
+                };
+                let progress_text = match (status.total, ratio) {
+                    (Some(total), Some(r)) if total > 0 => format!(
+                        "{} / {} ({:.0}%)",
+                        updater::format_bytes(status.received),
+                        updater::format_bytes(total),
+                        r * 100.0
+                    ),
+                    _ => format!("已下载 {}", updater::format_bytes(status.received)),
+                };
+                ui.column().w_fill().gap(4).children(|ui| {
+                    ui.progress(ratio).w_fill();
+                    ui.text(progress_text)
+                        .text_size(font_px(9.0))
+                        .text_color(t.muted);
+                });
+            }
+
+            if let Some(checked_at) = status.checked_at {
+                ui.text(format!("上次检查：{}", format_index_time(checked_at)))
+                    .text_size(font_px(9.0))
+                    .text_color(t.muted);
+            }
+
+            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                let check_busy = matches!(
+                    status.state,
+                    UpdatePhase::Checking
+                        | UpdatePhase::Downloading
+                        | UpdatePhase::Installing
+                        | UpdatePhase::Disabled
+                );
+                if ui
+                    .button("立即检查更新")
+                    .outline()
+                    .small()
+                    .disabled(check_busy)
+                    .clicked()
+                {
+                    state.trigger_manual_update_check(false);
+                    ui.request_repaint();
+                }
+                if status.state == UpdatePhase::Ready {
+                    if ui.button("查看更新内容").outline().small().clicked() {
+                        state.update_dialog = Some(super::update_dialog::DialogMode::Available);
+                        ui.request_repaint();
+                    }
+                    if ui.button("重启并更新").primary().small().clicked() {
+                        state.request_install_update(ui);
+                    }
+                }
+                ui.spacer();
+                if ui.button("打开 Releases ↗").ghost().small().clicked()
+                    && let Err(e) = updater::open_releases_page()
+                {
+                    ui.toast(format!("打开网页失败：{e}")).key("settings-toast");
+                }
+            });
+        });
+
+    section_header(ui, t, "更新偏好", "控制后台检查频率、更新通道与升级说明。");
+    let mut draft = state.store.update.clone();
+    t.card(ui.column().w_fill().px(14).py(2), t.radius)
+        .children(|ui| {
+            setting_row(ui, t).children(|ui| {
+                row_text(
+                    ui,
+                    t,
+                    "自动检查更新",
+                    "启动 1 分钟后检查一次，此后每 24 小时检查；失败后 6 小时重试。",
+                );
+                if ui.switch(&mut draft.auto_check, "").min_h(24).changed() {
+                    ui.toast(if draft.auto_check {
+                        "已开启自动检查更新"
+                    } else {
+                        "已关闭自动检查更新"
+                    })
+                    .key("settings-toast");
+                }
+            });
+            ui.separator();
+
+            setting_row(ui, t).children(|ui| {
+                row_text(
+                    ui,
+                    t,
+                    "更新后显示更新内容",
+                    "完成更新后首次打开窗口时弹窗展示新版本变更记录。",
+                );
+                let _ = ui.switch(&mut draft.show_post_update_notes, "").min_h(24);
+            });
+            ui.separator();
+
+            let mut channel_idx = if draft.channel == store::UPDATE_CHANNEL_BETA {
+                1
+            } else {
+                0
+            };
+            setting_row(ui, t).children(|ui| {
+                row_text(
+                    ui,
+                    t,
+                    "更新通道",
+                    "稳定版仅接收正式发布；测试版同时接收预发布版本（如 0.2.0-beta.1）。",
+                );
+                if ui.segmented(&mut channel_idx).small().children(|group| {
+                    group.item(0, "稳定版");
+                    group.item(1, "测试版");
+                }) {
+                    draft.channel = if channel_idx == 1 {
+                        store::UPDATE_CHANNEL_BETA.to_string()
+                    } else {
+                        store::UPDATE_CHANNEL_STABLE.to_string()
+                    };
+                    ui.toast(if channel_idx == 1 {
+                        "已切换到测试版通道"
+                    } else {
+                        "已切换到稳定版通道"
+                    })
+                    .key("settings-toast");
+                }
+            });
+        });
+
+    section_header(
+        ui,
+        t,
+        "下载线路与加速代理",
+        "第三方加速代理可获知本机 IP 与请求文件；所有更新包均经 Ed25519 + SHA-256 严格验签。",
+    );
+    t.card(ui.column().w_fill().p(14).gap(10), t.radius)
+        .children(|ui| {
+            let mut route_idx = match draft.route.as_str() {
+                store::UPDATE_ROUTE_DIRECT => 1,
+                store::UPDATE_ROUTE_PROXY => 2,
+                _ => 0,
+            };
+            ui.row()
+                .w_fill()
+                .items_center()
+                .justify_between()
+                .gap(12)
+                .children(|ui| {
+                    row_text(
+                        ui,
+                        t,
+                        "下载线路",
+                        "自动模式依次尝试 GitHub 直连、当前加速代理与内置备用代理。",
+                    );
+                    if ui.segmented(&mut route_idx).small().children(|group| {
+                        group.item(0, "自动");
+                        group.item(1, "仅 GitHub");
+                        group.item(2, "仅代理");
+                    }) {
+                        draft.route = match route_idx {
+                            1 => store::UPDATE_ROUTE_DIRECT.to_string(),
+                            2 => store::UPDATE_ROUTE_PROXY.to_string(),
+                            _ => store::UPDATE_ROUTE_AUTO.to_string(),
+                        };
+                    }
+                });
+
+            ui.separator();
+
+            let mut proxy_input = UPDATE_PROXY_DRAFT.with(|cell| {
+                cell.borrow_mut()
+                    .get_or_insert_with(|| draft.proxy.clone())
+                    .clone()
+            });
+            ui.column().w_fill().gap(6).children(|ui| {
+                row_text(
+                    ui,
+                    t,
+                    "加速代理前缀",
+                    "须为 https:// 地址，不含查询参数或锚点；点击预设可快速填入。",
+                );
+                ui.row().w_fill().items_center().gap(6).children(|ui| {
+                    for preset in transport::PROXY_PRESETS {
+                        let label = preset.trim_start_matches("https://").trim_end_matches('/');
+                        let active = draft.proxy.eq_ignore_ascii_case(preset);
+                        let btn = if active {
+                            ui.button(label).primary().small()
+                        } else {
+                            ui.button(label).outline().small()
+                        };
+                        if btn.clicked() {
+                            draft.proxy = preset.to_string();
+                            proxy_input = preset.to_string();
+                            ui.toast(format!("已切换加速代理为 {label}"))
+                                .key("settings-toast");
+                        }
+                    }
+                });
+                ui.row().w_fill().items_center().gap(6).children(|ui| {
+                    ui.text_input(&mut proxy_input)
+                        .w_fill()
+                        .placeholder(store::DEFAULT_UPDATE_PROXY);
+                    if ui.button("保存代理").outline().small().clicked() {
+                        match transport::normalize_proxy(&proxy_input) {
+                            Ok(normalized) => {
+                                draft.proxy = normalized.clone();
+                                proxy_input = normalized;
+                                ui.toast("已保存加速代理设置").key("settings-toast");
+                            }
+                            Err(err) => {
+                                ui.toast(err).key("settings-toast");
+                            }
+                        }
+                    }
+                });
+            });
+            UPDATE_PROXY_DRAFT.with(|cell| {
+                *cell.borrow_mut() = Some(proxy_input);
+            });
+        });
+
+    if draft != state.store.update {
+        state.store.set_update_settings(draft.clone());
+        state.updater.apply_settings(draft);
+    }
+}
+
+thread_local! {
+    static UPDATE_PROXY_DRAFT: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 // ── 通用小组件 ───────────────────────────────────────────────────────────

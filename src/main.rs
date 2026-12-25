@@ -9,13 +9,23 @@ mod search;
 mod store;
 mod theme;
 mod ui;
+mod updater;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if std::env::args().any(|arg| arg == "--dump") {
+    if let Some(code) = updater::cli::run_if_requested() {
+        std::process::exit(code);
+    }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--dump") {
         return diag::dump_stats();
     }
-    if std::env::args().any(|arg| arg == "--scan") {
+    if args.iter().any(|arg| arg == "--scan") {
         return diag::scan_stats();
     }
-    ui::run()
+    updater::apply::cleanup_after_update();
+    let flags = ui::LaunchFlags {
+        updated: args.iter().any(|arg| arg == "--updated"),
+        start_hidden: args.iter().any(|arg| arg == "--start-hidden"),
+    };
+    ui::run(flags)
 }

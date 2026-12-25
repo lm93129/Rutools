@@ -1,5 +1,5 @@
-//! 搜索结果的预览弹窗：文本前 64 KiB、常见图片解码为位图，以及其他结果的信息卡。
-//! 磁盘读取和图片解码都在单一后台 worker 上完成，UI 只轮询结果。
+//! 搜索结果的预览弹窗：文本、Markdown 排版、常见图片、PDF 页面位图，以及其他结果的信息卡。
+//! 磁盘读取、Markdown 解析、图片解码与 PDF 页面渲染都在单一后台 worker 上完成，UI 只轮询结果。
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -7,8 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 
-use cpui::{Bitmap, Ui, Waker};
+use cpui::{Bitmap, Key, Place, Ui, Waker};
 
+use super::markdown_preview;
+use super::pdf_preview;
 use crate::search::finder::FileKind;
 use crate::search::launcher::{Hit, Target};
 use crate::theme::{Tokens, font_px};
@@ -21,6 +23,14 @@ pub enum PreviewBody {
     Text {
         text: String,
         truncated: bool,
+    },
+    Markdown {
+        blocks: Vec<markdown_preview::MdBlock>,
+        truncated: bool,
+    },
+    Pdf {
+        pages: Vec<pdf_preview::PdfPageImage>,
+        page_count: usize,
     },
     Image {
         bitmap: Bitmap,
@@ -133,6 +143,10 @@ pub fn load(path: &Path) -> PreviewState {
         }
     } else if is_supported_raster_image(&name) {
         load_image(path, size)
+    } else if is_markdown(&name) {
+        load_markdown(path)
+    } else if is_pdf(&name) {
+        load_pdf(path)
     } else if is_text_like(&name) {
         load_text(path)
     } else if kind == Some(FileKind::Image) {
@@ -178,6 +192,25 @@ fn is_supported_raster_image(name: &str) -> bool {
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
     matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "bmp" | "ico")
+}
+
+fn extension_lower(name: &str) -> String {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn is_markdown(name: &str) -> bool {
+    matches!(
+        extension_lower(name).as_str(),
+        "md" | "markdown" | "mdown" | "mkd" | "mkdn" | "mdx"
+    )
+}
+
+fn is_pdf(name: &str) -> bool {
+    extension_lower(name) == "pdf"
 }
 
 fn is_text_like(name: &str) -> bool {
@@ -278,28 +311,52 @@ fn trim_incomplete_utf8_tail(bytes: &mut Vec<u8>) {
     }
 }
 
-fn load_text(path: &Path) -> PreviewBody {
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) => return PreviewBody::Message(format!("读取失败：{error}")),
-    };
+fn read_text_limited(path: &Path) -> Result<(String, bool), String> {
+    let file = std::fs::File::open(path).map_err(|error| format!("读取失败：{error}"))?;
     let mut bytes = Vec::new();
-    if let Err(error) = file.take(TEXT_LIMIT + 1).read_to_end(&mut bytes) {
-        return PreviewBody::Message(format!("读取失败：{error}"));
-    }
+    file.take(TEXT_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("读取失败：{error}"))?;
     let truncated = bytes.len() as u64 > TEXT_LIMIT;
     if truncated {
         bytes.truncate(TEXT_LIMIT as usize);
         trim_incomplete_utf8_tail(&mut bytes);
     }
     if bytes.contains(&0) {
-        return PreviewBody::Message("看起来是二进制文件，无法按文本预览。".to_string());
+        return Err("看起来是二进制文件，无法按文本预览。".to_string());
     }
     let text = String::from_utf8_lossy(&bytes).into_owned();
     if text.is_empty() {
-        return PreviewBody::Message("（空文件）".to_string());
+        return Err("（空文件）".to_string());
     }
-    PreviewBody::Text { text, truncated }
+    Ok((text, truncated))
+}
+
+fn load_text(path: &Path) -> PreviewBody {
+    match read_text_limited(path) {
+        Ok((text, truncated)) => PreviewBody::Text { text, truncated },
+        Err(message) => PreviewBody::Message(message),
+    }
+}
+
+fn load_markdown(path: &Path) -> PreviewBody {
+    match read_text_limited(path) {
+        Ok((text, truncated)) => PreviewBody::Markdown {
+            blocks: markdown_preview::parse(&text),
+            truncated,
+        },
+        Err(message) => PreviewBody::Message(message),
+    }
+}
+
+fn load_pdf(path: &Path) -> PreviewBody {
+    match pdf_preview::render(path) {
+        Ok(preview) => PreviewBody::Pdf {
+            pages: preview.pages,
+            page_count: preview.page_count,
+        },
+        Err(error) => PreviewBody::Message(error.message().to_string()),
+    }
 }
 
 fn load_image(path: &Path, size_bytes: u64) -> PreviewBody {
@@ -590,133 +647,274 @@ impl InlinePreview {
     }
 }
 
-/// 预览弹窗：同一个窗口内的 CPUI 模态弹窗，居中显示，不再挤占列表宽度。
-pub const PREVIEW_DIALOG_ID: &str = "search-preview";
+/// 预览弹窗：同窗口内遮罩 + 居中面板的模态层。
+///
+/// CPUI 的 Dialog 宽度固定为 512 且没有设置入口；预览需要更宽的 Markdown / PDF
+/// 内容，所以这里用全屏 overlay 自绘面板。点击遮罩（面板之外）或 Esc 时返回 true。
+fn preview_panel_width(window_w: f32) -> f32 {
+    (window_w - 96.0)
+        .clamp(520.0, 760.0)
+        .min((window_w - 24.0).max(0.0))
+}
+
+fn preview_content_height(window_h: f32) -> f32 {
+    (window_h - 150.0).clamp(220.0, 560.0)
+}
 
 pub fn render_preview_dialog(ui: &mut Ui<'_>, preview: &InlinePreview, t: &Tokens) -> bool {
     if !preview.is_open() {
-        if ui.is_dialog_open(PREVIEW_DIALOG_ID) {
-            ui.close_dialog(PREVIEW_DIALOG_ID);
-        }
         return false;
     }
-    ui.open_dialog(PREVIEW_DIALOG_ID);
+    if ui.take_key(Key::Escape) {
+        return true;
+    }
     let title = preview
         .state()
         .map(|state| state.title.clone())
         .unwrap_or_else(|| "文件预览".to_string());
-    let (_, window_h) = ui.window_size();
-    let content_h = (window_h - 150.0).clamp(220.0, 420.0);
-    let _ = ui.dialog(PREVIEW_DIALOG_ID).title(title).children(|ui| {
-        let Some(state) = preview.state() else {
+    let (window_w, window_h) = ui.window_size();
+    let panel_w = preview_panel_width(window_w);
+    let content_h = preview_content_height(window_h);
+    let scrim = t.cpui().scrim;
+    let ((), backdrop) = ui
+        .overlay(Place::Fill)
+        .bg(scrim)
+        .children_with_response(|ui| {
             ui.column()
                 .w_fill()
-                .h(content_h)
+                .h_fill()
                 .justify_center()
                 .items_center()
                 .children(|ui| {
-                    ui.text("没有可预览的内容")
-                        .text_size(font_px(10.0))
-                        .text_color(t.muted);
-                });
-            return;
-        };
-        ui.column().w_fill().h(content_h).gap(6).children(|ui| {
-            ui.text(state.subtitle.as_str())
-                .text_size(font_px(9.0))
-                .text_color(t.muted)
-                .truncate();
-            ui.separator();
-            if preview.loading() {
-                ui.column()
-                    .w_fill()
-                    .h_fill()
-                    .justify_center()
-                    .items_center()
-                    .children(|ui| {
-                        ui.text("正在加载预览…")
-                            .text_size(font_px(10.0))
-                            .text_color(t.muted);
-                    });
-            } else {
-                match &state.body {
-                    PreviewBody::Text { text, truncated } => {
-                        if *truncated {
-                            ui.text("仅显示前 64 KiB")
-                                .text_size(font_px(9.0))
+                    let panel = ui
+                        .column()
+                        .w(panel_w)
+                        .p(22.0)
+                        .gap(10.0)
+                        .bg(t.surface)
+                        .border(1.0, t.line)
+                        .rounded(t.radius);
+                    let panel = if t.shadow_enabled {
+                        panel.shadow(t.shadow_blur, t.shadow_offset, t.shadow)
+                    } else {
+                        panel
+                    };
+                    let _ = panel.children_with_response(|ui| {
+                        ui.row().w_fill().items_center().gap(8.0).children(|ui| {
+                            ui.text(title.as_str())
+                                .w_fill()
+                                .text_size(font_px(13.0))
+                                .font_semibold()
+                                .text_color(t.text)
+                                .truncate();
+                            ui.text(preview_kind_label(preview))
+                                .text_size(font_px(8.5))
                                 .text_color(t.muted);
-                        }
-                        ui.scroll().w_fill().h_fill().children(|ui| {
-                            ui.text(text.as_str())
-                                .text_size(font_px(10.0))
-                                .text_color(t.text);
                         });
-                    }
-                    PreviewBody::Image {
-                        bitmap,
-                        width: original_width,
-                        height: original_height,
-                    } => {
-                        let (bw, bh) = bitmap.size();
-                        let max_w = 440.0;
-                        let max_h = 300.0;
-                        let scale = (max_w / bw.max(1) as f32)
-                            .min(max_h / bh.max(1) as f32)
-                            .min(1.0);
-                        ui.scroll().w_fill().h_fill().children(|ui| {
-                            ui.column().w_fill().items_center().gap(4).children(|ui| {
-                                ui.image(bitmap)
-                                    .size(
-                                        (bw as f32 * scale).max(1.0),
-                                        (bh as f32 * scale).max(1.0),
-                                    )
-                                    .alt(state.title.as_str());
-                                ui.text(format!("原图 {original_width} × {original_height}"))
-                                    .text_size(font_px(9.0))
-                                    .text_color(t.muted);
-                            });
-                        });
-                    }
-                    PreviewBody::Info { rows } => {
-                        ui.scroll().w_fill().h_fill().children(|ui| {
-                            ui.column().w_fill().gap(5).children(|ui| {
-                                for (key, value) in rows {
-                                    ui.row().w_fill().items_start().gap(6).children(|ui| {
-                                        ui.text(key.as_str())
-                                            .w(42.0)
-                                            .text_size(font_px(9.0))
-                                            .text_color(t.muted);
-                                        ui.text(value.as_str())
-                                            .w_fill()
+                        let Some(state) = preview.state() else {
+                            ui.column()
+                                .w_fill()
+                                .h(content_h)
+                                .justify_center()
+                                .items_center()
+                                .children(|ui| {
+                                    ui.text("没有可预览的内容")
+                                        .text_size(font_px(10.0))
+                                        .text_color(t.muted);
+                                });
+                            return;
+                        };
+                        ui.column().w_fill().h(content_h).gap(6).children(|ui| {
+                            ui.text(state.subtitle.as_str())
+                                .text_size(font_px(9.0))
+                                .text_color(t.muted)
+                                .truncate();
+                            ui.separator();
+                            if preview.loading() {
+                                ui.column()
+                                    .w_fill()
+                                    .h_fill()
+                                    .justify_center()
+                                    .items_center()
+                                    .children(|ui| {
+                                        ui.text("正在加载预览…")
                                             .text_size(font_px(10.0))
-                                            .text_color(t.text);
+                                            .text_color(t.muted);
                                     });
+                            } else {
+                                match &state.body {
+                                    PreviewBody::Text { text, truncated } => {
+                                        if *truncated {
+                                            ui.text("仅显示前 64 KiB")
+                                                .text_size(font_px(9.0))
+                                                .text_color(t.muted);
+                                        }
+                                        ui.scroll().w_fill().h_fill().children(|ui| {
+                                            ui.text(text.as_str())
+                                                .text_size(font_px(10.0))
+                                                .text_color(t.text);
+                                        });
+                                    }
+                                    PreviewBody::Markdown { blocks, truncated } => {
+                                        if *truncated {
+                                            ui.text("仅显示前 64 KiB（按截断部分渲染）")
+                                                .text_size(font_px(9.0))
+                                                .text_color(t.muted);
+                                        }
+                                        ui.scroll().w_fill().h_fill().children(|ui| {
+                                            if blocks.is_empty() {
+                                                ui.text("（没有可渲染的 Markdown 内容）")
+                                                    .text_size(font_px(10.0))
+                                                    .text_color(t.muted);
+                                            } else {
+                                                ui.column().w_fill().gap(8.0).children(|ui| {
+                                                    markdown_preview::render_blocks(ui, blocks, t);
+                                                });
+                                            }
+                                        });
+                                    }
+                                    PreviewBody::Pdf { pages, page_count } => {
+                                        let page_w = (panel_w - 70.0).max(220.0);
+                                        ui.column()
+                                            .w_fill()
+                                            .h_fill()
+                                            .p(10.0)
+                                            .bg(t.hover)
+                                            .border(1.0, t.line)
+                                            .rounded(t.radius_sm)
+                                            .children(|ui| {
+                                                ui.scroll().w_fill().h_fill().children(|ui| {
+                                                    ui.column()
+                                                        .w_fill()
+                                                        .gap(10.0)
+                                                        .children(|ui| {
+                                                            ui.text(format!("共 {page_count} 页"))
+                                                                .text_size(font_px(8.5))
+                                                                .text_color(t.muted);
+                                                            for page in pages {
+                                                                let (pixel_w, pixel_h) =
+                                                                    page.bitmap.size();
+                                                                let page_h = page_w
+                                                                    * pixel_h as f32
+                                                                    / pixel_w.max(1) as f32;
+                                                                ui.column()
+                                                                    .w_fill()
+                                                                    .items_center()
+                                                                    .gap(4.0)
+                                                                    .children(|ui| {
+                                                                        ui.text(format!(
+                                                                            "第 {} 页",
+                                                                            page.index + 1
+                                                                        ))
+                                                                        .text_size(font_px(8.5))
+                                                                        .text_color(t.muted);
+                                                                        ui.image(&page.bitmap)
+                                                                            .size(
+                                                                                page_w,
+                                                                                page_h.max(1.0),
+                                                                            )
+                                                                            .alt(state
+                                                                                .title
+                                                                                .as_str());
+                                                                    });
+                                                            }
+                                                            if pages.len() < *page_count {
+                                                                ui.text(format!(
+                                                                    "仅预览前 {} 页（共 {page_count} 页）",
+                                                                    pages.len()
+                                                                ))
+                                                                .text_size(font_px(9.0))
+                                                                .text_color(t.muted);
+                                                            }
+                                                        });
+                                                });
+                                            });
+                                    }
+                                    PreviewBody::Image {
+                                        bitmap,
+                                        width: original_width,
+                                        height: original_height,
+                                    } => {
+                                        let (bw, bh) = bitmap.size();
+                                        let max_w = 680.0;
+                                        let max_h = 360.0;
+                                        let scale = (max_w / bw.max(1) as f32)
+                                            .min(max_h / bh.max(1) as f32)
+                                            .min(1.0);
+                                        ui.scroll().w_fill().h_fill().children(|ui| {
+                                            ui.column().w_fill().items_center().gap(4).children(
+                                                |ui| {
+                                                    ui.image(bitmap)
+                                                        .size(
+                                                            (bw as f32 * scale).max(1.0),
+                                                            (bh as f32 * scale).max(1.0),
+                                                        )
+                                                        .alt(state.title.as_str());
+                                                    ui.text(format!(
+                                                        "原图 {original_width} × {original_height}"
+                                                    ))
+                                                    .text_size(font_px(9.0))
+                                                    .text_color(t.muted);
+                                                },
+                                            );
+                                        });
+                                    }
+                                    PreviewBody::Info { rows } => {
+                                        ui.scroll().w_fill().h_fill().children(|ui| {
+                                            ui.column().w_fill().gap(5).children(|ui| {
+                                                for (key, value) in rows {
+                                                    ui.row()
+                                                        .w_fill()
+                                                        .items_start()
+                                                        .gap(6)
+                                                        .children(|ui| {
+                                                            ui.text(key.as_str())
+                                                                .w(42.0)
+                                                                .text_size(font_px(9.0))
+                                                                .text_color(t.muted);
+                                                            ui.text(value.as_str())
+                                                                .w_fill()
+                                                                .text_size(font_px(10.0))
+                                                                .text_color(t.text);
+                                                        });
+                                                }
+                                            });
+                                        });
+                                    }
+                                    PreviewBody::Message(message) => {
+                                        ui.column()
+                                            .w_fill()
+                                            .h_fill()
+                                            .justify_center()
+                                            .items_center()
+                                            .children(|ui| {
+                                                ui.text(message.as_str())
+                                                    .text_size(font_px(10.0))
+                                                    .text_color(t.text);
+                                            });
+                                    }
                                 }
-                            });
+                            }
+                            ui.separator();
+                            ui.text("Space 关闭 · ↑↓ 切换 · Enter / 双击打开 · 点击外部关闭")
+                                .text_size(font_px(8.5))
+                                .text_color(t.muted)
+                                .truncate();
                         });
-                    }
-                    PreviewBody::Message(message) => {
-                        ui.column()
-                            .w_fill()
-                            .h_fill()
-                            .justify_center()
-                            .items_center()
-                            .children(|ui| {
-                                ui.text(message.as_str())
-                                    .text_size(font_px(10.0))
-                                    .text_color(t.text);
-                            });
-                    }
-                }
-            }
-            ui.separator();
-            ui.text("Space 关闭 · ↑↓ 切换 · Enter / 双击打开 · 点击外部关闭")
-                .text_size(font_px(8.5))
-                .text_color(t.muted)
-                .truncate();
+                    });
+                });
         });
-    });
-    ui.dialog_dismissed(PREVIEW_DIALOG_ID)
+    backdrop.clicked()
+}
+
+fn preview_kind_label(preview: &InlinePreview) -> &'static str {
+    match preview.state().map(|state| &state.body) {
+        Some(PreviewBody::Markdown { .. }) => "Markdown 预览",
+        Some(PreviewBody::Pdf { .. }) => "PDF 预览",
+        Some(PreviewBody::Text { .. }) => "文本预览",
+        Some(PreviewBody::Image { .. }) => "图片预览",
+        _ => "",
+    }
 }
 
 #[cfg(test)]
@@ -968,5 +1166,140 @@ mod tests {
         let _ = ctx.frame(&mut target, &mut app);
         assert!(app.dismissed);
         assert!(!app.preview.is_open());
+    }
+
+    #[test]
+    fn preview_dialog_click_outside_dismisses_it() {
+        let hit = Hit {
+            id: "bookmark:outside".to_string(),
+            group: Group::Bookmark,
+            glyph: "书".to_string(),
+            icon: None,
+            title: "Example".to_string(),
+            subtitle: "https://example.com".to_string(),
+            tag: None,
+            target: Target::Bookmark {
+                url: "https://example.com".to_string(),
+                title: "Example".to_string(),
+            },
+        };
+        let mut preview = InlinePreview::new();
+        preview.toggle_hit(&hit, Waker::new(|| {}));
+        let mut app = PreviewDialogHarness {
+            preview,
+            dismissed: false,
+        };
+        let mut target = Offscreen::new(760.0, 560.0, 1.0).unwrap();
+        let mut ctx = Context::new(crate::theme::at(DEFAULT_THEME).tokens.cpui());
+        ctx.input.time = Some(Instant::now());
+        let _ = ctx.frame(&mut target, &mut app);
+        ctx.input.pointer = Some((380.0, 280.0));
+        ctx.input.pressed = true;
+        let _ = ctx.frame(&mut target, &mut app);
+        ctx.input.released = true;
+        ctx.input.time = Some(Instant::now() + Duration::from_millis(16));
+        let _ = ctx.frame(&mut target, &mut app);
+        assert!(!app.dismissed, "点击面板内部不应关闭预览");
+        ctx.input.pointer = Some((4.0, 4.0));
+        ctx.input.pressed = true;
+        let _ = ctx.frame(&mut target, &mut app);
+        ctx.input.released = true;
+        ctx.input.time = Some(Instant::now() + Duration::from_millis(32));
+        let _ = ctx.frame(&mut target, &mut app);
+        assert!(app.dismissed);
+        assert!(!app.preview.is_open());
+    }
+
+    #[test]
+    fn preview_panel_is_wider_than_old_cpui_dialog() {
+        assert_eq!(preview_panel_width(900.0), 760.0);
+        assert!(preview_panel_width(760.0) > 512.0);
+        assert!(preview_panel_width(400.0) <= 400.0);
+        assert!(preview_content_height(600.0) > 420.0);
+    }
+
+    #[test]
+    fn markdown_file_preview_uses_structured_blocks() {
+        let dir = std::env::temp_dir().join(format!("rt-preview-md-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("doc.md");
+        std::fs::write(
+            &path,
+            "# 标题\n\n正文 **粗体**\n\n- 项一\n- 项二\n\n```rust\nfn main() {}\n```\n",
+        )
+        .unwrap();
+        let state = load(&path);
+        assert_eq!(state.title, "doc.md");
+        match state.body {
+            PreviewBody::Markdown { blocks, truncated } => {
+                assert!(!truncated);
+                assert!(matches!(
+                    blocks[0],
+                    markdown_preview::MdBlock::Heading { .. }
+                ));
+                assert!(
+                    blocks
+                        .iter()
+                        .any(|b| matches!(b, markdown_preview::MdBlock::List { .. }))
+                );
+                assert!(
+                    blocks
+                        .iter()
+                        .any(|b| matches!(b, markdown_preview::MdBlock::Code { .. }))
+                );
+            }
+            _ => panic!("应为 Markdown 预览"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_minimal_pdf(path: &Path) {
+        let stream = "BT /F1 18 Tf 20 100 Td (Hello PDF) Tj ET";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_string(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()),
+        ];
+        let mut pdf = String::from("%PDF-1.4\n");
+        let mut offsets = Vec::new();
+        for (index, object) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.push_str(&format!("{} 0 obj\n{}\nendobj\n", index + 1, object));
+        }
+        let xref = pdf.len();
+        pdf.push_str(&format!(
+            "xref\n0 {}\n0000000000 65535 f \n",
+            objects.len() + 1
+        ));
+        for offset in offsets {
+            pdf.push_str(&format!("{offset:010} 00000 n \n"));
+        }
+        pdf.push_str(&format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        ));
+        std::fs::write(path, pdf).unwrap();
+    }
+
+    #[test]
+    fn pdf_file_preview_renders_windows_pages() {
+        let dir = std::env::temp_dir().join(format!("rt-preview-pdf-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("hello.pdf");
+        write_minimal_pdf(&path);
+        let state = load(&path);
+        assert_eq!(state.title, "hello.pdf");
+        match state.body {
+            PreviewBody::Pdf { pages, page_count } => {
+                assert_eq!(page_count, 1);
+                assert_eq!(pages.len(), 1);
+                assert_eq!(pages[0].index, 0);
+                assert!(pages[0].bitmap.size().0 > 0);
+            }
+            _ => panic!("应为 PDF 页面预览"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

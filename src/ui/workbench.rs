@@ -6,7 +6,7 @@ use super::items::{self, Item};
 use super::{
     Capture, MAIN_TOP, NAV, OPTION_ROW_GAP, State, View, about, apply_option_row_bg, brand_logo,
     file_kind_at, footer_row, hint, hit_context_menu, hit_file_path, hit_row, item_icon,
-    place_window, settings, sidebar_toggle, window_controls, window_shell,
+    place_window, settings, sidebar_toggle, update_dialog, window_controls, window_shell,
 };
 use crate::platform;
 use crate::plugins::{PLUGINS, PluginKind};
@@ -14,6 +14,7 @@ use crate::search;
 use crate::search::launcher::{self, ActionKind, Hit};
 use crate::store;
 use crate::theme::{Tokens, font_px};
+use crate::updater::{self, state::UpdatePhase};
 
 struct TopbarOutcome {
     submitted: bool,
@@ -345,6 +346,7 @@ impl State {
             && !self.context_menu_open
             && !self.quit_ask
             && !self.clear_ask
+            && self.update_dialog.is_none()
             && !page_blocks_escape
             && ui.take_key(Key::Escape)
         {
@@ -448,7 +450,7 @@ impl State {
                                         self.file_search_view(ui, &tokens, preview_space)
                                     }
                                     View::Settings => settings::ui(self, ui, &tokens),
-                                    View::About => about::ui(ui, &tokens),
+                                    View::About => about::ui(self, ui, &tokens),
                                 }
                             }
                         });
@@ -464,6 +466,50 @@ impl State {
                 .px(14)
                 .py(7)
                 .children(|ui| {
+                    let update_status = self.updater.status();
+                    let ready_update = self.ready_update_version();
+                    if let Some(ver) = ready_update {
+                        let (_, chip) = ui
+                            .row()
+                            .items_center()
+                            .gap(4)
+                            .px(8)
+                            .py(2)
+                            .rounded(10.0)
+                            .bg(tokens.primary.alpha(0.14))
+                            .hover(|s| s.bg(tokens.primary.alpha(0.22)))
+                            .children_with_response(|ui| {
+                                ui.text(format!("↑ 更新 v{ver}"))
+                                    .text_size(font_px(10.0))
+                                    .font_weight(tokens.title_weight())
+                                    .text_color(tokens.primary);
+                            });
+                        if chip.hovered() {
+                            ui.set_cursor(CursorIcon::Pointer);
+                        }
+                        if chip.clicked() {
+                            self.update_dialog = Some(update_dialog::DialogMode::Available);
+                            ui.request_repaint();
+                        }
+                    } else if update_status.state == UpdatePhase::Downloading {
+                        let progress = match update_status.total {
+                            Some(total) if total > 0 => {
+                                format!(
+                                    "正在下载更新 {:.0}%",
+                                    (update_status.received as f32 / total as f32)
+                                        .clamp(0.0, 1.0)
+                                        * 100.0
+                                )
+                            }
+                            _ => format!(
+                                "正在下载更新 {}",
+                                updater::format_bytes(update_status.received)
+                            ),
+                        };
+                        ui.text(progress)
+                            .text_size(font_px(10.0))
+                            .text_color(accent);
+                    }
                     let status = match &self.last_launch {
                         Some(message) => message.clone(),
                         None => {
@@ -677,12 +723,17 @@ impl State {
             }
             ui.spacer();
             ui.separator();
+            let settings_hint = if self.ready_update_version().is_some() {
+                "●"
+            } else {
+                "Ctrl ,"
+            };
             if footer_row(
                 ui,
                 t,
                 "⚙",
                 "设置",
-                "Ctrl ,",
+                settings_hint,
                 matches!(self.view, View::Settings),
             ) {
                 self.set_view(View::Settings);
@@ -1619,6 +1670,41 @@ impl State {
                 }
             } else if dismissed {
                 self.recycle_ask = None;
+            }
+        }
+        if let Some(mode) = self.update_dialog.clone() {
+            let tokens = self.tokens();
+            let status = self.updater.status();
+            if let Some(action) = update_dialog::render(ui, &mode, &status, &tokens) {
+                match action {
+                    update_dialog::DialogAction::Close => {
+                        self.update_dialog = None;
+                    }
+                    update_dialog::DialogAction::Install => {
+                        self.request_install_update(ui);
+                    }
+                    update_dialog::DialogAction::DismissVersion => {
+                        if let Some(ver) = status.version.as_deref() {
+                            self.store.set_update_dismissed(ver);
+                            self.updater.apply_settings(self.store.update.clone());
+                            ui.toast(format!("不再提醒 v{ver}")).key("settings-toast");
+                        }
+                        self.update_dialog = None;
+                    }
+                    update_dialog::DialogAction::OpenReleasePage => {
+                        if let Some(ver) = status.version.as_deref()
+                            && let Err(e) = updater::open_release_page(ver)
+                        {
+                            ui.toast(format!("打开网页失败：{e}")).key("settings-toast");
+                        }
+                    }
+                    update_dialog::DialogAction::OpenAllReleases => {
+                        if let Err(e) = updater::open_releases_page() {
+                            ui.toast(format!("打开网页失败：{e}")).key("settings-toast");
+                        }
+                    }
+                }
+                ui.request_repaint();
             }
         }
     }

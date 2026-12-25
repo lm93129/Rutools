@@ -96,6 +96,58 @@ pub struct FileSettings {
     pub prefer_everything: bool,
 }
 
+/// 默认更新加速代理前缀。
+pub const DEFAULT_UPDATE_PROXY: &str = "https://gh-proxy.com/";
+pub const UPDATE_CHANNEL_STABLE: &str = "stable";
+pub const UPDATE_CHANNEL_BETA: &str = "beta";
+pub const UPDATE_ROUTE_AUTO: &str = "auto";
+pub const UPDATE_ROUTE_DIRECT: &str = "direct";
+pub const UPDATE_ROUTE_PROXY: &str = "proxy";
+
+/// 应用内更新设置：通道、线路、代理与提示偏好。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateSettings {
+    pub auto_check: bool,
+    pub show_post_update_notes: bool,
+    /// `stable` 或 `beta`。
+    pub channel: String,
+    /// `auto`、`direct` 或 `proxy`。
+    pub route: String,
+    /// 加在 GitHub Release URL 前的 https 前缀。
+    pub proxy: String,
+    /// 用户选择「此版本不再提醒」的版本号。
+    pub dismissed_version: String,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self {
+            auto_check: true,
+            show_post_update_notes: true,
+            channel: UPDATE_CHANNEL_STABLE.to_string(),
+            route: UPDATE_ROUTE_AUTO.to_string(),
+            proxy: DEFAULT_UPDATE_PROXY.to_string(),
+            dismissed_version: String::new(),
+        }
+    }
+}
+
+fn normalize_update_channel(raw: &str) -> String {
+    if raw.eq_ignore_ascii_case(UPDATE_CHANNEL_BETA) {
+        UPDATE_CHANNEL_BETA.to_string()
+    } else {
+        UPDATE_CHANNEL_STABLE.to_string()
+    }
+}
+
+fn normalize_update_route(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        UPDATE_ROUTE_DIRECT => UPDATE_ROUTE_DIRECT.to_string(),
+        UPDATE_ROUTE_PROXY => UPDATE_ROUTE_PROXY.to_string(),
+        _ => UPDATE_ROUTE_AUTO.to_string(),
+    }
+}
+
 /// 翻译插件设置：优先级覆盖、禁用源、首次提示确认与可选端点/模型。
 /// API key 不存这里（由 DPAPI 加密存入独立 `.bin` 文件）。
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -199,6 +251,8 @@ pub struct Store {
     pub content_search: bool,
     /// 翻译源优先级、启用状态、首次提示与自定义 DeepL 端点。
     pub translate: TranslateSettings,
+    /// 应用内更新偏好与线路设置。
+    pub update: UpdateSettings,
     /// 用户拖入或添加的快捷启动条目。
     pub quick_launch: Vec<QuickLaunchEntry>,
     path: Option<PathBuf>,
@@ -227,6 +281,7 @@ impl Store {
             file: FileSettings::default(),
             content_search: false,
             translate: TranslateSettings::default(),
+            update: UpdateSettings::default(),
             quick_launch: Vec::new(),
             path: None,
         }
@@ -290,6 +345,8 @@ impl Store {
                         Some("file_everything") => store.file.prefer_everything = on,
                         Some("file_appdata") => {}
                         Some("content_search") => store.content_search = on,
+                        Some("update_auto") => store.update.auto_check = on,
+                        Some("update_post_notes") => store.update.show_post_update_notes = on,
                         _ => {}
                     }
                 }
@@ -354,6 +411,26 @@ impl Store {
                     if let Some(model) = fields.next().map(str::trim).filter(|s| !s.is_empty()) {
                         store.translate.openai_model = model.to_string();
                     }
+                }
+                Some("update_channel") => {
+                    if let Some(channel) = fields.next() {
+                        store.update.channel = normalize_update_channel(channel.trim());
+                    }
+                }
+                Some("update_route") => {
+                    if let Some(route) = fields.next() {
+                        store.update.route = normalize_update_route(route);
+                    }
+                }
+                Some("update_proxy") => {
+                    let proxy = fields.next().map(clean_tsv_field).unwrap_or_default();
+                    if !proxy.is_empty() {
+                        store.update.proxy = proxy;
+                    }
+                }
+                Some("update_dismissed") => {
+                    store.update.dismissed_version =
+                        fields.next().map(clean_tsv_field).unwrap_or_default();
                 }
                 Some("quick") => {
                     let raw_name = fields.next().map(clean_tsv_field).unwrap_or_default();
@@ -462,6 +539,26 @@ impl Store {
             .replace(['\t', '\r', '\n'], "");
         if !openai_model.is_empty() {
             out.push_str(&format!("tr_openai_model\t{openai_model}\n"));
+        }
+        out.push_str(&format!(
+            "pref\tupdate_auto\t{}\npref\tupdate_post_notes\t{}\n",
+            u8::from(self.update.auto_check),
+            u8::from(self.update.show_post_update_notes),
+        ));
+        let update_channel = normalize_update_channel(&self.update.channel);
+        let update_route = normalize_update_route(&self.update.route);
+        let update_proxy = clean_tsv_field(&self.update.proxy);
+        let update_proxy = if update_proxy.is_empty() {
+            DEFAULT_UPDATE_PROXY
+        } else {
+            update_proxy.as_str()
+        };
+        let update_dismissed = clean_tsv_field(&self.update.dismissed_version);
+        out.push_str(&format!(
+            "update_channel\t{update_channel}\nupdate_route\t{update_route}\nupdate_proxy\t{update_proxy}\n"
+        ));
+        if !update_dismissed.is_empty() {
+            out.push_str(&format!("update_dismissed\t{update_dismissed}\n"));
         }
         for entry in &self.quick_launch {
             let path = clean_tsv_field(&entry.path);
@@ -622,6 +719,32 @@ impl Store {
             return;
         }
         self.translate.notice_seen = seen;
+        self.save();
+    }
+
+    /// 保存应用内更新设置并立即写盘。
+    pub fn set_update_settings(&mut self, mut settings: UpdateSettings) {
+        settings.channel = normalize_update_channel(&settings.channel);
+        settings.route = normalize_update_route(&settings.route);
+        settings.proxy = clean_tsv_field(&settings.proxy);
+        if settings.proxy.is_empty() {
+            settings.proxy = DEFAULT_UPDATE_PROXY.to_string();
+        }
+        settings.dismissed_version = clean_tsv_field(&settings.dismissed_version);
+        if self.update == settings {
+            return;
+        }
+        self.update = settings;
+        self.save();
+    }
+
+    /// 记录用户选择「此版本不再提醒」的版本号。
+    pub fn set_update_dismissed(&mut self, version: &str) {
+        let cleaned = clean_tsv_field(version);
+        if self.update.dismissed_version == cleaned {
+            return;
+        }
+        self.update.dismissed_version = cleaned;
         self.save();
     }
 
@@ -1101,5 +1224,40 @@ mod tests {
         assert!(s.remove_quick_launch(&hosts_uri));
         assert!(!s.has_quick_launch(&hosts_uri));
         assert!(s.has_quick_launch(&calc_uri));
+    }
+
+    #[test]
+    fn update_settings_defaults_and_round_trip() {
+        let defaults = Store::empty();
+        assert_eq!(defaults.update, UpdateSettings::default());
+        assert!(defaults.update.auto_check);
+        assert!(defaults.update.show_post_update_notes);
+        assert_eq!(defaults.update.channel, UPDATE_CHANNEL_STABLE);
+        assert_eq!(defaults.update.route, UPDATE_ROUTE_AUTO);
+        assert_eq!(defaults.update.proxy, DEFAULT_UPDATE_PROXY);
+        assert!(defaults.update.dismissed_version.is_empty());
+
+        let parsed = Store::parse(concat!(
+            "pref\tupdate_auto\t0\n",
+            "pref\tupdate_post_notes\t0\n",
+            "update_channel\tbeta\n",
+            "update_route\tproxy\n",
+            "update_proxy\thttps://ghfast.top/\n",
+            "update_dismissed\t0.2.0-beta.1\n",
+        ));
+        assert!(!parsed.update.auto_check);
+        assert!(!parsed.update.show_post_update_notes);
+        assert_eq!(parsed.update.channel, UPDATE_CHANNEL_BETA);
+        assert_eq!(parsed.update.route, UPDATE_ROUTE_PROXY);
+        assert_eq!(parsed.update.proxy, "https://ghfast.top/");
+        assert_eq!(parsed.update.dismissed_version, "0.2.0-beta.1");
+
+        let again = Store::parse(&parsed.render());
+        assert_eq!(again.update, parsed.update);
+
+        // 非法枚举值回落默认，避免手改配置阻断启动。
+        let fallback = Store::parse("update_channel\tnightly\nupdate_route\tunknown\n");
+        assert_eq!(fallback.update.channel, UPDATE_CHANNEL_STABLE);
+        assert_eq!(fallback.update.route, UPDATE_ROUTE_AUTO);
     }
 }

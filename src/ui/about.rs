@@ -1,12 +1,15 @@
-//! 关于页：品牌标、版本徽标与项目信息表。
+//! 关于页：品牌标、版本徽标、更新入口与项目信息表。
 
 use cpui::{CursorIcon, Ui};
 
+use super::State;
 use super::brand_logo;
 use super::settings;
+use super::update_dialog::DialogMode;
 use crate::plugins::PLUGINS;
 use crate::store;
 use crate::theme::{Tokens, font_px};
+use crate::updater::state::UpdatePhase;
 
 /// 信息表宽度：正文面板可用宽度约 664px，两侧留出边距后居中。
 const INFO_WIDTH: i32 = 500;
@@ -17,8 +20,9 @@ const WORDMARK_PX: f32 = 24.0;
 /// 项目仓库；关于页「项目仓库」一行点击后用系统默认浏览器打开。
 const REPO_URL: &str = "https://github.com/lm93129/Rutools";
 
-pub(crate) fn ui(ui: &mut Ui<'_>, t: &Tokens) {
+pub(super) fn ui(state: &mut State, ui: &mut Ui<'_>, t: &Tokens) {
     let version = env!("CARGO_PKG_VERSION");
+    let status = state.updater.status();
 
     ui.scroll().w_fill().h_fill().children(|ui| {
         ui.column()
@@ -47,9 +51,50 @@ pub(crate) fn ui(ui: &mut Ui<'_>, t: &Tokens) {
 
                 ui.row().items_center().gap(8).py(8).children(|ui| {
                     ui.badge(format!("版本 {version}"));
-                    if ui.button("↻ 检查更新").outline().small().clicked() {
-                        ui.toast(format!("当前 v{version} 为本机构建，重新编译即可更新"))
-                            .key("about-toast");
+                    match status.state {
+                        UpdatePhase::Ready => {
+                            let target = status.version.as_deref().unwrap_or("新版");
+                            if ui
+                                .button(format!("↑ 更新到 v{target}"))
+                                .primary()
+                                .small()
+                                .clicked()
+                            {
+                                state.update_dialog = Some(DialogMode::Available);
+                                ui.request_repaint();
+                            }
+                        }
+                        UpdatePhase::Downloading => {
+                            let label = match status.total {
+                                Some(total) if total > 0 => format!(
+                                    "下载更新 {:.0}%",
+                                    (status.received as f32 / total as f32).clamp(0.0, 1.0) * 100.0
+                                ),
+                                _ => "正在下载更新…".to_string(),
+                            };
+                            ui.button(label).outline().small().disabled(true);
+                        }
+                        UpdatePhase::Checking => {
+                            ui.button("正在检查…").outline().small().disabled(true);
+                        }
+                        UpdatePhase::Disabled => {
+                            if ui.button("↻ 检查更新").outline().small().clicked() {
+                                let msg = status
+                                    .error
+                                    .clone()
+                                    .unwrap_or_else(|| "当前构建已禁用自动更新".to_string());
+                                ui.toast(msg).key("about-toast");
+                            }
+                        }
+                        UpdatePhase::Installing => {
+                            ui.button("正在安装…").outline().small().disabled(true);
+                        }
+                        _ => {
+                            if ui.button("↻ 检查更新").outline().small().clicked() {
+                                state.trigger_manual_update_check(true);
+                                ui.request_repaint();
+                            }
+                        }
                     }
                 });
 

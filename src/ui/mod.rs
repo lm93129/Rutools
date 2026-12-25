@@ -3,10 +3,13 @@
 pub mod about;
 mod file_view;
 pub mod items;
+mod markdown_preview;
 mod palette;
+mod pdf_preview;
 pub mod preview;
 mod quick_launch;
 pub mod settings;
+mod update_dialog;
 mod workbench;
 
 use std::sync::Arc;
@@ -28,7 +31,16 @@ use crate::search::launcher::{Hit, Launcher};
 use crate::search::{finder, launcher};
 use crate::store::{self, Store};
 use crate::theme::{self, Tokens, font_px};
+use crate::updater::state::{JustUpdated, UpdatePhase};
+use crate::updater::{self, UpdateManager};
 use items::Item;
+
+/// 启动参数标记（由更新助手重启时传入）。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LaunchFlags {
+    pub updated: bool,
+    pub start_hidden: bool,
+}
 
 /// 侧栏：图标、名称、对应分类。分类顺序与 plugins::CATEGORIES 保持一致。
 const NAV: [(&str, &str, Option<&str>); 12] = [
@@ -398,9 +410,23 @@ struct State {
     /// 新式工具页面：按插件下标懒加载，只有打开过的工具才创建状态。
     pages: Vec<Option<Box<dyn plugins::Page>>>,
     shortcuts: GlobalShortcuts,
-    instance: SingleInstance,
+    instance: Option<SingleInstance>,
     tray: Option<Tray>,
     tray_tried: bool,
+    /// 应用内更新管理器与相关界面状态。
+    updater: UpdateManager,
+    update_dialog: Option<update_dialog::DialogMode>,
+    post_update_pending: Option<JustUpdated>,
+    /// 手动检查更新等待结束的 baseline 计数及是否在结束后自动弹窗。
+    manual_check_wait: Option<(u64, bool)>,
+    /// 当前已写入托盘菜单/Tooltip 的就绪版本号（避免每帧重复 set_menu）。
+    tray_update_version: Option<String>,
+    /// 本次运行已向用户提示过的新版本号（防止重复 Toast）。
+    announced_update_version: Option<String>,
+    /// 用户点击「重启并更新」后，交给 `update` 阶段释放单实例锁并启动助手。
+    pending_apply_update: bool,
+    /// 启动后首帧隐藏到托盘（用于 `--start-hidden`，避开 CPUI 初始隐藏无法显示的问题）。
+    start_hidden_pending: bool,
     /// 已经设过系统圆角的窗口句柄：DWM 属性每个窗口设一次就够。
     rounded: Vec<isize>,
     /// 主窗下一次绘制时重新居中（只在它从隐藏恢复时置位）。
@@ -1170,12 +1196,57 @@ impl State {
         self.hotkey_ok = false;
     }
 
-    /// 同步托盘悬停提示里的全局唤醒快捷键文案。
+    /// 在 `update` 中请求释放单实例锁并启动新版更新助手。
+    pub(super) fn request_install_update(&mut self, ui: &mut Ui<'_>) {
+        self.pending_apply_update = true;
+        ui.waker().wake();
+    }
+
+    /// 触发一次手动检查；`open_on_found` 为 true 时在发现新版本后自动打开更新弹窗。
+    pub(super) fn trigger_manual_update_check(&mut self, open_on_found: bool) {
+        let baseline = self.updater.status().checks_ended;
+        self.manual_check_wait = Some((baseline, open_on_found));
+        self.updater.check_now();
+    }
+
+    /// 判断当前是否有尚未被用户忽略的已就绪新版本。
+    pub(super) fn ready_update_version(&self) -> Option<String> {
+        let status = self.updater.status();
+        if status.state != UpdatePhase::Ready {
+            return None;
+        }
+        let ver = status.version?;
+        if self.store.update.dismissed_version == ver {
+            return None;
+        }
+        Some(ver)
+    }
+
+    /// 同步托盘悬停提示里的全局唤醒快捷键文案（及就绪更新提示）。
     fn sync_tray_tooltip(&self) {
         if let Some(tray) = &self.tray {
-            let tip = summon_tooltip(&self.store.keys.summon);
+            let mut tip = summon_tooltip(&self.store.keys.summon);
+            if let Some(ver) = self.tray_update_version.as_deref() {
+                tip.push_str(&format!(" · 新版本 v{ver} 已就绪"));
+            }
             tray.set_tooltip(&tip);
         }
+    }
+
+    fn sync_tray_menu(&self, update_version: Option<&str>) {
+        let Some(tray) = &self.tray else { return };
+        let mut menu = TrayMenu::new();
+        if let Some(ver) = update_version {
+            menu = menu
+                .item(TrayItem::new("update", format!("更新到 v{ver}")))
+                .separator();
+        }
+        menu = menu
+            .item(TrayItem::new("open", "打开 rutools"))
+            .item(TrayItem::new("palette", "显示悬浮条"))
+            .separator()
+            .item(TrayItem::new("quit", "退出 rutools"));
+        tray.set_menu(&menu);
     }
 
     /// 注册一个全局唤醒组合键；失败时打印原因并返回可读的错误提示。
@@ -1838,8 +1909,11 @@ impl App for State {
             app.quit();
             return;
         }
-        self.instance.wake_with(app.waker());
+        if let Some(ref mut instance) = self.instance {
+            instance.wake_with(app.waker());
+        }
         let waker = app.waker();
+        self.updater.set_waker(waker.clone());
         self.launcher.files.set_waker(waker.clone());
         self.file_search.set_waker(waker);
         if self.launcher.poll() {
@@ -1886,9 +1960,114 @@ impl App for State {
                 }
             }
         }
-        let activations: Vec<_> = self.instance.activations().collect();
+        let activations: Vec<_> = self.instance.iter().flat_map(|i| i.activations()).collect();
         for activation in activations {
             self.focus_main(app, activation.activation_token());
+        }
+
+        if std::mem::take(&mut self.start_hidden_pending)
+            && self.store.toggles.tray
+            && self.tray.is_some()
+        {
+            self.hide_main_window(app);
+        }
+
+        // 若存在刚更新完成的说明且主窗口当前可见，弹出一次更新说明。
+        if self.main_visible
+            && self.update_dialog.is_none()
+            && let Some(info) = self.post_update_pending.take()
+        {
+            self.update_dialog = Some(update_dialog::DialogMode::PostUpdate(info));
+        }
+
+        // 执行应用内更新原地替换：先释放单实例锁与托盘图标，再拉起新版更新助手。
+        if std::mem::take(&mut self.pending_apply_update) {
+            let relaunch_hidden = !self.main_visible;
+            match self
+                .updater
+                .begin_install(env!("CARGO_PKG_VERSION"), relaunch_hidden)
+            {
+                Ok(plan) => {
+                    self.tray = None;
+                    self.instance.take();
+                    match plan.launch() {
+                        Ok(()) => {
+                            app.quit();
+                            return;
+                        }
+                        Err(updater::apply::ApplyError::Tampered) => {
+                            self.updater.install_failed(
+                                true,
+                                "更新包在本地发生变化或校验未通过，正在重新下载".to_string(),
+                            );
+                            self.pending_toast =
+                                Some("更新包校验未通过，已清理缓存并重新检查".to_string());
+                        }
+                        Err(updater::apply::ApplyError::Failed(msg)) => {
+                            self.updater.install_failed(false, msg.clone());
+                            self.pending_toast = Some(msg);
+                        }
+                    }
+                    // 启动失败时尽量恢复单实例锁与托盘图标。
+                    if self.instance.is_none()
+                        && let Ok(Acquired::Held(inst)) =
+                            SingleInstance::acquire("com.rutools.launcher")
+                    {
+                        self.instance = Some(inst);
+                    }
+                    if self.store.toggles.tray {
+                        self.tray_tried = false;
+                    }
+                }
+                Err(msg) => {
+                    self.pending_toast = Some(msg);
+                }
+            }
+        }
+
+        // 检查更新状态变化：驱动手动检查回调、首次就绪提示与托盘菜单动态更新。
+        let update_status = self.updater.status();
+        if let Some((baseline, open_on_found)) = self.manual_check_wait
+            && update_status.checks_ended > baseline
+            && !matches!(
+                update_status.state,
+                UpdatePhase::Checking | UpdatePhase::Downloading
+            )
+        {
+            self.manual_check_wait = None;
+            match update_status.state {
+                UpdatePhase::UpToDate => {
+                    self.pending_toast =
+                        Some(format!("当前 v{} 已是最新版本", env!("CARGO_PKG_VERSION")));
+                }
+                UpdatePhase::Error => {
+                    let msg = update_status
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "检查更新失败".to_string());
+                    self.pending_toast = Some(format!("检查更新失败：{msg}"));
+                }
+                UpdatePhase::Ready
+                    if open_on_found && self.main_visible && self.update_dialog.is_none() =>
+                {
+                    self.update_dialog = Some(update_dialog::DialogMode::Available);
+                }
+                _ => {}
+            }
+        }
+        let offered_version = (update_status.state == UpdatePhase::Ready)
+            .then(|| update_status.version.clone())
+            .flatten()
+            .filter(|ver| self.store.update.dismissed_version != *ver);
+        if offered_version.as_deref() != self.announced_update_version.as_deref()
+            && let Some(ver) = offered_version.as_deref()
+            && self.main_visible
+        {
+            self.announced_update_version = Some(ver.to_string());
+            self.pending_toast = Some(format!("新版本 v{ver} 已准备就绪，点击左下角即可更新"));
+        }
+        if offered_version.is_none() {
+            self.announced_update_version = None;
         }
 
         if std::mem::take(&mut self.want_main) {
@@ -1931,17 +2110,11 @@ impl App for State {
                 if let Some(icon) = app_icon() {
                     match Tray::new("com.rutools.launcher", &icon) {
                         Ok(tray) => {
-                            let tip = summon_tooltip(&self.store.keys.summon);
-                            tray.set_tooltip(&tip);
-                            tray.set_menu(
-                                &TrayMenu::new()
-                                    .item(TrayItem::new("open", "打开 rutools"))
-                                    .item(TrayItem::new("palette", "显示悬浮条"))
-                                    .separator()
-                                    .item(TrayItem::new("quit", "退出 rutools")),
-                            );
                             tray.wake_with(app.waker());
                             self.tray = Some(tray);
+                            self.tray_update_version = offered_version.clone();
+                            self.sync_tray_menu(self.tray_update_version.as_deref());
+                            self.sync_tray_tooltip();
                         }
                         Err(e) => eprintln!("tray unavailable: {e}"),
                     }
@@ -1950,6 +2123,12 @@ impl App for State {
         } else {
             self.tray = None;
             self.tray_tried = false;
+            self.tray_update_version = None;
+        }
+        if self.tray.is_some() && self.tray_update_version != offered_version {
+            self.tray_update_version = offered_version.clone();
+            self.sync_tray_menu(self.tray_update_version.as_deref());
+            self.sync_tray_tooltip();
         }
         if let Some(tray) = &self.tray {
             tray.wake_with(app.waker());
@@ -1958,6 +2137,10 @@ impl App for State {
         for event in tray_events {
             match event {
                 TrayEvent::Clicked => self.show_main(app),
+                TrayEvent::Menu(id) if id == "update" => {
+                    self.update_dialog = Some(update_dialog::DialogMode::Available);
+                    self.show_main(app);
+                }
                 TrayEvent::Menu(id) if id == "open" => self.show_main(app),
                 TrayEvent::Menu(id) if id == "palette" => self.show_palette(app),
                 TrayEvent::Menu(id) if id == "quit" => {
@@ -2027,13 +2210,20 @@ fn app_icon() -> Option<Bitmap> {
     brand_bitmaps().map(|b| b.full.clone())
 }
 
-pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(flags: LaunchFlags) -> Result<(), Box<dyn std::error::Error>> {
     let instance = match SingleInstance::acquire("com.rutools.launcher")? {
         Acquired::Held(instance) => instance,
         Acquired::Forwarded => return Ok(()),
     };
     let shortcuts = GlobalShortcuts::new("com.rutools.launcher")?;
     let mut store = Store::load();
+    let updater = UpdateManager::new(store.update.clone());
+    let post_update_pending = if flags.updated && store.update.show_post_update_notes {
+        updater::apply::take_just_updated()
+    } else {
+        let _ = updater::apply::take_just_updated();
+        None
+    };
     // 字号档位要在建窗之前生效：主题 token 里的字号也走 font_px。
     crate::theme::set_font_scale(store.font_scale);
     let summon = Shortcut::parse(&store.keys.summon);
@@ -2095,9 +2285,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             color: ColorState::new(),
             pages: crate::plugins::empty_pages(),
             shortcuts,
-            instance,
+            instance: Some(instance),
             tray: None,
             tray_tried: false,
+            updater,
+            update_dialog: None,
+            post_update_pending,
+            manual_check_wait: None,
+            tray_update_version: None,
+            announced_update_version: None,
+            pending_apply_update: false,
+            start_hidden_pending: flags.start_hidden,
             rounded: Vec::new(),
             // 主窗随 cpui::run 一起显示：第一帧就摆正中。
             place_main: true,

@@ -1,6 +1,6 @@
 # 发布：推送 v* 标签时构建 Windows 产物并创建 GitHub Release
-# 与 ci.yml 的分工：CI 负责每次提交的门禁与构建，这里只在打标签时产出校验和、更新日志与正式 Release。
-# 预发布判定：标签名里含 "-"（如 v0.1.0-beta）即创建 prerelease。
+# 与 ci.yml 的分工：CI 负责每次提交的门禁与构建，这里只在打标签时产出校验和、签名更新清单与正式 Release。
+# 预发布判定：标签名里含 "-"（如 v0.2.0-beta.1）即创建 prerelease，并原子更新最新稳定版上的 beta.json。
 name: Release
 
 on:
@@ -32,17 +32,15 @@ jobs:
           # 生成更新日志需要完整历史与标签
           fetch-depth: 0
 
-      # 防止标签名与 Cargo.toml 版本漂移：v0.1.0-beta 对应 0.1.0
+      # 严格要求标签名（去前导 v）与 Cargo.toml 的完整 SemVer 一致，避免 beta 标签配正式版导致版本倒挂
       - name: 校验标签与 Cargo.toml 版本一致
         shell: bash
         run: |
           set -euo pipefail
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-          tag_base=${GITHUB_REF_NAME#v}
-          tag_base=${tag_base%%-*}
-          version_base=${version%%-*}
-          if [ "$version_base" != "$tag_base" ]; then
-            echo "::error::标签 ${GITHUB_REF_NAME} 与 Cargo.toml 版本 ${version} 不一致"
+          tag_ver=${GITHUB_REF_NAME#v}
+          if [ "$version" != "$tag_ver" ]; then
+            echo "::error::标签 ${GITHUB_REF_NAME}（${tag_ver}）与 Cargo.toml 版本 ${version} 不一致"
             exit 1
           fi
           echo "版本校验通过：Cargo.toml=${version}，标签=${GITHUB_REF_NAME}"
@@ -85,41 +83,220 @@ jobs:
           (cd target/release && sha256sum rutools.exe > rutools.exe.sha256)
           cat target/release/rutools.exe.sha256
 
-      - name: 生成更新日志
-        shell: bash
+      - name: 生成更新日志（Markdown 与结构化 JSON）
+        shell: pwsh
         run: |
-          set -euo pipefail
-          prev=$(git tag --list --sort=-creatordate | grep -v -F -x "$GITHUB_REF_NAME" | head -n 1 || true)
-          {
-            echo "## 变更"
-            echo ""
-            if [ -n "$prev" ]; then
-              echo "\`$prev\` → \`$GITHUB_REF_NAME\`"
-              echo ""
-              git log --oneline "$prev..$GITHUB_REF_NAME"
-            else
-              echo "首个版本，包含自初始化以来的全部提交。"
-              echo ""
-              git log --oneline
-            fi
-            echo ""
-            echo "## 产物"
-            echo ""
-            echo "- \`rutools.exe\`：Windows 10 / 11 x64，GUI 子系统"
-            echo "- \`rutools.exe.sha256\`：SHA256 校验和"
-          } > "$RUNNER_TEMP/release-notes.md"
-          cat "$RUNNER_TEMP/release-notes.md"
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $OutputEncoding = [System.Text.Encoding]::UTF8
+          $ErrorActionPreference = "Stop"
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          $allTags = @(git -c core.quotepath=false tag --list --sort=-version:refname | Where-Object { $_ -and $_ -ne $env:GITHUB_REF_NAME })
+          $prev = if ($allTags.Count -gt 0) { $allTags[0] } else { "" }
+          if ($prev) {
+            $commits = @(git -c core.quotepath=false -c i18n.logOutputEncoding=utf-8 log --pretty=format:"- %s" "$prev..$env:GITHUB_REF_NAME")
+            $header = "``$prev`` → ``$env:GITHUB_REF_NAME``"
+          } else {
+            $commits = @(git -c core.quotepath=false -c i18n.logOutputEncoding=utf-8 log --pretty=format:"- %s" $env:GITHUB_REF_NAME)
+            $header = "首个版本，包含自初始化以来的全部提交。"
+          }
+          $notesBody = @($header, "") + $commits
+          $notesMarkdown = ($notesBody -join "`n").Trim()
 
-      - name: 创建 GitHub Release
-        shell: bash
+          # GitHub Release 正文
+          $releaseMd = @(
+            "## 变更",
+            "",
+            $notesMarkdown,
+            "",
+            "## 产物",
+            "",
+            "- ``rutools.exe``：Windows 10 / 11 x64，GUI 子系统（支持应用内自动更新）",
+            "- ``rutools.exe.sha256``：SHA256 校验和",
+            "- ``latest.json`` / ``beta.json``：稳定版/测试版签名更新清单（配置密钥后自动附加）"
+          ) -join "`n"
+          Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP "release-notes.md") -Value $releaseMd -Encoding utf8NoBOM
+
+          # 应用内更新使用的结构化 JSON（供 Ed25519 签名）
+          $today = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd")
+          $payload = [ordered]@{
+            version  = $version
+            releases = @(
+              [ordered]@{
+                version = $version
+                date    = $today
+                notes   = $notesMarkdown
+              }
+            )
+          }
+          $jsonText = $payload | ConvertTo-Json -Depth 5
+          Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP "release-notes.json") -Value $jsonText -Encoding utf8NoBOM
+          Write-Output $releaseMd
+
+      - name: 签名并生成更新清单与验收检查
+        id: sign
+        shell: pwsh
         env:
+          RUTOOLS_UPDATE_SIGNING_KEY: ${{ secrets.RUTOOLS_UPDATE_SIGNING_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -euo pipefail
-          args=(--title "Rutools $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/release-notes.md")
-          # 标签名含 "-" 视为预发布
-          if [ "${GITHUB_REF_NAME#*-}" != "$GITHUB_REF_NAME" ]; then
-            args+=(--prerelease)
-          fi
-          gh release create "$GITHUB_REF_NAME" "${args[@]}" \
-            target/release/rutools.exe target/release/rutools.exe.sha256
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $OutputEncoding = [System.Text.Encoding]::UTF8
+          $ErrorActionPreference = "Stop"
+
+          function Quote-WinArg([string]$Arg) {
+            if ($Arg -notmatch '[\s"]') { return $Arg }
+            $escaped = $Arg -replace '(\\*)"', '$1$1\"'
+            $escaped = $escaped -replace '(\\+)$', '$1$1'
+            return "`"$escaped`""
+          }
+
+          # release 版 rutools.exe 为 Windows GUI 子系统，pwsh 中直接 `&` 会异步返回并丢失 stdout/退出码。
+          function Invoke-GuiExe([string]$ExePath, [string[]]$ArgList) {
+            $outFile = Join-Path $env:RUNNER_TEMP ("gui-out-" + [guid]::NewGuid().ToString("N") + ".txt")
+            $errFile = Join-Path $env:RUNNER_TEMP ("gui-err-" + [guid]::NewGuid().ToString("N") + ".txt")
+            try {
+              $quoted = ($ArgList | ForEach-Object { Quote-WinArg $_ }) -join " "
+              $proc = Start-Process -FilePath $ExePath -ArgumentList $quoted -NoNewWindow -Wait -PassThru `
+                -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+              $stdout = if (Test-Path -LiteralPath $outFile) { (Get-Content -LiteralPath $outFile -Raw -Encoding utf8) } else { "" }
+              $stderr = if (Test-Path -LiteralPath $errFile) { (Get-Content -LiteralPath $errFile -Raw -Encoding utf8) } else { "" }
+              return [pscustomobject]@{
+                ExitCode = $proc.ExitCode
+                StdOut   = if ($stdout) { $stdout.Trim() } else { "" }
+                StdErr   = if ($stderr) { $stderr.Trim() } else { "" }
+              }
+            } finally {
+              Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          if ([string]::IsNullOrWhiteSpace($env:RUTOOLS_UPDATE_SIGNING_KEY)) {
+            Write-Warning "未配置 Secret RUTOOLS_UPDATE_SIGNING_KEY，跳过签名清单生成与验收（参考 docs/updates.md 启用）"
+            "signed=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
+            exit 0
+          }
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          $exe = (Resolve-Path "target/release/rutools.exe").Path
+          $notesJson = Join-Path $env:RUNNER_TEMP "release-notes.json"
+          $manifest = Join-Path $env:RUNNER_TEMP "manifest.json"
+          $verifyDir = Join-Path $env:RUNNER_TEMP "verify-assets"
+          New-Item -ItemType Directory -Force -Path $verifyDir | Out-Null
+          Copy-Item -LiteralPath $exe -Destination (Join-Path $verifyDir "rutools.exe") -Force
+
+          # 1. 签名可执行文件与结构化更新日志
+          $signRes = Invoke-GuiExe $exe @("--update-sign", $version, $exe, $notesJson)
+          if ($signRes.StdOut) { Write-Output $signRes.StdOut }
+          if ($signRes.StdErr) { Write-Warning $signRes.StdErr }
+          if ($signRes.ExitCode -ne 0) { throw "签名失败（退出码 $($signRes.ExitCode)）：$($signRes.StdErr)" }
+
+          # 2. 生成清单 JSON
+          $repoUrl = "https://github.com/$($env:GITHUB_REPOSITORY)"
+          $manifestRes = Invoke-GuiExe $exe @("--update-manifest", $version, $exe, "$exe.sig", $notesJson, "$notesJson.sig", $manifest, "--repo-url", $repoUrl)
+          if ($manifestRes.StdOut) { Write-Output $manifestRes.StdOut }
+          if ($manifestRes.StdErr) { Write-Warning $manifestRes.StdErr }
+          if ($manifestRes.ExitCode -ne 0) { throw "生成清单失败（退出码 $($manifestRes.ExitCode)）：$($manifestRes.StdErr)" }
+
+          # 3. 新版本内置公钥自检（硬门禁）
+          $selfRes = Invoke-GuiExe $exe @("--verify-update", $manifest, $verifyDir)
+          Write-Output "新版本自检（退出码 $($selfRes.ExitCode)）：$($selfRes.StdOut)"
+          if ($selfRes.StdErr) { Write-Warning $selfRes.StdErr }
+          if ($selfRes.ExitCode -ne 0) {
+            throw "新版本内置公钥未能通过自身签名清单校验！请检查 src/updater/mod.rs 中的 PUBKEYS 与 Secret 是否匹配。"
+          }
+
+          # 4. 线上已发布旧版客户端实机验收（仅当线上最新稳定版提供 latest.json 且支持 --verify-update）
+          try {
+            $prevManifestUrl = "$repoUrl/releases/latest/download/latest.json"
+            $prevManifest = Invoke-RestMethod -Uri $prevManifestUrl -TimeoutSec 15 -ErrorAction Stop
+            $prevExeUrl = $prevManifest.platforms.'windows-x86_64'.url
+            $prevSha = $prevManifest.platforms.'windows-x86_64'.sha256
+            if ($prevExeUrl -and $prevSha) {
+              $prevExePath = Join-Path $env:RUNNER_TEMP "prev-rutools.exe"
+              Invoke-WebRequest -Uri $prevExeUrl -OutFile $prevExePath -TimeoutSec 60 -ErrorAction Stop
+              $actualSha = (Get-FileHash -LiteralPath $prevExePath -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($actualSha -ne $prevSha.ToLowerInvariant()) {
+                throw "已发布旧版 exe SHA-256 与 latest.json 不符，拒绝执行"
+              }
+              $prevRes = Invoke-GuiExe $prevExePath @("--verify-update", $manifest, $verifyDir)
+              if ($prevRes.ExitCode -eq 0) {
+                Write-Output "旧版实机验收通过：$($prevRes.StdOut)"
+              } elseif ($prevRes.ExitCode -eq 1) {
+                throw "已发布旧版拒绝本次新清单：$($prevRes.StdOut)"
+              } else {
+                Write-Warning "已发布旧版可能尚未支持 --verify-update（退出码 $($prevRes.ExitCode)），跳过旧版验收"
+              }
+            }
+          } catch {
+            if ($_.Exception.Message -like "已发布旧版*") { throw }
+            Write-Output "线上尚无包含 latest.json 的稳定版，跳过旧版实机验收：$($_.Exception.Message)"
+          }
+
+          "signed=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
+
+      - name: 创建 GitHub Release 并更新通道清单
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SIGNED: ${{ steps.sign.outputs.signed }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $OutputEncoding = [System.Text.Encoding]::UTF8
+          $ErrorActionPreference = "Stop"
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag.TrimStart('v')
+          $isPre = $version.Contains('-')
+          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          $manifest = Join-Path $env:RUNNER_TEMP "manifest.json"
+          $assets = @("target/release/rutools.exe", "target/release/rutools.exe.sha256")
+
+          if ($env:SIGNED -eq "true" -and -not $isPre) {
+            $latest = Join-Path $env:RUNNER_TEMP "latest.json"
+            $beta = Join-Path $env:RUNNER_TEMP "beta.json"
+            Copy-Item -LiteralPath $manifest -Destination $latest -Force
+            Copy-Item -LiteralPath $manifest -Destination $beta -Force
+            $assets += @($latest, $beta)
+          }
+
+          $ghArgs = @("release", "create", $tag, "--title", "Rutools $tag", "--notes-file", $notesFile, "--verify-tag")
+          if ($isPre) {
+            $ghArgs += "--prerelease"
+          }
+          $ghArgs += $assets
+          & gh @ghArgs
+          if ($LASTEXITCODE -ne 0) { throw "创建 GitHub Release 失败" }
+
+          # 预发布版：通过两阶段重命名原子切换最新稳定版上的 beta.json
+          if ($env:SIGNED -eq "true" -and $isPre) {
+            $latestStable = gh api "repos/$env:GH_REPO/releases/latest" | ConvertFrom-Json
+            if (-not $latestStable -or -not $latestStable.tag_name) {
+              Write-Warning "尚未存在正式稳定版 Release，无法挂载 beta.json"
+              exit 0
+            }
+            $stableTag = $latestStable.tag_name
+            $nextFile = Join-Path $env:RUNNER_TEMP "beta.json.next"
+            Copy-Item -LiteralPath $manifest -Destination $nextFile -Force
+
+            # 上传临时名 beta.json.next
+            gh release upload $stableTag $nextFile --clobber
+            if ($LASTEXITCODE -ne 0) { throw "上传 beta.json.next 失败" }
+
+            $refreshed = gh api "repos/$env:GH_REPO/releases/tags/$stableTag" | ConvertFrom-Json
+            $oldBeta = $refreshed.assets | Where-Object { $_.name -eq "beta.json" } | Select-Object -First 1
+            $oldPrev = $refreshed.assets | Where-Object { $_.name -eq "beta.json.previous" } | Select-Object -First 1
+            $newNext = $refreshed.assets | Where-Object { $_.name -eq "beta.json.next" } | Select-Object -First 1
+
+            if ($oldPrev) {
+              gh release delete-asset $stableTag "beta.json.previous" --yes
+            }
+            if ($oldBeta) {
+              gh api -X PATCH "repos/$env:GH_REPO/releases/assets/$($oldBeta.id)" -f name="beta.json.previous" | Out-Null
+            }
+            if ($newNext) {
+              gh api -X PATCH "repos/$env:GH_REPO/releases/assets/$($newNext.id)" -f name="beta.json" | Out-Null
+            }
+            if ($oldBeta) {
+              gh release delete-asset $stableTag "beta.json.previous" --yes
+            }
+            Write-Output "已原子更新 $stableTag 上的 beta.json -> $version"
+          }

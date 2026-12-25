@@ -9,6 +9,7 @@ license = "Apache-2.0"
 [dependencies]
 aes = "0.8"
 astro-float = { version = "0.9.6", default-features = false, features = ["std"] }
+base64 = "0.22"
 bcrypt = "0.17"
 bip39 = "2"
 cbc = "0.1"
@@ -16,6 +17,7 @@ chrono = "0.4"
 cpui = "0.4.0"
 cpui-desktop = "0.4.0"
 des = "0.8"
+ed25519-dalek = { version = "2", default-features = false, features = ["fast", "zeroize"] }
 hmac = "0.12"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "ico"] }
 md-5 = "0.10"
@@ -30,6 +32,7 @@ rc4 = "0.1"
 regex = "1"
 ripemd = "0.1"
 rsa = { version = "0.9", features = ["pem"] }
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
@@ -43,6 +46,13 @@ unicode-normalization = "0.1"
 ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default", "gzip"] }
 url = "2"
 uuid = { version = "1", features = ["v1", "v3", "v4", "v5"] }
+windows = { version = "0.62", features = [
+    "Data_Pdf",
+    "Foundation",
+    "Storage",
+    "Storage_Streams",
+    "Win32_System_Com",
+] }
 
 [profile.release]
 opt-level = 3
