@@ -1,14 +1,15 @@
 //! Hosts 切换插件：保留多套方案，写入系统 hosts 前校验并备份。
 
 use std::fs;
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cpui::{Color, Ui};
 
 use crate::theme::{Tokens, font_px};
 
 const DEFAULT_SYSTEM_HOSTS: &str = r"C:\Windows\System32\drivers\etc\hosts";
+const MAX_BACKUPS: usize = 3;
 
 const TEMPLATE: &str = "# rutools Hosts 方案\n# 一行一条：IP 主机名\n127.0.0.1 localhost\n";
 
@@ -19,10 +20,21 @@ struct Profile {
     content: String,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
+struct Backup {
+    path: PathBuf,
+    timestamp_ms: u128,
+    label: String,
+    full_label: String,
+    content: String,
+    lines: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Selected {
     System,
     Profile(usize),
+    Backup(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -36,6 +48,8 @@ pub struct HostsState {
     system_path: PathBuf,
     profiles_dir: PathBuf,
     profiles: Vec<Profile>,
+    backups: Vec<Backup>,
+    system_lines: usize,
     selected: Selected,
     draft: String,
     status: String,
@@ -62,6 +76,8 @@ impl HostsState {
             system_path,
             profiles_dir,
             profiles: Vec::new(),
+            backups: Vec::new(),
+            system_lines: 0,
             selected: Selected::System,
             draft: String::new(),
             status: String::new(),
@@ -80,6 +96,49 @@ impl HostsState {
 
     pub fn clear_restart_request(&mut self) {
         self.restart_requested = false;
+    }
+
+    fn backups_dir(&self) -> PathBuf {
+        self.profiles_dir.join("backups")
+    }
+
+    fn refresh_backups(&mut self) {
+        let dir = self.backups_dir();
+        let mut backups: Vec<Backup> = fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("bak") {
+                    return None;
+                }
+                let content = fs::read_to_string(&path).ok()?;
+                let timestamp_ms = parse_backup_timestamp_ms(&path);
+                let (label, full_label) = format_backup_labels(timestamp_ms);
+                let lines = content.lines().count();
+                Some(Backup {
+                    path,
+                    timestamp_ms,
+                    label,
+                    full_label,
+                    content,
+                    lines,
+                })
+            })
+            .collect();
+        backups.sort_by(|a, b| {
+            b.timestamp_ms
+                .cmp(&a.timestamp_ms)
+                .then_with(|| b.path.cmp(&a.path))
+        });
+        if backups.len() > MAX_BACKUPS {
+            for old in &backups[MAX_BACKUPS..] {
+                let _ = fs::remove_file(&old.path);
+            }
+            backups.truncate(MAX_BACKUPS);
+        }
+        self.backups = backups;
     }
 
     fn reload(&mut self) {
@@ -105,13 +164,16 @@ impl HostsState {
             profiles.sort_by(|a, b| a.name.cmp(&b.name));
             self.profiles = profiles;
         }
+        self.refresh_backups();
         self.selected = Selected::System;
         self.draft = self.read_system();
+        self.system_lines = self.draft.lines().count();
         self.dirty = false;
         self.needs_admin = false;
-        let count = self.profiles.len();
+        let profile_count = self.profiles.len();
+        let backup_count = self.backups.len();
         self.set_status(
-            format!("已载入系统 hosts 与 {count} 个方案"),
+            format!("已载入系统 hosts、{profile_count} 个方案与 {backup_count} 份备份"),
             StatusKind::Info,
         );
     }
@@ -128,13 +190,39 @@ impl HostsState {
     fn selected_name(&self) -> String {
         match self.selected {
             Selected::System => "系统 hosts".to_string(),
-            Selected::Profile(i) => self.profiles[i].name.clone(),
+            Selected::Profile(i) => self
+                .profiles
+                .get(i)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| "方案".to_string()),
+            Selected::Backup(i) => self
+                .backups
+                .get(i)
+                .map(|b| format!("备份 · {}", b.full_label))
+                .unwrap_or_else(|| "备份".to_string()),
+        }
+    }
+
+    fn selected_path(&self) -> PathBuf {
+        match self.selected {
+            Selected::System => self.system_path.clone(),
+            Selected::Profile(i) => self
+                .profiles
+                .get(i)
+                .map(|p| p.path.clone())
+                .unwrap_or_else(|| self.profiles_dir.clone()),
+            Selected::Backup(i) => self
+                .backups
+                .get(i)
+                .map(|b| b.path.clone())
+                .unwrap_or_else(|| self.backups_dir()),
         }
     }
 
     fn select_system(&mut self) {
         self.selected = Selected::System;
         self.draft = self.read_system();
+        self.system_lines = self.draft.lines().count();
         self.dirty = false;
         self.needs_admin = false;
         self.set_status("已切换到系统 hosts", StatusKind::Info);
@@ -150,6 +238,21 @@ impl HostsState {
         self.needs_admin = false;
         let name = self.profiles[i].name.clone();
         self.set_status(format!("已切换到方案「{name}」"), StatusKind::Info);
+    }
+
+    fn select_backup(&mut self, i: usize) {
+        if i >= self.backups.len() {
+            return;
+        }
+        self.selected = Selected::Backup(i);
+        self.draft = self.backups[i].content.clone();
+        self.dirty = false;
+        self.needs_admin = false;
+        let label = self.backups[i].full_label.clone();
+        self.set_status(
+            format!("正在预览备份「{label}」，点击「恢复此备份」可写回系统"),
+            StatusKind::Info,
+        );
     }
 
     fn unique_name(&self) -> String {
@@ -190,7 +293,7 @@ impl HostsState {
 
     pub fn save(&mut self) {
         match self.selected {
-            Selected::System => self.save_as_new(),
+            Selected::System | Selected::Backup(_) => self.save_as_new(),
             Selected::Profile(i) => {
                 if i >= self.profiles.len() {
                     return;
@@ -250,8 +353,74 @@ impl HostsState {
         }
         self.selected = Selected::System;
         self.draft = self.read_system();
+        self.system_lines = self.draft.lines().count();
         self.dirty = false;
         self.set_status(format!("已删除方案「{}」", profile.name), StatusKind::Ok);
+    }
+
+    pub fn backup_now(&mut self) {
+        match self.backup_current() {
+            Ok(Some(_)) => {
+                self.set_status(
+                    format!("已备份当前系统 hosts（仅保留最近 {MAX_BACKUPS} 份）"),
+                    StatusKind::Ok,
+                );
+            }
+            Ok(None) => {
+                self.set_status("系统 hosts 文件不存在，无需备份", StatusKind::Info);
+            }
+            Err(e) => {
+                self.set_status(format!("备份失败：{e}"), StatusKind::Error);
+            }
+        }
+    }
+
+    pub fn restore_backup(&mut self, i: usize) {
+        let Some(backup) = self.backups.get(i).cloned() else {
+            self.set_status("备份不存在或已被清理", StatusKind::Error);
+            return;
+        };
+        match fs::write(&self.system_path, backup.content.as_bytes()) {
+            Ok(()) => {
+                self.system_lines = backup.lines;
+                self.selected = Selected::System;
+                self.draft = backup.content;
+                self.dirty = false;
+                self.needs_admin = false;
+                self.set_status(
+                    format!("已从备份「{}」恢复系统 hosts", backup.full_label),
+                    StatusKind::Ok,
+                );
+            }
+            Err(e) => {
+                self.needs_admin = true;
+                self.set_status(
+                    format!("恢复系统 hosts 失败：{e}（需要管理员权限）"),
+                    StatusKind::Error,
+                );
+            }
+        }
+    }
+
+    pub fn delete_backup(&mut self, i: usize) {
+        if i >= self.backups.len() {
+            return;
+        }
+        let backup = self.backups.remove(i);
+        if let Err(e) = fs::remove_file(&backup.path) {
+            self.set_status(format!("删除备份失败：{e}"), StatusKind::Error);
+            self.backups.insert(i, backup);
+            return;
+        }
+        self.selected = Selected::System;
+        self.draft = self.read_system();
+        self.system_lines = self.draft.lines().count();
+        self.dirty = false;
+        self.needs_admin = false;
+        self.set_status(
+            format!("已删除备份「{}」", backup.full_label),
+            StatusKind::Ok,
+        );
     }
 
     pub fn validate(&self) -> Vec<String> {
@@ -285,15 +454,15 @@ impl HostsState {
         };
         match fs::write(&self.system_path, self.draft.as_bytes()) {
             Ok(()) => {
+                self.system_lines = self.draft.lines().count();
                 self.dirty = false;
                 self.needs_admin = false;
-                let backup = backup
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "（原文件不存在）".to_string());
-                self.set_status(
-                    format!("已应用到系统 hosts；备份：{backup}"),
-                    StatusKind::Ok,
-                );
+                let msg = if backup.is_some() {
+                    format!("已应用到系统 hosts（已自动备份，保留最近 {MAX_BACKUPS} 份）")
+                } else {
+                    "已应用到系统 hosts（原文件不存在，未生成备份）".to_string()
+                };
+                self.set_status(msg, StatusKind::Ok);
             }
             Err(e) => {
                 self.needs_admin = true;
@@ -305,19 +474,27 @@ impl HostsState {
         }
     }
 
-    fn backup_current(&self) -> Result<Option<PathBuf>, String> {
+    fn backup_current(&mut self) -> Result<Option<PathBuf>, String> {
         if !self.system_path.exists() {
             return Ok(None);
         }
-        let dir = self.profiles_dir.join("backups");
+        let dir = self.backups_dir();
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let ts = SystemTime::now()
+        let mut ts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
+            .map(|d| d.as_millis())
             .unwrap_or(0);
-        let path = dir.join(format!("hosts-{ts}.bak"));
+        if let Some(latest) = self.backups.first() {
+            ts_ms = ts_ms.max(latest.timestamp_ms.saturating_add(1));
+        }
+        let mut path = dir.join(format!("hosts-{ts_ms}.bak"));
+        while path.exists() {
+            ts_ms = ts_ms.saturating_add(1);
+            path = dir.join(format!("hosts-{ts_ms}.bak"));
+        }
         let bytes = fs::read(&self.system_path).map_err(|e| e.to_string())?;
         fs::write(&path, bytes).map_err(|e| e.to_string())?;
+        self.refresh_backups();
         Ok(Some(path))
     }
 
@@ -345,112 +522,228 @@ impl HostsState {
                     self.new_profile();
                     ui.request_repaint();
                 }
-                let save_label = if matches!(self.selected, Selected::System) {
-                    "另存为方案"
-                } else {
-                    "保存"
-                };
-                if ui.button(save_label).small().clicked() {
-                    self.save();
-                    ui.request_repaint();
-                }
-                if matches!(self.selected, Selected::Profile(_))
-                    && ui.button("删除方案").small().clicked()
-                {
-                    self.delete_selected();
-                    ui.request_repaint();
+                match self.selected {
+                    Selected::System => {
+                        if ui.button("另存为方案").small().clicked() {
+                            self.save_as_new();
+                            ui.request_repaint();
+                        }
+                        if ui.button("备份当前").small().clicked() {
+                            self.backup_now();
+                            ui.request_repaint();
+                        }
+                    }
+                    Selected::Profile(_) => {
+                        if ui.button("保存").small().clicked() {
+                            self.save();
+                            ui.request_repaint();
+                        }
+                        if ui.button("删除方案").small().clicked() {
+                            self.delete_selected();
+                            ui.request_repaint();
+                        }
+                    }
+                    Selected::Backup(i) => {
+                        if ui.button("另存为方案").small().clicked() {
+                            self.save_as_new();
+                            ui.request_repaint();
+                        }
+                        if ui.button("删除备份").small().clicked() {
+                            self.delete_backup(i);
+                            ui.request_repaint();
+                        }
+                    }
                 }
                 ui.spacer();
-                if ui.button("校验").small().clicked() {
-                    self.check();
-                    ui.request_repaint();
-                }
-                if ui.button("刷新").ghost().small().clicked() {
-                    self.reload();
-                    ui.request_repaint();
-                }
-                if ui.button("应用到系统").primary().small().clicked() {
-                    self.apply();
-                    ui.request_repaint();
+                if let Selected::Backup(i) = self.selected {
+                    if ui.button("刷新").ghost().small().clicked() {
+                        self.reload();
+                        ui.request_repaint();
+                    }
+                    if ui.button("恢复此备份").primary().small().clicked() {
+                        self.restore_backup(i);
+                        ui.request_repaint();
+                    }
+                } else {
+                    if ui.button("校验").small().clicked() {
+                        self.check();
+                        ui.request_repaint();
+                    }
+                    if ui.button("刷新").ghost().small().clicked() {
+                        self.reload();
+                        ui.request_repaint();
+                    }
+                    if ui.button("应用到系统").primary().small().clicked() {
+                        self.apply();
+                        ui.request_repaint();
+                    }
                 }
             });
 
             ui.row().w_fill().h_fill().gap(10).children(|ui| {
-                // 方案列表
-                t.card(ui.column().w(176).h_fill().p(9).gap(4), t.radius)
+                // 方案与备份列表
+                t.card(ui.column().w(192).h_fill().p(9).gap(4), t.radius)
                     .children(|ui| {
-                        ui.text(format!("方案 · {}", self.profiles.len()))
-                            .text_size(font_px(10.0))
-                            .text_color(muted);
                         ui.scroll().w_fill().h_fill().children(|ui| {
-                            ui.column().w_fill().gap(2).children(|ui| {
-                                let system_active = self.selected == Selected::System;
-                                let system_lines = self.read_system().lines().count();
-                                let (_, resp) = ui
-                                    .row()
-                                    .w_fill()
-                                    .px(9)
-                                    .py(7)
-                                    .rounded(t.radius_md)
-                                    .bg(if system_active { t.glass_strong } else { clear })
-                                    .border(1, if system_active { t.glass_border } else { clear })
-                                    .children_with_response(|ui| {
-                                        ui.column().gap(0).children(|ui| {
-                                            ui.text("系统 hosts")
-                                                .text_size(font_px(12.0))
-                                                .font_weight(t.title_weight())
-                                                .letter_spacing(t.title_tracking())
-                                                .text_color(if system_active {
-                                                    accent
-                                                } else {
-                                                    text
-                                                });
-                                            ui.text(format!("{system_lines} 行"))
-                                                .text_size(font_px(9.0))
-                                                .text_color(muted);
-                                        });
-                                    });
-                                if resp.clicked() {
-                                    self.select_system();
-                                    ui.request_repaint();
-                                }
-
-                                let names: Vec<String> =
-                                    self.profiles.iter().map(|p| p.name.clone()).collect();
-                                for (i, name) in names.iter().enumerate() {
-                                    let active = self.selected == Selected::Profile(i);
-                                    let lines = self.profiles[i].content.lines().count();
+                            ui.column().w_fill().gap(4).children(|ui| {
+                                ui.text(format!("方案 · {}", self.profiles.len()))
+                                    .text_size(font_px(10.0))
+                                    .text_color(muted);
+                                ui.column().w_fill().gap(2).children(|ui| {
+                                    let system_active = self.selected == Selected::System;
+                                    let system_lines = self.system_lines;
                                     let (_, resp) = ui
                                         .row()
                                         .w_fill()
                                         .px(9)
                                         .py(7)
                                         .rounded(t.radius_md)
-                                        .bg(if active { t.glass_strong } else { clear })
-                                        .border(1, if active { t.glass_border } else { clear })
+                                        .bg(if system_active { t.glass_strong } else { clear })
+                                        .border(
+                                            1,
+                                            if system_active { t.glass_border } else { clear },
+                                        )
                                         .children_with_response(|ui| {
                                             ui.column().gap(0).children(|ui| {
-                                                ui.text(name)
+                                                ui.text("系统 hosts")
                                                     .text_size(font_px(12.0))
                                                     .font_weight(t.title_weight())
                                                     .letter_spacing(t.title_tracking())
-                                                    .text_color(if active { accent } else { text })
-                                                    .truncate();
-                                                ui.text(format!("{lines} 行"))
+                                                    .text_color(if system_active {
+                                                        accent
+                                                    } else {
+                                                        text
+                                                    });
+                                                ui.text(format!("{system_lines} 行"))
                                                     .text_size(font_px(9.0))
                                                     .text_color(muted);
                                             });
                                         });
                                     if resp.clicked() {
-                                        self.select_profile(i);
+                                        self.select_system();
                                         ui.request_repaint();
                                     }
+
+                                    let profiles: Vec<(String, usize)> = self
+                                        .profiles
+                                        .iter()
+                                        .map(|p| (p.name.clone(), p.content.lines().count()))
+                                        .collect();
+                                    for (i, (name, lines)) in profiles.iter().enumerate() {
+                                        let active = self.selected == Selected::Profile(i);
+                                        let (_, resp) = ui
+                                            .row()
+                                            .w_fill()
+                                            .px(9)
+                                            .py(7)
+                                            .rounded(t.radius_md)
+                                            .bg(if active { t.glass_strong } else { clear })
+                                            .border(1, if active { t.glass_border } else { clear })
+                                            .children_with_response(|ui| {
+                                                ui.column().gap(0).children(|ui| {
+                                                    ui.text(name)
+                                                        .text_size(font_px(12.0))
+                                                        .font_weight(t.title_weight())
+                                                        .letter_spacing(t.title_tracking())
+                                                        .text_color(if active {
+                                                            accent
+                                                        } else {
+                                                            text
+                                                        })
+                                                        .truncate();
+                                                    ui.text(format!("{lines} 行"))
+                                                        .text_size(font_px(9.0))
+                                                        .text_color(muted);
+                                                });
+                                            });
+                                        if resp.clicked() {
+                                            self.select_profile(i);
+                                            ui.request_repaint();
+                                        }
+                                    }
+                                });
+
+                                ui.separator();
+
+                                ui.text(format!("最近备份 · {}/{MAX_BACKUPS}", self.backups.len()))
+                                    .text_size(font_px(10.0))
+                                    .text_color(muted);
+                                if self.backups.is_empty() {
+                                    ui.column().w_fill().px(9).py(6).gap(2).children(|ui| {
+                                        ui.text("暂无备份")
+                                            .text_size(font_px(11.0))
+                                            .text_color(muted);
+                                        ui.text(format!("应用前自动备份，保留 {MAX_BACKUPS} 份"))
+                                            .text_size(font_px(9.0))
+                                            .text_color(muted);
+                                    });
+                                } else {
+                                    let backups: Vec<(String, usize)> = self
+                                        .backups
+                                        .iter()
+                                        .map(|b| (b.label.clone(), b.lines))
+                                        .collect();
+                                    ui.column().w_fill().gap(2).children(|ui| {
+                                        for (i, (label, lines)) in backups.iter().enumerate() {
+                                            let active = self.selected == Selected::Backup(i);
+                                            let meta = if i == 0 {
+                                                format!("{lines} 行 · 最新")
+                                            } else {
+                                                format!("{lines} 行")
+                                            };
+                                            let (_, resp) = ui
+                                                .row()
+                                                .w_fill()
+                                                .px(9)
+                                                .py(7)
+                                                .rounded(t.radius_md)
+                                                .bg(if active { t.glass_strong } else { clear })
+                                                .border(
+                                                    1,
+                                                    if active { t.glass_border } else { clear },
+                                                )
+                                                .children_with_response(|ui| {
+                                                    ui.column().gap(0).children(|ui| {
+                                                        ui.text(label)
+                                                            .text_size(font_px(11.0))
+                                                            .font_weight(t.title_weight())
+                                                            .text_color(if active {
+                                                                accent
+                                                            } else {
+                                                                text
+                                                            })
+                                                            .truncate();
+                                                        ui.text(meta)
+                                                            .text_size(font_px(9.0))
+                                                            .text_color(muted);
+                                                    });
+                                                });
+                                            if resp.clicked() {
+                                                self.select_backup(i);
+                                                ui.request_repaint();
+                                            }
+                                        }
+                                    });
                                 }
                             });
                         });
                     });
 
-                // 编辑器
+                // 编辑器 / 备份预览
+                let is_backup = matches!(self.selected, Selected::Backup(_));
+                let badge = if is_backup {
+                    "只读备份"
+                } else if self.dirty {
+                    "未保存"
+                } else {
+                    "已保存"
+                };
+                let badge_color = if !is_backup && self.dirty {
+                    accent
+                } else {
+                    muted
+                };
+                let selected_path = self.selected_path();
                 t.card(ui.column().w_fill().h_fill().p(11).gap(6), t.radius)
                     .children(|ui| {
                         ui.row()
@@ -463,21 +756,24 @@ impl HostsState {
                                     .font_weight(t.title_weight())
                                     .letter_spacing(t.title_tracking())
                                     .text_color(text);
-                                ui.text(if self.dirty { "未保存" } else { "已保存" })
+                                ui.text(badge)
                                     .text_size(font_px(10.0))
-                                    .text_color(if self.dirty { accent } else { muted });
+                                    .text_color(badge_color);
                             });
-                        ui.text(self.system_path.display().to_string())
+                        ui.text(selected_path.display().to_string())
                             .text_size(font_px(9.0))
                             .text_color(muted)
                             .truncate();
-                        let input = ui
+                        let mut input = ui
                             .textarea(&mut self.draft)
                             .multiline(10)
                             .mono()
                             .w_fill()
-                            .response();
-                        if input.changed() {
+                            .h_fill();
+                        if is_backup {
+                            input = input.read_only();
+                        }
+                        if input.response().changed() && !is_backup {
                             self.dirty = true;
                             self.needs_admin = false;
                             self.set_status("已修改，保存方案或应用到系统", StatusKind::Info);
@@ -498,14 +794,48 @@ impl HostsState {
                                 ui.request_repaint();
                             }
                         });
-                        ui.text(format!("方案目录：{}", self.profiles_dir.display()))
-                            .text_size(font_px(9.0))
-                            .text_color(muted)
-                            .truncate();
+                        ui.text(format!(
+                            "方案目录：{}（备份自动保留最近 {MAX_BACKUPS} 份）",
+                            self.profiles_dir.display()
+                        ))
+                        .text_size(font_px(9.0))
+                        .text_color(muted)
+                        .truncate();
                     });
             });
         });
     }
+}
+
+fn parse_backup_timestamp_ms(path: &Path) -> u128 {
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        && let Some(raw) = stem.strip_prefix("hosts-")
+        && !raw.is_empty()
+        && raw.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(value) = raw.parse::<u128>()
+    {
+        return if value < 100_000_000_000 {
+            value.saturating_mul(1000)
+        } else {
+            value
+        };
+    }
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+fn format_backup_labels(ts_ms: u128) -> (String, String) {
+    let millis = ts_ms.min(u64::MAX as u128) as u64;
+    let time = UNIX_EPOCH + Duration::from_millis(millis);
+    let dt: chrono::DateTime<chrono::Local> = time.into();
+    (
+        dt.format("%m-%d %H:%M:%S").to_string(),
+        dt.format("%Y-%m-%d %H:%M:%S").to_string(),
+    )
 }
 
 fn appdata_dir() -> PathBuf {
@@ -671,6 +1001,104 @@ mod tests {
         assert_eq!(hosts.profiles[0].content, "127.0.0.1 hosted\n");
         hosts.select_system();
         assert_eq!(hosts.draft, "127.0.0.1 localhost\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backups_keep_only_latest_three() {
+        let dir = temp_dir("limit");
+        let system = dir.join("hosts");
+        fs::write(&system, "127.0.0.1 v0\n").unwrap();
+        let profiles = dir.join("profiles");
+        let mut hosts = HostsState::with_paths(system.clone(), profiles.clone());
+
+        for v in 1..=5 {
+            hosts.draft = format!("127.0.0.1 v{v}\n");
+            hosts.apply();
+        }
+
+        assert_eq!(hosts.backups.len(), MAX_BACKUPS);
+        let disk_count = fs::read_dir(profiles.join("backups"))
+            .unwrap()
+            .flatten()
+            .count();
+        assert_eq!(disk_count, MAX_BACKUPS);
+        assert_eq!(hosts.backups[0].content, "127.0.0.1 v4\n");
+        assert_eq!(hosts.backups[1].content, "127.0.0.1 v3\n");
+        assert_eq!(hosts.backups[2].content, "127.0.0.1 v2\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_prunes_legacy_backups_to_latest_three() {
+        let dir = temp_dir("legacy-prune");
+        let system = dir.join("hosts");
+        fs::write(&system, "127.0.0.1 current\n").unwrap();
+        let profiles = dir.join("profiles");
+        let backups_dir = profiles.join("backups");
+        fs::create_dir_all(&backups_dir).unwrap();
+
+        for s in 1..=5 {
+            fs::write(
+                backups_dir.join(format!("hosts-{}.bak", 1_700_000_000 + s)),
+                format!("127.0.0.1 legacy{s}\n"),
+            )
+            .unwrap();
+        }
+
+        let hosts = HostsState::with_paths(system, profiles);
+        assert_eq!(hosts.backups.len(), MAX_BACKUPS);
+        let disk_count = fs::read_dir(&backups_dir).unwrap().flatten().count();
+        assert_eq!(disk_count, MAX_BACKUPS);
+        assert_eq!(hosts.backups[0].content, "127.0.0.1 legacy5\n");
+        assert_eq!(hosts.backups[1].content, "127.0.0.1 legacy4\n");
+        assert_eq!(hosts.backups[2].content, "127.0.0.1 legacy3\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_and_restore_backup() {
+        let dir = temp_dir("restore");
+        let system = dir.join("hosts");
+        fs::write(&system, "127.0.0.1 original\n").unwrap();
+        let mut hosts = HostsState::with_paths(system.clone(), dir.join("profiles"));
+
+        hosts.draft = "127.0.0.1 changed\n".to_string();
+        hosts.apply();
+        assert_eq!(fs::read_to_string(&system).unwrap(), "127.0.0.1 changed\n");
+        assert_eq!(hosts.backups.len(), 1);
+
+        hosts.select_backup(0);
+        assert_eq!(hosts.selected, Selected::Backup(0));
+        assert_eq!(hosts.draft, "127.0.0.1 original\n");
+
+        hosts.restore_backup(0);
+        assert_eq!(fs::read_to_string(&system).unwrap(), "127.0.0.1 original\n");
+        assert_eq!(hosts.selected, Selected::System);
+        assert_eq!(hosts.draft, "127.0.0.1 original\n");
+        assert_eq!(hosts.backups.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manual_backup_and_delete_backup() {
+        let dir = temp_dir("manual-delete");
+        let system = dir.join("hosts");
+        fs::write(&system, "127.0.0.1 snap\n").unwrap();
+        let profiles = dir.join("profiles");
+        let mut hosts = HostsState::with_paths(system, profiles.clone());
+
+        assert!(hosts.backups.is_empty());
+        hosts.backup_now();
+        assert_eq!(hosts.backups.len(), 1);
+        let backup_path = hosts.backups[0].path.clone();
+        assert!(backup_path.exists());
+
+        hosts.select_backup(0);
+        hosts.delete_backup(0);
+        assert!(hosts.backups.is_empty());
+        assert!(!backup_path.exists());
+        assert_eq!(hosts.selected, Selected::System);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -16,7 +16,7 @@ pub fn plugins() -> Vec<Plugin> {
             "hosts",
             "H",
             "Hosts 切换",
-            "保存并切换多套 Hosts 方案；写入前预览、校验与备份。",
+            "保存并切换多套 Hosts 方案；写入前预览、校验、自动备份与恢复。",
             category::NETWORK,
             "hosts dns 域名 网络 切换 方案",
             PluginKind::Hosts,
