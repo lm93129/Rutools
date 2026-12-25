@@ -112,7 +112,7 @@ fn general_page(ui: &mut Ui<'_>, state: &mut State, t: &Tokens) {
                     ui,
                     t,
                     "开机自动启动",
-                    "登录系统时自动运行 rutools；写入当前用户的启动项。",
+                    "登录系统时自动在后台运行 rutools（不显示主界面）；写入当前用户的启动项。",
                 );
                 ui.row().items_center().gap(8).children(|ui| {
                     ui.text(if auto { "已启用" } else { "未启用" })

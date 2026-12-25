@@ -5,12 +5,15 @@
 
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const VALUE_NAME: &str = "rutools";
+/// 开机启动及后台重启时传入的隐藏主界面参数。
+pub const START_HIDDEN_ARG: &str = "--start-hidden";
 
 /// `HKEY_CURRENT_USER` 在 64 位下是符号扩展后的预定义句柄。
 const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
 const KEY_QUERY_VALUE: u32 = 0x0001;
 const KEY_SET_VALUE: u32 = 0x0002;
 const REG_SZ: u32 = 1;
+const REG_EXPAND_SZ: u32 = 2;
 const ERROR_SUCCESS: i32 = 0;
 const ERROR_FILE_NOT_FOUND: i32 = 2;
 
@@ -120,14 +123,106 @@ pub fn set(on: bool) -> Result<(), String> {
     }
 }
 
-/// 写进注册表的命令行：带引号的 exe 绝对路径。
+/// 写进注册表的命令行：带引号的 exe 绝对路径 + 默认后台启动参数。
 pub fn command_line() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
-    Some(quote(&exe.to_string_lossy()))
+    Some(format_command(&exe.to_string_lossy()))
 }
 
-fn quote(path: &str) -> String {
-    format!("\"{path}\"")
+/// 若当前程序已登记开机启动但缺少 `--start-hidden`，自动补全启动参数。
+pub fn sync_if_enabled() {
+    let (Some(existing), Ok(exe)) = (read_command(), std::env::current_exe()) else {
+        return;
+    };
+    if needs_hidden_arg_migration(&existing, &exe.to_string_lossy()) {
+        let _ = set(true);
+    }
+}
+
+fn read_command() -> Option<String> {
+    unsafe {
+        let key_path = wide(RUN_KEY);
+        let mut key = 0isize;
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            key_path.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut key,
+        ) != ERROR_SUCCESS
+        {
+            return None;
+        }
+        let name = wide(VALUE_NAME);
+        let mut value_type = 0u32;
+        let mut size = 0u32;
+        let rc = RegQueryValueExW(
+            key,
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut value_type,
+            std::ptr::null_mut(),
+            &mut size,
+        );
+        if rc != ERROR_SUCCESS || size == 0 || (value_type != REG_SZ && value_type != REG_EXPAND_SZ)
+        {
+            RegCloseKey(key);
+            return None;
+        }
+        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+        let rc = RegQueryValueExW(
+            key,
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut value_type,
+            buf.as_mut_ptr().cast(),
+            &mut size,
+        );
+        RegCloseKey(key);
+        if rc != ERROR_SUCCESS || (value_type != REG_SZ && value_type != REG_EXPAND_SZ) {
+            return None;
+        }
+        let len = (size as usize / 2).min(buf.len());
+        let units = &buf[..len];
+        let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+        Some(String::from_utf16_lossy(&units[..end]))
+    }
+}
+
+fn format_command(path: &str) -> String {
+    format!("\"{path}\" {START_HIDDEN_ARG}")
+}
+
+fn split_command_exe(command: &str) -> Option<(&str, &str)> {
+    let trimmed = command.trim();
+    if let Some(after_quote) = trimmed.strip_prefix('"') {
+        let close = after_quote.find('"')?;
+        Some((&after_quote[..close], &after_quote[close + 1..]))
+    } else {
+        match trimmed.find(char::is_whitespace) {
+            Some(pos) => Some((&trimmed[..pos], &trimmed[pos..])),
+            None => Some((trimmed, "")),
+        }
+    }
+}
+
+fn normalize_windows_path(path: &str) -> String {
+    let trimmed = path.trim();
+    let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    stripped.replace('/', "\\")
+}
+
+fn needs_hidden_arg_migration(existing: &str, current_exe: &str) -> bool {
+    let Some((exe_path, rest_args)) = split_command_exe(existing) else {
+        return false;
+    };
+    if !normalize_windows_path(exe_path).eq_ignore_ascii_case(&normalize_windows_path(current_exe))
+    {
+        return false;
+    }
+    !rest_args
+        .split_whitespace()
+        .any(|arg| arg == START_HIDDEN_ARG)
 }
 
 #[cfg(test)]
@@ -135,19 +230,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn command_is_quoted() {
+    fn command_includes_quotes_and_start_hidden() {
         assert_eq!(
-            quote(r"C:\Program Files\rutools.exe"),
-            r#""C:\Program Files\rutools.exe""#
+            format_command(r"C:\Program Files\rutools.exe"),
+            r#""C:\Program Files\rutools.exe" --start-hidden"#
         );
     }
 
     #[test]
-    fn current_command_has_quotes() {
+    fn current_command_has_quotes_and_hidden_arg() {
         if let Some(command) = command_line() {
             assert!(command.starts_with('\"'));
-            assert!(command.ends_with('\"'));
-            assert!(command.len() > 2);
+            assert!(command.ends_with(&format!(" {START_HIDDEN_ARG}")));
+            assert!(command.len() > START_HIDDEN_ARG.len() + 3);
         }
+    }
+
+    #[test]
+    fn migration_matches_same_exe_missing_hidden_arg() {
+        let current = r"C:\Apps\rutools.exe";
+        assert!(needs_hidden_arg_migration(
+            r#""C:\Apps\rutools.exe""#,
+            current
+        ));
+        assert!(needs_hidden_arg_migration(r"C:\Apps\rutools.exe", current));
+        assert!(needs_hidden_arg_migration(
+            r#""c:/apps/rutools.exe" --updated"#,
+            current
+        ));
+        assert!(needs_hidden_arg_migration(
+            r#""\\?\C:\Apps\rutools.exe""#,
+            current
+        ));
+    }
+
+    #[test]
+    fn migration_skips_when_already_hidden_other_exe_or_malformed() {
+        let current = r"C:\Apps\rutools.exe";
+        assert!(!needs_hidden_arg_migration(
+            r#""C:\Apps\rutools.exe" --start-hidden"#,
+            current
+        ));
+        assert!(!needs_hidden_arg_migration(
+            r#""C:\Apps\rutools.exe" --updated --start-hidden"#,
+            current
+        ));
+        assert!(!needs_hidden_arg_migration(
+            r#""D:\Other\rutools.exe""#,
+            current
+        ));
+        assert!(!needs_hidden_arg_migration(
+            r#""C:\Apps\rutools.exe"#,
+            current
+        ));
     }
 }

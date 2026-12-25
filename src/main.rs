@@ -25,7 +25,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     updater::apply::cleanup_after_update();
     let flags = ui::LaunchFlags {
         updated: args.iter().any(|arg| arg == "--updated"),
-        start_hidden: args.iter().any(|arg| arg == "--start-hidden"),
+        start_hidden: args
+            .iter()
+            .any(|arg| arg == platform::autostart::START_HIDDEN_ARG),
     };
     ui::run(flags)
 }

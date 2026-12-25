@@ -35,7 +35,7 @@ use crate::updater::state::{JustUpdated, UpdatePhase};
 use crate::updater::{self, UpdateManager};
 use items::Item;
 
-/// 启动参数标记（由更新助手重启时传入）。
+/// 启动参数标记（由开机自启或更新助手重启时传入）。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LaunchFlags {
     pub updated: bool,
@@ -425,8 +425,8 @@ struct State {
     announced_update_version: Option<String>,
     /// 用户点击「重启并更新」后，交给 `update` 阶段释放单实例锁并启动助手。
     pending_apply_update: bool,
-    /// 启动后首帧隐藏到托盘（用于 `--start-hidden`，避开 CPUI 初始隐藏无法显示的问题）。
-    start_hidden_pending: bool,
+    /// 以隐藏模式启动后，待首轮托盘初始化完毕检查是否托盘与热键均不可用，若均不可用则兜底显示主窗口。
+    start_hidden_fallback_check: bool,
     /// 已经设过系统圆角的窗口句柄：DWM 属性每个窗口设一次就够。
     rounded: Vec<isize>,
     /// 主窗下一次绘制时重新居中（只在它从隐藏恢复时置位）。
@@ -782,6 +782,7 @@ impl State {
             self.main_visible = true;
             self.place_main = true;
         }
+        app.show_window(Window::MAIN);
         app.focus_window_with_token(Window::MAIN, token);
     }
 
@@ -1965,13 +1966,6 @@ impl App for State {
             self.focus_main(app, activation.activation_token());
         }
 
-        if std::mem::take(&mut self.start_hidden_pending)
-            && self.store.toggles.tray
-            && self.tray.is_some()
-        {
-            self.hide_main_window(app);
-        }
-
         // 若存在刚更新完成的说明且主窗口当前可见，弹出一次更新说明。
         if self.main_visible
             && self.update_dialog.is_none()
@@ -2125,6 +2119,13 @@ impl App for State {
             self.tray_tried = false;
             self.tray_update_version = None;
         }
+        if std::mem::take(&mut self.start_hidden_fallback_check)
+            && !self.main_visible
+            && self.tray.is_none()
+            && !self.hotkey_ok
+        {
+            self.show_main(app);
+        }
         if self.tray.is_some() && self.tray_update_version != offered_version {
             self.tray_update_version = offered_version.clone();
             self.sync_tray_menu(self.tray_update_version.as_deref());
@@ -2244,14 +2245,17 @@ pub fn run(flags: LaunchFlags) -> Result<(), Box<dyn std::error::Error>> {
         store.set_theme(theme_id);
     }
     let tokens = crate::theme::at(theme_index).tokens;
+    crate::platform::autostart::sync_if_enabled();
     let autostart_on = crate::platform::autostart::enabled();
+    let start_hidden = flags.start_hidden && (store.toggles.tray || hotkey_ok);
     let base = Options::new("rutools")
         .size(MAIN_SIZE.0 as u32, MAIN_SIZE.1 as u32)
         .themes(tokens.cpui(), tokens.cpui());
     let mut options = crate::theme::ui_font(base)
         .decorations(false)
         .transparent(true)
-        .resizable(false);
+        .resizable(false)
+        .visible(!start_hidden);
     // 标题栏与任务栏图标：与 exe 嵌入图标及托盘同源。
     if let Some(icon) = app_icon() {
         options = options.icon(icon);
@@ -2295,12 +2299,12 @@ pub fn run(flags: LaunchFlags) -> Result<(), Box<dyn std::error::Error>> {
             tray_update_version: None,
             announced_update_version: None,
             pending_apply_update: false,
-            start_hidden_pending: flags.start_hidden,
+            start_hidden_fallback_check: start_hidden,
             rounded: Vec::new(),
-            // 主窗随 cpui::run 一起显示：第一帧就摆正中。
+            // 首次显示（无论启动直接显示还是后续从托盘/热键唤出）都摆正中。
             place_main: true,
             place_palette: false,
-            main_visible: true,
+            main_visible: !start_hidden,
             main_maximized: false,
             main_restore_pos: None,
             palette_visible: false,

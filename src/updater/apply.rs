@@ -400,7 +400,7 @@ pub fn run_apply_update(args: &[String]) -> i32 {
         Ok(()) => {
             let mut launch_args = vec!["--updated".to_string()];
             if parsed.relaunch_hidden {
-                launch_args.push("--start-hidden".to_string());
+                launch_args.push(crate::platform::autostart::START_HIDDEN_ARG.to_string());
             }
             launch_target(&parsed.target, &launch_args, parsed.elevated);
             0
