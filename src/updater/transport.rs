@@ -21,7 +21,15 @@ pub const PROXY_PRESETS: [&str; 3] = [
     "https://gh-proxy.org/",
     "https://ghfast.top/",
 ];
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub const PLATFORM_KEY: &str = "windows-x86_64";
+#[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+pub const PLATFORM_KEY: &str = "windows-aarch64";
+#[cfg(not(all(
+    target_os = "windows",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+compile_error!("当前仅支持 windows-x86_64 与 windows-aarch64 目标平台");
 
 pub const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_BINARY_BYTES: usize = 128 * 1024 * 1024;
@@ -387,6 +395,12 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[test]
+    fn platform_key_matches_target_arch() {
+        let expected = format!("windows-{}", std::env::consts::ARCH);
+        assert_eq!(PLATFORM_KEY, expected);
     }
 
     #[test]

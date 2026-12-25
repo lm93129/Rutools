@@ -127,7 +127,7 @@ fn info_card(ui: &mut Ui<'_>, t: &Tokens, version: &str) {
             ui.separator();
             info_row(ui, t, "界面框架", "CPU 软件渲染 · 自绘无边框");
             ui.separator();
-            info_row(ui, t, "运行平台", "Windows 10 / 11 · 本地运行");
+            info_row(ui, t, "运行平台", crate::platform::platform_summary());
             ui.separator();
             info_row(ui, t, "内置条目", &format!("{} 个插件", PLUGINS.len()));
             ui.separator();

@@ -29,18 +29,15 @@ impl InfoRow {
 }
 
 /// 把主版本号转成 Windows 的市场名；未知版本返回通用描述。
+#[allow(dead_code)]
 pub fn windows_name(major: u32, minor: u32, build: u32) -> String {
-    let base = match (major, minor) {
-        (10, _) if build >= 22000 => "Windows 11",
-        (10, _) => "Windows 10",
-        (6, 3) => "Windows 8.1",
-        (6, 2) => "Windows 8",
-        (6, 1) => "Windows 7",
-        (6, 0) => "Windows Vista",
-        (5, 1) => "Windows XP",
-        _ => return format!("Windows（未知版本 {major}.{minor}）"),
-    };
-    format!("{base}（内核 {major}.{minor}.{build}）")
+    crate::platform::OsVersion {
+        major,
+        minor,
+        build,
+        is_server: false,
+    }
+    .detailed_label()
 }
 
 /// 把字节数格式化成 GiB 文本。
@@ -97,17 +94,6 @@ pub fn architecture() -> &'static str {
 type Handle = isize;
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct OsVersionInfoW {
-    size: u32,
-    major: u32,
-    minor: u32,
-    build: u32,
-    platform: u32,
-    csd: [u16; 128],
-}
-
-#[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct MemoryStatusEx {
     length: u32,
@@ -123,7 +109,6 @@ struct MemoryStatusEx {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn GetVersionExW(info: *mut OsVersionInfoW) -> i32;
     fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
     fn GetSystemDefaultLCID() -> u32;
     fn GetTickCount64() -> u64;
@@ -146,22 +131,11 @@ const SM_CXSCREEN: i32 = 0;
 const SM_CYSCREEN: i32 = 1;
 const LOGPIXELSX: i32 = 88;
 
-/// 系统版本：内核版本号与市场名。
+/// 系统版本：内核版本号与市场名（复用 `platform::os_version` 的真实版本探测）。
 pub fn os_version() -> String {
-    let mut info = OsVersionInfoW {
-        size: std::mem::size_of::<OsVersionInfoW>() as u32,
-        major: 0,
-        minor: 0,
-        build: 0,
-        platform: 0,
-        csd: [0; 128],
-    };
-    // SAFETY: 结构体按 API 要求先写好 size，缓冲区是本地数组。
-    let ok = unsafe { GetVersionExW(&mut info) };
-    if ok == 0 {
-        return "未取到".to_string();
-    }
-    windows_name(info.major, info.minor, info.build)
+    crate::platform::os_version()
+        .map(crate::platform::OsVersion::detailed_label)
+        .unwrap_or_else(|| "未取到".to_string())
 }
 
 /// 物理内存总量与当前可用量。
@@ -474,6 +448,19 @@ mod tests {
             dpi: 0,
         };
         assert_eq!(zero.scale_percent(), 100);
+    }
+
+    #[test]
+    fn os_version_reports_real_kernel_without_windows8_lie() {
+        let version = os_version();
+        assert!(
+            !version.contains("Windows 8") && !version.contains("6.2.9200"),
+            "不应再将 Win10/11 误报为 Windows 8: {version}"
+        );
+        assert!(
+            version.contains("内核 10."),
+            "当前运行环境应包含真实内核主版本 10.: {version}"
+        );
     }
 
     #[test]

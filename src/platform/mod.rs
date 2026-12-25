@@ -1,4 +1,4 @@
-//! Windows 平台底层能力：窗口与进程、Shell 与注册表、剪贴板、图标提取、开机自启、全屏检测与 DIB 解码。
+//! Windows 平台底层能力：窗口与进程、Shell 与注册表、剪贴板、图标提取、开机自启、全屏检测、系统版本与 DIB 解码。
 //!
 //! 直接用系统 DLL 的导出函数，不引入额外的 windows crate；
 //! 所有指针参数都在调用点说明来源与生命周期。
@@ -8,6 +8,7 @@ pub mod clipboard;
 pub mod dib;
 pub mod fullscreen;
 pub mod icons;
+pub mod os;
 pub mod shell;
 pub mod window;
 
@@ -26,6 +27,7 @@ pub use clipboard::{
     set_clipboard_text,
 };
 pub use icons::{apps_folder_icons, file_icon, file_type_icon};
+pub use os::{OsVersion, ensure_supported_os, os_version, platform_summary, show_error_dialog};
 pub use shell::{app_paths, open_path, open_terminal, recycle_path, reveal_path, shell_execute};
 pub use window::{
     WindowInfo, activate_window, begin_alt_space_capture, cursor_pos, end_alt_space_capture,

@@ -22,6 +22,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.iter().any(|arg| arg == "--scan") {
         return diag::scan_stats();
     }
+    if let Err(msg) = platform::ensure_supported_os() {
+        platform::show_error_dialog("Rutools - 不支持的系统版本", &msg);
+        return Err(msg.into());
+    }
     updater::apply::cleanup_after_update();
     let flags = ui::LaunchFlags {
         updated: args.iter().any(|arg| arg == "--updated"),
