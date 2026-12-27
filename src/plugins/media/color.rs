@@ -341,6 +341,7 @@ pub fn cursor_position() -> Option<(i32, i32)> {
             fn GetCursorPos(point: *mut Point) -> i32;
         }
         let mut point = Point { x: 0, y: 0 };
+        // SAFETY: point 为本地栈上可写 Point 缓冲，GetCursorPos 在调用期间仅写入该结构体。
         let ok = unsafe { GetCursorPos(&mut point) };
         if ok != 0 {
             Some((point.x, point.y))
@@ -362,7 +363,9 @@ pub fn corner_position() -> (i32, i32) {
         unsafe extern "system" {
             fn GetSystemMetrics(index: i32) -> i32;
         }
+        // SAFETY: GetSystemMetrics 为无指针纯查询接口，参数为合法屏幕尺寸索引（0/1）。
         let width = unsafe { GetSystemMetrics(0) };
+        // SAFETY: GetSystemMetrics 为无指针纯查询接口，参数为合法屏幕尺寸索引（0/1）。
         let height = unsafe { GetSystemMetrics(1) };
         if width <= 0 || height <= 0 {
             return (600, 400);
@@ -388,11 +391,14 @@ pub fn sample_pixel(x: i32, y: i32) -> Option<Rgb> {
         unsafe extern "system" {
             fn GetPixel(hdc: isize, x: i32, y: i32) -> u32;
         }
+        // SAFETY: 传入 0 获取主屏幕 DC，非零返回后在下面读取像素并立即经由 ReleaseDC 释放。
         let hdc = unsafe { GetDC(0) };
         if hdc == 0 {
             return None;
         }
+        // SAFETY: hdc 经 GetDC(0) 取得且已校验非零。
         let value = unsafe { GetPixel(hdc, x, y) };
+        // SAFETY: 释放上面由 GetDC(0) 取得的屏幕 DC。
         unsafe {
             ReleaseDC(0, hdc);
         }

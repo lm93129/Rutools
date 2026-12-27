@@ -39,6 +39,8 @@ unsafe extern "system" {
 
 /// 当前前台窗口是否是全屏应用。
 pub fn active() -> bool {
+    // SAFETY: 传入的 hwnd/monitor 在使用前已做非零校验，class、window、info 均为本地
+    // 已初始化缓冲（info.cb_size 已设），长度参数与缓冲容量严格匹配。
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd == 0 {

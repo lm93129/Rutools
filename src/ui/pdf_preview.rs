@@ -52,7 +52,7 @@ impl PdfPreviewError {
 /// WinRT 需要调用线程进入 COM apartment；预览 worker 线程可能还没有。
 fn ensure_apartment() {
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
-    // S_FALSE / RPC_E_CHANGED_MODE（已经初始化）都可以继续使用 WinRT。
+    // SAFETY: 仅在当前预览 worker 线程初始化 COM MTA，S_FALSE / RPC_E_CHANGED_MODE 均安全忽略。
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
 }
 

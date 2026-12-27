@@ -1,10 +1,6 @@
-//! 收藏、最近使用与设置的本地持久化。
+//! 收藏、最近使用与设置的本地持久化（`%APPDATA%\rutools\state.tsv`，一行一条，未知标签向后兼容忽略）。
 //!
-//! 文件位置：`%APPDATA%\rutools\state.tsv`，一行一条，格式固定：
-//! `fav\t<item-id>`、`recent\t<item-id>\t<unix 秒>`、`theme\t<id>`、
-//! `font\t<0|1|2>`、`key\t<name>\t<value>`、`pref\t<key>\t<0|1>`、
-//! `quick\t<name>\t<path>`。
-//! item-id 同时覆盖工具与插件，所以收藏/最近使用不会因条目顺序调整而失效。
+//! `item-id` 同时覆盖工具与插件，因此收藏与最近使用不会因条目顺序调整而失效。
 
 use std::fs;
 use std::path::{Path, PathBuf};

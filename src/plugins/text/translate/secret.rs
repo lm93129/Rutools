@@ -144,6 +144,8 @@ fn protect(input: &[u8]) -> Result<Vec<u8>, String> {
     if ok == 0 || out.pb_data.is_null() {
         return Err("DPAPI 加密失败".to_string());
     }
+    // SAFETY: 已校验 CryptProtectData 成功且 out.pb_data 非空，out.cb_data 为其有效字节数；
+    // 拷贝完成后立即调用 LocalFree 释放。
     let bytes = unsafe {
         let slice = std::slice::from_raw_parts(out.pb_data, out.cb_data as usize);
         let vec = slice.to_vec();
@@ -180,6 +182,8 @@ fn unprotect(input: &[u8]) -> Result<Vec<u8>, String> {
     if ok == 0 || out.pb_data.is_null() {
         return Err("DPAPI 解密失败".to_string());
     }
+    // SAFETY: 已校验 CryptUnprotectData 成功且 out.pb_data 非空，out.cb_data 为其有效字节数；
+    // 拷贝完成后立即调用 LocalFree 释放。
     let bytes = unsafe {
         let slice = std::slice::from_raw_parts(out.pb_data, out.cb_data as usize);
         let vec = slice.to_vec();

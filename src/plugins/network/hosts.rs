@@ -917,6 +917,8 @@ fn run_as_admin() -> bool {
     } else {
         dir.as_ptr()
     };
+    // SAFETY: verb、file 均为以 NUL 结尾的 UTF-16 缓冲，dir 为 NUL 结尾指针或空指针，
+    // 在 ShellExecuteW 返回前保持有效。
     let result =
         unsafe { ShellExecuteW(0, verb.as_ptr(), file.as_ptr(), std::ptr::null(), dir, 1) };
     result > 32

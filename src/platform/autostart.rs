@@ -52,6 +52,8 @@ fn wide(text: &str) -> Vec<u16> {
 
 /// 当前是否已经登记了开机启动。
 pub fn enabled() -> bool {
+    // SAFETY: key_path 与 name 均为以 NUL 结尾的本地 UTF-16 缓冲，
+    // 打开的注册表句柄在返回前经由 RegCloseKey 关闭。
     unsafe {
         let key_path = wide(RUN_KEY);
         let mut key = 0isize;
@@ -83,6 +85,8 @@ pub fn enabled() -> bool {
 
 /// 打开或关闭开机启动；失败时返回可直接展示的中文原因。
 pub fn set(on: bool) -> Result<(), String> {
+    // SAFETY: key_path、name、data 均为以 NUL 结尾的本地 UTF-16 缓冲，
+    // 写入长度按 UTF-16 字节数 (data.len() * 2) 计算，句柄在所有返回路径上均关闭。
     unsafe {
         let key_path = wide(RUN_KEY);
         let mut key = 0isize;
@@ -140,6 +144,8 @@ pub fn sync_if_enabled() {
 }
 
 fn read_command() -> Option<String> {
+    // SAFETY: key_path 与 name 均为以 NUL 结尾的本地 UTF-16 缓冲，
+    // 打开的注册表句柄在所有返回路径上均经由 RegCloseKey 关闭。
     unsafe {
         let key_path = wide(RUN_KEY);
         let mut key = 0isize;

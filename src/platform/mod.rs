@@ -1,7 +1,4 @@
 //! Windows 平台底层能力：窗口与进程、Shell 与注册表、剪贴板、图标提取、开机自启、全屏检测、系统版本与 DIB 解码。
-//!
-//! 直接用系统 DLL 的导出函数，不引入额外的 windows crate；
-//! 所有指针参数都在调用点说明来源与生命周期。
 
 pub mod autostart;
 pub mod clipboard;

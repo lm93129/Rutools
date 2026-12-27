@@ -1,5 +1,4 @@
-//! P2-4 导出：Markdown（当前稿纸）与 JSON（全部非空白稿纸 + `exported_at`）。
-//! 不做 import。
+//! 导出：Markdown（当前稿纸）与 JSON（全部非空白稿纸 + `exported_at`），不支持导入。
 
 use chrono::{Local, TimeZone};
 use serde::Serialize;

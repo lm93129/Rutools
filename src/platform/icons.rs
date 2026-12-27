@@ -188,6 +188,7 @@ unsafe fn com_release(object: *mut core::ffi::c_void) {
     }
     // SAFETY: IUnknown::Release 固定在虚表第 3 项。
     let release: ComReleaseFn = unsafe { std::mem::transmute(*com_vtable(object).add(2)) };
+    // SAFETY: 调用方保证 COM 接口指针有效，且上行已从对应虚表槽位取出匹配签名的函数指针。
     unsafe { release(object) };
 }
 
@@ -195,6 +196,7 @@ unsafe fn shell_folder_enum(folder: *mut core::ffi::c_void) -> *mut core::ffi::c
     // SAFETY: IShellFolder::EnumObjects 紧跟在 ParseDisplayName 之后，是第 5 项（索引 4）。
     let enumerate: ComEnumObjectsFn = unsafe { std::mem::transmute(*com_vtable(folder).add(4)) };
     let mut out: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: 调用方保证 COM 接口指针有效，且上行已从对应虚表槽位取出匹配签名的函数指针。
     let hr = unsafe { enumerate(folder, 0, SHCONTF_FOLDERS | SHCONTF_NONFOLDERS, &mut out) };
     if hr < 0 { std::ptr::null_mut() } else { out }
 }
@@ -204,6 +206,7 @@ unsafe fn enum_next(list: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
     let next: ComNextFn = unsafe { std::mem::transmute(*com_vtable(list).add(3)) };
     let mut child: *mut core::ffi::c_void = std::ptr::null_mut();
     let mut fetched = 0u32;
+    // SAFETY: 调用方保证 COM 接口指针有效，且上行已从对应虚表槽位取出匹配签名的函数指针。
     let hr = unsafe { next(list, 1, &mut child, &mut fetched) };
     if hr < 0 || fetched == 0 {
         std::ptr::null_mut()
@@ -310,10 +313,11 @@ pub fn file_icon(path: &OsStr, max_side: u32) -> Option<(u32, u32, Vec<u8>)> {
     };
     if ok == 0 || info.h_icon == 0 {
         if std::env::var_os("RUTOOLS_ICON_DEBUG").is_some() {
+            // SAFETY: GetLastError 只读取当前线程最后一次 Win32 错误码，无指针或前置状态要求。
+            let err = unsafe { GetLastError() };
             eprintln!(
-                "icon: SHGetFileInfoW ok={ok} hicon={} err={} path={}",
+                "icon: SHGetFileInfoW ok={ok} hicon={} err={err} path={}",
                 info.h_icon,
-                unsafe { GetLastError() },
                 path.to_string_lossy()
             );
         }
@@ -361,10 +365,11 @@ pub fn file_type_icon(name: &str, is_dir: bool, max_side: u32) -> Option<(u32, u
     };
     if ok == 0 || info.h_icon == 0 {
         if std::env::var_os("RUTOOLS_ICON_DEBUG").is_some() {
+            // SAFETY: GetLastError 只读取当前线程最后一次 Win32 错误码，无指针或前置状态要求。
+            let err = unsafe { GetLastError() };
             eprintln!(
-                "icon: type probe failed ok={ok} hicon={} err={} name={name}",
-                info.h_icon,
-                unsafe { GetLastError() }
+                "icon: type probe failed ok={ok} hicon={} err={err} name={name}",
+                info.h_icon
             );
         }
         return None;
@@ -415,6 +420,7 @@ fn color_bitmap_rgba(bitmap: isize, max_side: u32) -> Option<(u32, u32, Vec<u8>)
     if screen == 0 {
         return None;
     }
+    // SAFETY: screen 已校验非零，返回的兼容 DC 在本函数所有返回路径上均会被 DeleteDC 释放。
     let dc = unsafe { CreateCompatibleDC(screen) };
     if dc == 0 {
         // SAFETY: screen 由 GetDC 取得。

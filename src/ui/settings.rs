@@ -2006,6 +2006,7 @@ pub(crate) fn open_target(target: &std::ffi::OsStr) -> Result<(), String> {
 
     let verb: Vec<u16> = "open\0".encode_utf16().collect();
     let file = wide(target);
+    // SAFETY: verb 与 file 均为以 NUL 结尾的本地 UTF-16 缓冲，在调用期间有效，其余指针参数传空。
     let result = unsafe {
         ShellExecuteW(
             0,

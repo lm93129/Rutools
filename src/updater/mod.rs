@@ -3,11 +3,6 @@
 //! - 静态清单（`latest.json` / `beta.json`）+ Stable/Beta 双通道 + GitHub 直连/加速代理多线路自动回退
 //! - Ed25519（绑定产物类型、版本号与 SHA-256）+ SHA-256 严格验签
 //! - 单文件绿色版防 TOCTOU 启动与原地原子替换、按需提权与降权重启
-//!
-//! 启用应用内更新前，请运行：
-//! `cargo run -- --update-keygen <离线主私钥文件>`
-//! 并将输出的 Base64 公钥填入下方 [`PUBKEYS`]（可同时填入离线备用公钥），
-//! 再将主私钥内容配置为 GitHub Actions Secret `RUTOOLS_UPDATE_SIGNING_KEY`。
 
 pub mod apply;
 pub mod cli;
