@@ -1,10 +1,11 @@
 //! Hosts 切换插件：保留多套方案，写入系统 hosts 前校验并备份。
 
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cpui::{Color, Ui};
+use cpui::{Color, Shortcut, Ui};
 
 use crate::theme::{Tokens, font_px};
 
@@ -773,7 +774,34 @@ impl HostsState {
                         if is_backup {
                             input = input.read_only();
                         }
-                        if input.response().changed() && !is_backup {
+                        let response = input.response();
+                        if !is_backup && ui.shortcut_pressed(Shortcut::command('/')) {
+                            if let Some(selection) = ui.text_selection(&response) {
+                                let (start, end) = comment_selection_range(
+                                    &self.draft,
+                                    selection.caret,
+                                    selection.anchor,
+                                );
+                                let (next, next_selection) = toggle_comments(
+                                    &self.draft,
+                                    start,
+                                    end,
+                                    selection.caret,
+                                    selection.anchor,
+                                );
+                                if next != self.draft {
+                                    let delta = next.len() as isize - self.draft.len() as isize;
+                                    let replacement_end = (end as isize + delta).max(start as isize) as usize;
+                                    ui.replace_text(&response, start..end, &next[start..replacement_end]);
+                                    ui.select_text(&response, next_selection);
+                                    self.dirty = true;
+                                    self.needs_admin = false;
+                                    self.set_status("已切换注释（Ctrl+/）", StatusKind::Info);
+                                    ui.request_repaint();
+                                }
+                            }
+                        }
+                        if response.changed() && !is_backup {
                             self.dirty = true;
                             self.needs_admin = false;
                             self.set_status("已修改，保存方案或应用到系统", StatusKind::Info);
@@ -795,7 +823,7 @@ impl HostsState {
                             }
                         });
                         ui.text(format!(
-                            "方案目录：{}（备份自动保留最近 {MAX_BACKUPS} 份）",
+                            "方案目录：{}（备份自动保留最近 {MAX_BACKUPS} 份） · Ctrl+/ 注释/取消注释",
                             self.profiles_dir.display()
                         ))
                         .text_size(font_px(9.0))
@@ -805,6 +833,141 @@ impl HostsState {
             });
         });
     }
+}
+
+/// 计算光标/选区覆盖的整行字节范围（含行首，不含行尾换行符）。
+fn comment_selection_range(text: &str, caret: usize, anchor: usize) -> (usize, usize) {
+    let sel_start = caret.min(anchor).min(text.len());
+    let sel_end = caret.max(anchor).min(text.len());
+    let start = text[..sel_start].rfind('\n').map_or(0, |i| i + 1);
+    let end = if sel_end > sel_start
+        && sel_end > 0
+        && text.as_bytes()[sel_end - 1] == b'\n'
+    {
+        sel_end - 1
+    } else {
+        text[sel_end..]
+            .find('\n')
+            .map_or(text.len(), |i| sel_end + i)
+    };
+    let (mut start, mut end) = (start, end.max(start));
+    // 光标停在末尾空行时回退到上一条非空行，方便直接注释 hosts 最后一条规则。
+    while start == end && text[start..end].trim().is_empty() && start > 0 {
+        let prev_end = start - 1;
+        start = text[..prev_end].rfind('\n').map_or(0, |i| i + 1);
+        end = prev_end;
+    }
+    (start, end)
+}
+
+/// 对 text[start..end] 覆盖的行切换 # 注释，返回新文本与映射后的选区。
+///
+/// 覆盖行全部已注释时取消注释，否则给未注释的非空行加上 "# "；空白行保持不变。
+/// caret/anchor 为原文本字节偏移，会跟随各行增删同步映射。
+pub fn toggle_comments(
+    text: &str,
+    start: usize,
+    end: usize,
+    caret: usize,
+    anchor: usize,
+) -> (String, Range<usize>) {
+    let start = start.min(text.len());
+    let end = end.min(text.len()).max(start);
+    if start == end {
+        return (text.to_string(), caret.min(anchor)..caret.max(anchor));
+    }
+
+    #[derive(Clone, Copy)]
+    enum LineKind {
+        Blank,
+        /// 已注释行，值为需删除的字节数（# 及至多一个空白）。
+        Commented(usize),
+        Plain,
+    }
+
+    let mut lines: Vec<(usize, usize, usize, LineKind)> = Vec::new();
+    let mut commented = 0usize;
+    let mut plain = 0usize;
+    let mut pos = start;
+    while pos < end {
+        let line_end = text[pos..end].find('\n').map_or(end, |i| pos + i);
+        let indent = text[pos..line_end]
+            .bytes()
+            .take_while(|b| matches!(b, b' ' | b'\t'))
+            .count();
+        let content = &text[pos + indent..line_end];
+        let kind = if content.is_empty() {
+            LineKind::Blank
+        } else if content.starts_with('#') {
+            let extra = usize::from(
+                content
+                    .as_bytes()
+                    .get(1)
+                    .is_some_and(|b| matches!(b, b' ' | b'\t')),
+            );
+            commented += 1;
+            LineKind::Commented(1 + extra)
+        } else {
+            plain += 1;
+            LineKind::Plain
+        };
+        lines.push((pos, line_end, pos + indent, kind));
+        pos = if line_end < end { line_end + 1 } else { end };
+    }
+
+    let uncomment = commented > 0 && plain == 0;
+    let mut out = String::with_capacity(text.len() + 2 * plain);
+    out.push_str(&text[..start]);
+    // (注释改动位置, 删除字节数, 行增量, 原行尾偏移)
+    let mut changes: Vec<(usize, usize, isize, usize)> = Vec::with_capacity(lines.len());
+    let mut total_delta = 0isize;
+    for (line_start, line_end, change_at, kind) in lines {
+        let (skip, delta) = match kind {
+            LineKind::Blank => (0, 0),
+            LineKind::Commented(remove) if uncomment => (remove, -(remove as isize)),
+            LineKind::Commented(_) => (0, 0),
+            LineKind::Plain if !uncomment => (0, 2),
+            LineKind::Plain => (0, 0),
+        };
+        out.push_str(&text[line_start..change_at]);
+        if !uncomment && matches!(kind, LineKind::Plain) {
+            out.push_str("# ");
+        }
+        out.push_str(&text[change_at + skip..line_end]);
+        if line_end < end {
+            out.push('\n');
+        }
+        total_delta += delta;
+        changes.push((change_at, skip, delta, line_end));
+    }
+    out.push_str(&text[end..]);
+
+    let map = |offset: usize| -> usize {
+        if offset < start {
+            return offset;
+        }
+        if offset >= end {
+            return (offset as isize + total_delta).max(0) as usize;
+        }
+        let mut prev_delta = 0isize;
+        for (change_at, skip, delta, line_end) in &changes {
+            if offset <= *line_end {
+                let mapped = if offset < *change_at {
+                    offset as isize + prev_delta
+                } else if offset < *change_at + skip {
+                    *change_at as isize + prev_delta
+                } else {
+                    offset as isize + prev_delta + delta
+                };
+                return mapped.max(0) as usize;
+            }
+            prev_delta += delta;
+        }
+        (offset as isize + total_delta).max(0) as usize
+    };
+    let a = map(caret.min(anchor));
+    let b = map(caret.max(anchor));
+    (out, a.min(b)..a.max(b))
 }
 
 fn parse_backup_timestamp_ms(path: &Path) -> u128 {
@@ -1102,5 +1265,54 @@ mod tests {
         assert!(!backup_path.exists());
         assert_eq!(hosts.selected, Selected::System);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn comment_selection_range_covers_whole_lines() {
+        let text = "127.0.0.1 a\n10.0.0.1 b\n# 127.0.0.1 c\n";
+        assert_eq!(comment_selection_range(text, 5, 5), (0, 11));
+        assert_eq!(comment_selection_range(text, 14, 18), (12, 22));
+        assert_eq!(comment_selection_range(text, 0, 23), (0, 22));
+        assert_eq!(comment_selection_range(text, 11, 12), (0, 11));
+        assert_eq!(comment_selection_range(text, 0, 0), (0, 11));
+        assert_eq!(comment_selection_range(text, text.len(), text.len()), (23, 36));
+    }
+
+    #[test]
+    fn toggle_comments_adds_and_removes_hash() {
+        let text = "127.0.0.1 localhost\n10.0.0.1 dev.local\n";
+        let (start, end) = comment_selection_range(text, 5, 5);
+        let (commented, sel) = toggle_comments(text, start, end, 5, 5);
+        assert_eq!(commented, "# 127.0.0.1 localhost\n10.0.0.1 dev.local\n");
+        assert_eq!(sel, 7..7);
+
+        let (uncommented, sel) = toggle_comments(&commented, start, end + 2, sel.start, sel.end);
+        assert_eq!(uncommented, text);
+        assert_eq!(sel, 5..5);
+    }
+
+    #[test]
+    fn toggle_comments_handles_multiline_and_blank_lines() {
+        let text = "127.0.0.1 a\n\n10.0.0.1 b\n";
+        let (commented, sel) = toggle_comments(text, 0, text.len() - 1, 2, 15);
+        assert_eq!(commented, "# 127.0.0.1 a\n\n# 10.0.0.1 b\n");
+        assert_eq!(&commented[sel.start..sel.end], "7.0.0.1 a\n\n# 10");
+
+        let (uncommented, sel) =
+            toggle_comments(&commented, 0, commented.len() - 1, sel.start, sel.end);
+        assert_eq!(uncommented, text);
+        assert_eq!(&uncommented[sel.start..sel.end], "7.0.0.1 a\n\n10");
+    }
+
+    #[test]
+    fn toggle_comments_mixed_keeps_existing_comments() {
+        let text = "# 127.0.0.1 a\n  #10.0.0.1 b\n10.0.0.2 c\n";
+        let (out, _) = toggle_comments(text, 0, text.len() - 1, 0, 0);
+        assert_eq!(out, "# 127.0.0.1 a\n  #10.0.0.1 b\n# 10.0.0.2 c\n");
+
+        let all_commented = "# 127.0.0.1 a\n  #10.0.0.1 b\n# 10.0.0.2 c\n";
+        let (out, _) = toggle_comments(all_commented, 0, all_commented.len() - 1, 0, 0);
+        assert_eq!(out, "127.0.0.1 a\n  10.0.0.1 b\n10.0.0.2 c\n");
+        assert!(validate_hosts(&out).is_empty());
     }
 }
