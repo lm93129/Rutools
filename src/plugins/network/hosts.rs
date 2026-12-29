@@ -775,30 +775,36 @@ impl HostsState {
                             input = input.read_only();
                         }
                         let response = input.response();
-                        if !is_backup && ui.shortcut_pressed(Shortcut::command('/')) {
-                            if let Some(selection) = ui.text_selection(&response) {
-                                let (start, end) = comment_selection_range(
-                                    &self.draft,
-                                    selection.caret,
-                                    selection.anchor,
+                        if !is_backup
+                            && ui.shortcut_pressed(Shortcut::command('/'))
+                            && let Some(selection) = ui.text_selection(&response)
+                        {
+                            let (start, end) = comment_selection_range(
+                                &self.draft,
+                                selection.caret,
+                                selection.anchor,
+                            );
+                            let (next, next_selection) = toggle_comments(
+                                &self.draft,
+                                start,
+                                end,
+                                selection.caret,
+                                selection.anchor,
+                            );
+                            if next != self.draft {
+                                let delta = next.len() as isize - self.draft.len() as isize;
+                                let replacement_end =
+                                    (end as isize + delta).max(start as isize) as usize;
+                                ui.replace_text(
+                                    &response,
+                                    start..end,
+                                    &next[start..replacement_end],
                                 );
-                                let (next, next_selection) = toggle_comments(
-                                    &self.draft,
-                                    start,
-                                    end,
-                                    selection.caret,
-                                    selection.anchor,
-                                );
-                                if next != self.draft {
-                                    let delta = next.len() as isize - self.draft.len() as isize;
-                                    let replacement_end = (end as isize + delta).max(start as isize) as usize;
-                                    ui.replace_text(&response, start..end, &next[start..replacement_end]);
-                                    ui.select_text(&response, next_selection);
-                                    self.dirty = true;
-                                    self.needs_admin = false;
-                                    self.set_status("已切换注释（Ctrl+/）", StatusKind::Info);
-                                    ui.request_repaint();
-                                }
+                                ui.select_text(&response, next_selection);
+                                self.dirty = true;
+                                self.needs_admin = false;
+                                self.set_status("已切换注释（Ctrl+/）", StatusKind::Info);
+                                ui.request_repaint();
                             }
                         }
                         if response.changed() && !is_backup {
@@ -840,10 +846,7 @@ fn comment_selection_range(text: &str, caret: usize, anchor: usize) -> (usize, u
     let sel_start = caret.min(anchor).min(text.len());
     let sel_end = caret.max(anchor).min(text.len());
     let start = text[..sel_start].rfind('\n').map_or(0, |i| i + 1);
-    let end = if sel_end > sel_start
-        && sel_end > 0
-        && text.as_bytes()[sel_end - 1] == b'\n'
-    {
+    let end = if sel_end > sel_start && sel_end > 0 && text.as_bytes()[sel_end - 1] == b'\n' {
         sel_end - 1
     } else {
         text[sel_end..]
@@ -1275,7 +1278,10 @@ mod tests {
         assert_eq!(comment_selection_range(text, 0, 23), (0, 22));
         assert_eq!(comment_selection_range(text, 11, 12), (0, 11));
         assert_eq!(comment_selection_range(text, 0, 0), (0, 11));
-        assert_eq!(comment_selection_range(text, text.len(), text.len()), (23, 36));
+        assert_eq!(
+            comment_selection_range(text, text.len(), text.len()),
+            (23, 36)
+        );
     }
 
     #[test]
