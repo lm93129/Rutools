@@ -133,6 +133,15 @@ pub fn reveal_path(path: &OsStr) -> bool {
     shell_execute(OsStr::new("explorer.exe"), Some(&arg), false)
 }
 
+/// 用 `shell:AppsFolder\<AUMID>` 启动商店 / UWP 应用。
+pub fn launch_shell_app(aumid: &str) -> bool {
+    if aumid.trim().is_empty() {
+        return false;
+    }
+    let arg = format!("shell:AppsFolder\\{aumid}");
+    shell_execute(OsStr::new("explorer.exe"), Some(OsStr::new(&arg)), false)
+}
+
 /// 打开文件或文件夹。
 pub fn open_path(path: &OsStr) -> bool {
     shell_execute(path, None, false)

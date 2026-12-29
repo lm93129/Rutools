@@ -126,6 +126,7 @@ fn palette_quick_launch_ui(
                         let placeholder = quick_glyph(entry);
                         let subtitle = quick_subtitle(&entry.path);
                         let is_plugin = entry.plugin_id().is_some();
+                        let is_store_app = store::quick_app_id(&entry.path).is_some();
                         let (_, tile) = ui
                             .column()
                             .w_fill()
@@ -182,12 +183,14 @@ fn palette_quick_launch_ui(
                                     outcome.launch =
                                         Some((entry.name.clone(), entry.path.clone(), false));
                                 }
-                                if ui.menu_item("以管理员身份运行").clicked() {
-                                    outcome.launch =
-                                        Some((entry.name.clone(), entry.path.clone(), true));
-                                }
-                                if ui.menu_item("打开所在位置").clicked() {
-                                    outcome.reveal = Some(entry.path.clone());
+                                if !is_store_app {
+                                    if ui.menu_item("以管理员身份运行").clicked() {
+                                        outcome.launch =
+                                            Some((entry.name.clone(), entry.path.clone(), true));
+                                    }
+                                    if ui.menu_item("打开所在位置").clicked() {
+                                        outcome.reveal = Some(entry.path.clone());
+                                    }
                                 }
                             }
                             if ui.menu_item("移除").danger().clicked() {
@@ -521,6 +524,18 @@ impl State {
                 self.add_quick_launch_paths(&[path], ui);
                 return true;
             }
+            if let launcher::Target::App(name) = &hit.target
+                && let Some(aumid) = self.launcher.app_shell_id(name)
+            {
+                self.add_quick_launch_entry(
+                    QuickLaunchEntry {
+                        name: hit.title.clone(),
+                        path: store::quick_app_path(&aumid),
+                    },
+                    ui,
+                );
+                return true;
+            }
             let notice = "该条目没有本地文件路径".to_string();
             self.last_launch = Some(notice.clone());
             ui.toast(notice);
@@ -746,7 +761,7 @@ impl State {
                 .collect();
             let icons: Vec<Option<Bitmap>> = entries
                 .iter()
-                .map(|entry| self.quick_launch_icon(&entry.path))
+                .map(|entry| self.quick_launch_icon(entry))
                 .collect();
             (entries, icons)
         } else {
@@ -1510,13 +1525,20 @@ impl State {
                     ui.toast(format!("内置应用不可用：{name}"));
                     ui.request_repaint();
                 }
-            } else if platform::shell_execute(Path::new(&path).as_os_str(), None, as_admin) {
-                let msg = format!("已启动 {name}");
-                self.last_launch = Some(msg);
-                self.hide_palette_after_launch(ui);
             } else {
-                ui.toast(format!("启动失败：{name}"));
-                ui.request_repaint();
+                let ok = if let Some(aumid) = store::quick_app_id(&path) {
+                    platform::launch_shell_app(aumid)
+                } else {
+                    platform::shell_execute(Path::new(&path).as_os_str(), None, as_admin)
+                };
+                if ok {
+                    let msg = format!("已启动 {name}");
+                    self.last_launch = Some(msg);
+                    self.hide_palette_after_launch(ui);
+                } else {
+                    ui.toast(format!("启动失败：{name}"));
+                    ui.request_repaint();
+                }
             }
             return;
         }

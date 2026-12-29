@@ -80,8 +80,7 @@ impl App {
                 if id.contains(":\\") && id.to_ascii_lowercase().ends_with(".exe") {
                     return platform::shell_execute(OsStr::new(id), None, as_admin);
                 }
-                let arg = format!("shell:AppsFolder\\{id}");
-                platform::shell_execute(OsStr::new("explorer.exe"), Some(OsStr::new(&arg)), false)
+                platform::launch_shell_app(id)
             }
         }
     }

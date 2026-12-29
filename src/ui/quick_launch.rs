@@ -7,6 +7,7 @@ use cpui::{Bitmap, CursorIcon, FileDialog, FileDialogOutcome, Response, Ui};
 use super::{State, items};
 use crate::platform;
 use crate::plugins::PLUGINS;
+use crate::search::apps::Target as AppTarget;
 use crate::store::{self, QuickLaunchEntry};
 use crate::theme::{Tokens, font_px};
 
@@ -27,6 +28,15 @@ impl State {
                 path: text,
             });
         }
+        self.add_quick_launch_entries(entries, ui);
+    }
+
+    /// 把一批条目加入快捷启动并给出提示。
+    pub(super) fn add_quick_launch_entries(
+        &mut self,
+        entries: Vec<QuickLaunchEntry>,
+        ui: &mut Ui<'_>,
+    ) {
         let total = entries.len();
         if total == 0 {
             return;
@@ -46,6 +56,11 @@ impl State {
         };
         ui.toast(msg).key(TOAST_KEY);
         ui.request_repaint();
+    }
+
+    /// 把单个条目加入快捷启动并给出提示。
+    pub(super) fn add_quick_launch_entry(&mut self, entry: QuickLaunchEntry, ui: &mut Ui<'_>) {
+        self.add_quick_launch_entries(vec![entry], ui);
     }
 
     /// 把一个内置应用/插件加入快捷启动并给出提示。
@@ -74,7 +89,8 @@ impl State {
     }
 
     /// 读取并缓存快捷启动条目的系统图标，避免每帧调用 SHGetFileInfoW。
-    pub(super) fn quick_launch_icon(&mut self, path: &str) -> Option<Bitmap> {
+    pub(super) fn quick_launch_icon(&mut self, entry: &QuickLaunchEntry) -> Option<Bitmap> {
+        let path = &entry.path;
         if store::quick_plugin_id(path).is_some() {
             return None;
         }
@@ -82,8 +98,25 @@ impl State {
         if let Some(cached) = self.quick_icons.get(&key) {
             return cached.clone();
         }
-        let bitmap = platform::file_icon(Path::new(path).as_os_str(), 40)
-            .and_then(|(w, h, rgba)| Bitmap::from_rgba(w, h, rgba));
+        let bitmap = if let Some(aumid) = store::quick_app_id(path) {
+            // 商店应用复用应用索引里已补齐的图标，缺失时按显示名枚举一次 AppsFolder。
+            let from_index = self
+                .launcher
+                .apps
+                .apps
+                .iter()
+                .find(|app| matches!(&app.target, AppTarget::ShellParse(id) if id == aumid))
+                .and_then(|app| app.icon.clone());
+            from_index.or_else(|| {
+                platform::apps_folder_icons(40, |name| name.eq_ignore_ascii_case(&entry.name))
+                    .into_iter()
+                    .next()
+                    .and_then(|(_, (w, h, rgba))| Bitmap::from_rgba(w, h, rgba))
+            })
+        } else {
+            platform::file_icon(Path::new(path).as_os_str(), 40)
+                .and_then(|(w, h, rgba)| Bitmap::from_rgba(w, h, rgba))
+        };
         self.quick_icons.insert(key, bitmap.clone());
         bitmap
     }
@@ -189,7 +222,7 @@ impl State {
             let entries = self.store.quick_launch.clone();
             let icons: Vec<Option<Bitmap>> = entries
                 .iter()
-                .map(|entry| self.quick_launch_icon(&entry.path))
+                .map(|entry| self.quick_launch_icon(entry))
                 .collect();
 
             let mut to_launch: Option<(String, String, bool)> = None;
@@ -202,6 +235,7 @@ impl State {
                         let subtitle = quick_subtitle(&entry.path);
                         let placeholder = quick_glyph(&entry);
                         let is_plugin = entry.plugin_id().is_some();
+                        let is_store_app = store::quick_app_id(&entry.path).is_some();
                         let (remove_resp, card) = t
                             .card(ui.row().w_fill().items_center().gap(10).p(10), t.radius_md)
                             .hover(|s| s.border(1, t.primary.alpha(0.45)))
@@ -266,12 +300,14 @@ impl State {
                                     to_launch =
                                         Some((entry.name.clone(), entry.path.clone(), false));
                                 }
-                                if ui.menu_item("以管理员身份运行").clicked() {
-                                    to_launch =
-                                        Some((entry.name.clone(), entry.path.clone(), true));
-                                }
-                                if ui.menu_item("打开所在位置").clicked() {
-                                    to_reveal = Some(entry.path.clone());
+                                if !is_store_app {
+                                    if ui.menu_item("以管理员身份运行").clicked() {
+                                        to_launch =
+                                            Some((entry.name.clone(), entry.path.clone(), true));
+                                    }
+                                    if ui.menu_item("打开所在位置").clicked() {
+                                        to_reveal = Some(entry.path.clone());
+                                    }
                                 }
                             }
                             if ui.menu_item("移除").danger().clicked() {
@@ -295,14 +331,21 @@ impl State {
                         ui.toast(format!("内置应用不可用：{name}")).key(TOAST_KEY);
                         ui.request_repaint();
                     }
-                } else if platform::shell_execute(Path::new(&path).as_os_str(), None, as_admin) {
-                    let msg = format!("已启动 {name}");
-                    self.last_launch = Some(msg.clone());
-                    ui.toast(msg).key(TOAST_KEY);
-                    ui.request_repaint();
                 } else {
-                    ui.toast(format!("启动失败：{name}")).key(TOAST_KEY);
-                    ui.request_repaint();
+                    let ok = if let Some(aumid) = store::quick_app_id(&path) {
+                        platform::launch_shell_app(aumid)
+                    } else {
+                        platform::shell_execute(Path::new(&path).as_os_str(), None, as_admin)
+                    };
+                    if ok {
+                        let msg = format!("已启动 {name}");
+                        self.last_launch = Some(msg.clone());
+                        ui.toast(msg).key(TOAST_KEY);
+                        ui.request_repaint();
+                    } else {
+                        ui.toast(format!("启动失败：{name}")).key(TOAST_KEY);
+                        ui.request_repaint();
+                    }
                 }
             } else if let Some(path) = to_reveal {
                 if !platform::reveal_path(Path::new(&path).as_os_str()) {
@@ -366,6 +409,9 @@ pub(super) fn quick_subtitle(path_str: &str) -> String {
             Some(item) => format!("内置应用 · {}", item.category),
             None => "内置应用".to_string(),
         };
+    }
+    if store::quick_app_id(path_str).is_some() {
+        return "商店应用".to_string();
     }
     let path = Path::new(path_str);
     let kind = match path
@@ -435,5 +481,12 @@ mod tests {
         };
         assert_eq!(quick_glyph(&exe), "D");
         assert_eq!(quick_subtitle(&exe.path), "程序 · Tools");
+
+        let store_app = QuickLaunchEntry {
+            name: "计算器".to_string(),
+            path: store::quick_app_path("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
+        };
+        assert_eq!(quick_glyph(&store_app), "计");
+        assert_eq!(quick_subtitle(&store_app.path), "商店应用");
     }
 }

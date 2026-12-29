@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
-use super::apps::AppIndex;
+use super::apps::{App, AppIndex, Target as AppTarget};
 use super::bookmarks::BookmarkIndex;
 use super::clipboard::{Clipboard, Payload};
 use super::filequery::FileQuery;
@@ -252,6 +252,7 @@ impl Action {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ActionContext {
     pub app_has_path: bool,
+    pub app_has_aumid: bool,
     pub clip_has_file: bool,
     pub is_favorite: bool,
 }
@@ -268,6 +269,8 @@ pub fn actions_with(hit: &Hit, ctx: ActionContext) -> Vec<Action> {
             out.push(Action::new("复制应用名", ActionKind::Copy).separated());
             if ctx.app_has_path {
                 out.push(Action::new("复制路径", ActionKind::CopyPath));
+            }
+            if ctx.app_has_path || ctx.app_has_aumid {
                 out.push(Action::new("添加到快捷启动", ActionKind::AddToQuickLaunch));
             }
         }
@@ -361,6 +364,20 @@ pub fn actions_with(hit: &Hit, ctx: ActionContext) -> Vec<Action> {
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn actions(hit: &Hit) -> Vec<Action> {
     actions_with(hit, ActionContext::default())
+}
+
+/// 从应用列表里提取某个商店 / UWP 应用的 AUMID。
+fn shell_app_id(apps: &[App], name: &str) -> Option<String> {
+    apps.iter()
+        .find(|a| a.name == name)
+        .and_then(|a| match &a.target {
+            AppTarget::ShellParse(id)
+                if !(id.contains(":\\") && id.to_ascii_lowercase().ends_with(".exe")) =>
+            {
+                Some(id.clone())
+            }
+            _ => None,
+        })
 }
 
 /// 瞬时内存检索结果（不含文件索引与磁盘 metadata），可在 UI 线程亚毫秒完成。
@@ -1334,6 +1351,11 @@ impl Launcher {
             .and_then(|a| a.path().map(Path::to_path_buf))
     }
 
+    /// 查找商店 / UWP 应用的 AUMID（无本地路径的 `ShellParse` 目标）。
+    pub fn app_shell_id(&self, name: &str) -> Option<String> {
+        shell_app_id(&self.apps.apps, name)
+    }
+
     /// 查找剪贴板文件历史条目的首个非空路径。
     pub fn clip_first_file(&self, hash: u64) -> Option<PathBuf> {
         let entry = self
@@ -1354,6 +1376,7 @@ impl Launcher {
     pub fn hit_actions(&self, hit: &Hit, is_favorite: bool) -> Vec<Action> {
         let ctx = ActionContext {
             app_has_path: matches!(&hit.target, Target::App(name) if self.app_path(name).is_some()),
+            app_has_aumid: matches!(&hit.target, Target::App(name) if self.app_shell_id(name).is_some()),
             clip_has_file: matches!(&hit.target, Target::Clip(hash) if self.clip_first_file(*hash).is_some()),
             is_favorite,
         };
@@ -3028,6 +3051,24 @@ mod tests {
         );
         assert!(app_with_path[3].separator_before);
 
+        // 商店 / UWP 应用没有本地路径，但有 AUMID，仍可添加到快捷启动。
+        let app_with_aumid = actions_with(
+            &app_hit,
+            ActionContext {
+                app_has_aumid: true,
+                ..ActionContext::default()
+            },
+        );
+        assert_eq!(
+            app_with_aumid.iter().map(|a| a.kind).collect::<Vec<_>>(),
+            vec![
+                ActionKind::Open,
+                ActionKind::RunAsAdmin,
+                ActionKind::Copy,
+                ActionKind::AddToQuickLaunch
+            ]
+        );
+
         // 书签 / 设置 / 窗口
         let bm = actions_with(&dummy_hit("bm", Group::Bookmark), ActionContext::default());
         assert_eq!(
@@ -3173,8 +3214,15 @@ mod tests {
             target: AppTarget::ShellParse(
                 "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".to_string(),
             ),
+            name: "计算器".to_string(),
+            name_lower: "计算器".to_string(),
             ..lnk
         };
         assert_eq!(uwp.path(), None);
+        assert_eq!(
+            shell_app_id(&[exe.clone(), shell_exe.clone(), uwp.clone()], "计算器"),
+            Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".to_string())
+        );
+        assert_eq!(shell_app_id(&[exe, shell_exe], "计算器"), None);
     }
 }

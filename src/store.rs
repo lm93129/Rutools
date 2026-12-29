@@ -9,6 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// 内置插件在快捷启动列表中的 URI 前缀（与文件路径共存在 `quick\t<name>\t<path>` 记录中）。
 pub const QUICK_PLUGIN_PREFIX: &str = "rutools://plugin/";
 
+/// 商店 / UWP 应用在快捷启动列表中的 URI 前缀（后接 AUMID）。
+pub const QUICK_APP_PREFIX: &str = "rutools://app/";
+
 /// 快捷启动条目：用户拖入或添加的快捷方式 / 应用 / 路径 / 内置插件 URI。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuickLaunchEntry {
@@ -31,6 +34,18 @@ pub fn quick_plugin_path(plugin_id: &str) -> String {
 /// 从快捷启动路径中提取内置插件 id；非内置插件 URI 返回 `None`。
 pub fn quick_plugin_id(path: &str) -> Option<&str> {
     path.strip_prefix(QUICK_PLUGIN_PREFIX)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// 构造商店 / UWP 应用的快捷启动路径 URI。
+pub fn quick_app_path(aumid: &str) -> String {
+    format!("{QUICK_APP_PREFIX}{}", clean_tsv_field(aumid))
+}
+
+/// 从快捷启动路径中提取商店 / UWP 应用的 AUMID；非应用 URI 返回 `None`。
+pub fn quick_app_id(path: &str) -> Option<&str> {
+    path.strip_prefix(QUICK_APP_PREFIX)
         .map(str::trim)
         .filter(|s| !s.is_empty())
 }
@@ -1220,6 +1235,30 @@ mod tests {
         assert!(s.remove_quick_launch(&hosts_uri));
         assert!(!s.has_quick_launch(&hosts_uri));
         assert!(s.has_quick_launch(&calc_uri));
+    }
+
+    #[test]
+    fn quick_launch_supports_store_app_uris() {
+        let aumid = "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App";
+        let uri = quick_app_path(aumid);
+        assert_eq!(uri, format!("rutools://app/{aumid}"));
+        assert_eq!(quick_app_id(&uri), Some(aumid));
+        assert_eq!(quick_app_id("rutools://app/  "), None);
+        assert_eq!(quick_app_id("C:\\Apps\\demo.exe"), None);
+
+        let mut s = Store::empty();
+        let added = s.add_quick_launch([QuickLaunchEntry {
+            name: "计算器".to_string(),
+            path: uri.clone(),
+        }]);
+        assert_eq!(added, 1);
+        assert!(s.has_quick_launch(&uri));
+        assert_eq!(quick_app_id(&s.quick_launch[0].path), Some(aumid));
+
+        let again = Store::parse(&s.render());
+        assert_eq!(again.quick_launch, s.quick_launch);
+        assert!(s.remove_quick_launch(&uri));
+        assert!(!s.has_quick_launch(&uri));
     }
 
     #[test]

@@ -25,7 +25,9 @@ pub use clipboard::{
 };
 pub use icons::{apps_folder_icons, file_icon, file_type_icon};
 pub use os::{OsVersion, ensure_supported_os, os_version, platform_summary, show_error_dialog};
-pub use shell::{app_paths, open_path, open_terminal, recycle_path, reveal_path, shell_execute};
+pub use shell::{
+    app_paths, launch_shell_app, open_path, open_terminal, recycle_path, reveal_path, shell_execute,
+};
 pub use window::{
     WindowInfo, activate_window, begin_alt_space_capture, cursor_pos, end_alt_space_capture,
     explorer_folder_for_window, foreground_window, kill_process, list_windows, private_mb,
