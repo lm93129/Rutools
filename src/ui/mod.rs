@@ -458,8 +458,6 @@ struct State {
     pending_apply_update: bool,
     /// 以隐藏模式启动后，待首轮托盘初始化完毕检查是否托盘与热键均不可用，若均不可用则兜底显示主窗口。
     start_hidden_fallback_check: bool,
-    /// 已经设过系统圆角的窗口句柄：DWM 属性每个窗口设一次就够。
-    rounded: Vec<isize>,
     /// 主窗下一次绘制时重新居中（只在它从隐藏恢复时置位）。
     place_main: bool,
     /// 悬浮条下一次绘制时重新摆到中间偏上（同上）。
@@ -1643,33 +1641,6 @@ fn place_window_at(ui: &mut Ui<'_>, anchor_h: f32, top: f32) {
     ui.set_window_position(x.round(), y.round());
 }
 
-// ── 窗口圆角 ───────────────────────────────────────────────────────────────
-//
-// CPUI 只让「可缩放」的无边框窗口拿到 Windows 11 的系统圆角（见 `Options::decorations`），
-// 而主窗、悬浮条、取色浮窗都是固定尺寸（`resizable(false)`），默认被裁成直角。这里直接给
-// 窗口句柄设圆角属性：四个角与系统里其它窗口一致地变圆，窗口尺寸和内容坐标都不变，也不加
-// 系统边框。Windows 10 及更早没有这个属性，调用失败即保持系统原本的直角。
-
-/// `DWMWA_WINDOW_CORNER_PREFERENCE`：窗口圆角偏好。
-const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
-/// `DWMWCP_ROUND`：四角都用圆角（窗口最大化时系统自动改回直角）。
-const DWMWCP_ROUND: i32 = 2;
-/// `DWMWA_BORDER_COLOR`：窗口边框颜色。
-const DWMWA_BORDER_COLOR: u32 = 34;
-/// `DWMWA_COLOR_NONE`：不画边框。
-const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
-
-#[link(name = "dwmapi")]
-unsafe extern "system" {
-    /// 设置一个 DWM 窗口属性；系统没有该属性时返回失败码。
-    fn DwmSetWindowAttribute(
-        hwnd: *mut core::ffi::c_void,
-        attribute: u32,
-        value: *const core::ffi::c_void,
-        size: u32,
-    ) -> i32;
-}
-
 fn summon_tooltip(summon: &str) -> String {
     Shortcut::parse(summon)
         .map(|shortcut| format!("rutools · {shortcut} 唤起"))
@@ -1714,39 +1685,6 @@ fn window_hwnd(ui: &Ui<'_>) -> Option<isize> {
     match handle.as_raw() {
         RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
         _ => None,
-    }
-}
-
-/// 把正在绘制的窗口裁成四个圆角（Windows 11 起生效）。
-///
-/// 同一个窗口只设置一次：`done` 记录处理过的窗口句柄；悬浮条隐藏后再显示、取色浮窗
-/// 关掉再打开都会拿到新句柄，各自还会再设一次。
-fn round_window(ui: &Ui<'_>, done: &mut Vec<isize>) {
-    let Some(hwnd) = window_hwnd(ui) else {
-        return;
-    };
-    if done.contains(&hwnd) {
-        return;
-    }
-    done.push(hwnd);
-    let preference = DWMWCP_ROUND;
-    let no_border = DWMWA_COLOR_NONE;
-    // SAFETY: `hwnd` 是本线程正在绘制的活窗口；`preference` 是本地 `i32`，在调用期间有效，
-    // `size` 就是它的字节数；这次调用只改窗口的 DWM 属性，失败也不影响绘制。
-    unsafe {
-        DwmSetWindowAttribute(
-            hwnd as *mut core::ffi::c_void,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&raw const preference).cast(),
-            std::mem::size_of::<i32>() as u32,
-        );
-        // 同上：系统默认会在圆角外再描一条 1px 灰边，这里关掉，让圆角直接接上窗口自己的底色。
-        DwmSetWindowAttribute(
-            hwnd as *mut core::ffi::c_void,
-            DWMWA_BORDER_COLOR,
-            (&raw const no_border).cast(),
-            std::mem::size_of::<u32>() as u32,
-        );
     }
 }
 
@@ -1888,10 +1826,9 @@ impl App for State {
         if window == palette_window() {
             self.palette_ui(ui);
         } else if window == plugins::media::color::loupe_window() {
-            // 系统圆角：透明主窗与悬浮条自绘圆角，仅对不透明的取色浮窗走 DWM 圆角。
-            round_window(ui, &mut self.rounded);
+            let hwnd = window_hwnd(ui);
             let tokens = self.tokens();
-            self.color.loupe_ui(ui, &tokens);
+            self.color.loupe_ui(ui, &tokens, hwnd);
         } else {
             self.main_ui(ui);
         }
@@ -1906,6 +1843,9 @@ impl App for State {
                 self.palette_visible = false;
                 self.action_panel = false;
                 self.context_menu_open = false;
+            } else if window == plugins::media::color::loupe_window() && self.color.picking {
+                self.color.cancel_external();
+                self.want_main = true;
             }
             return true;
         }
@@ -2094,19 +2034,26 @@ impl App for State {
             }
         }
         let loupe = plugins::media::color::loupe_window();
+        let _ = self.color.poll_session();
 
         if std::mem::take(&mut self.color.show_loupe) {
+            let _ = self.color.begin_session(app.waker());
+            if self.main_visible {
+                // 取色期间隐藏主工作台，便于直接吸取主窗后面的屏幕颜色。
+                self.main_visible = false;
+                self.action_panel = false;
+                self.context_menu_open = false;
+                self.reset_search_preview();
+                app.hide_window(Window::MAIN);
+            }
             // 取色浮窗按需创建：CPUI 里创建时隐藏的窗口再 show_window 不会出现。
             app.open_window(loupe, plugins::media::color::loupe_options());
+            // 始终聚焦浮窗以置顶并保证可见；全局钩子生效时即使失焦也不影响取色。
             app.focus_window(loupe);
         }
         if std::mem::take(&mut self.color.close_loupe) {
             app.close_window(loupe);
             self.show_main(app);
-        }
-        if self.color.just_started {
-            self.color.just_started = false;
-            app.focus_window(loupe);
         }
 
         if self.hosts.restart_requested() {
@@ -2181,6 +2128,10 @@ impl App for State {
             && self.capture.is_none()
             && !(self.store.keys.fullscreen_guard && crate::platform::fullscreen::active())
         {
+            if self.color.picking {
+                self.color.cancel_external();
+                app.close_window(loupe);
+            }
             self.toggle_summon(app);
         }
 
@@ -2316,7 +2267,6 @@ pub fn run(flags: LaunchFlags) -> Result<(), Box<dyn std::error::Error>> {
             announced_update_version: None,
             pending_apply_update: false,
             start_hidden_fallback_check: start_hidden,
-            rounded: Vec::new(),
             // 首次显示（无论启动直接显示还是后续从托盘/热键唤出）都摆正中。
             place_main: true,
             place_palette: false,
