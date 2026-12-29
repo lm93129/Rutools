@@ -64,14 +64,15 @@ pub(super) fn render(
                 .justify_center()
                 .items_center()
                 .children(|ui| {
+                    let border = if t.dark { t.glass_border } else { t.line };
                     let panel = ui
                         .column()
                         .w(w)
                         .p(20.0)
                         .gap(10.0)
-                        .bg(t.surface)
-                        .border(1.0, t.line)
-                        .rounded(t.radius);
+                        .bg(t.card)
+                        .border(1.0, border)
+                        .rounded(t.radius_md);
                     let panel = if t.shadow_enabled {
                         panel.shadow(t.shadow_blur, t.shadow_offset, t.shadow)
                     } else {

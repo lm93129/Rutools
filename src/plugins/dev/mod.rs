@@ -195,7 +195,7 @@ mod tests {
     }
     #[test]
     fn every_page_renders_offscreen() {
-        use crate::theme::DIFFUSE;
+        use crate::theme::MONOLITH;
         let makers: [fn() -> Box<dyn Page>; 14] = [
             git_memo::page,
             random_port::page,
@@ -214,7 +214,7 @@ mod tests {
         ];
         for make in makers {
             let mut page = make();
-            cpui::doctest::show(move |ui| page.ui(ui, &DIFFUSE));
+            cpui::doctest::show(move |ui| page.ui(ui, &MONOLITH));
         }
     }
 }

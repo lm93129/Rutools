@@ -187,6 +187,8 @@ pub struct Hit {
     /// 稳定的使用统计 id：`app:<名字>`、`tool:<id>`、`clip:<hash>` ……
     pub id: String,
     pub group: Group,
+    /// 结果字形标识（保留供测试与纯文本回退使用）。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub glyph: String,
     /// 应用图标；没有图标时界面退回字形。
     pub icon: Option<cpui::Bitmap>,

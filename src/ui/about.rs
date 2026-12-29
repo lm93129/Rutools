@@ -119,32 +119,42 @@ fn info_card(ui: &mut Ui<'_>, t: &Tokens, version: &str) {
     } else {
         "发布构建"
     };
-    t.card(ui.column().w(INFO_WIDTH).p(6), t.radius)
-        .children(|ui| {
-            info_row(ui, t, "应用版本", &format!("{version} · {profile}"));
-            ui.separator();
-            info_row(ui, t, "核心架构", "Rust 2024 + CPUI 0.4");
-            ui.separator();
-            info_row(ui, t, "界面框架", "CPU 软件渲染 · 自绘无边框");
-            ui.separator();
-            info_row(ui, t, "运行平台", crate::platform::platform_summary());
-            ui.separator();
-            info_row(ui, t, "内置条目", &format!("{} 个插件", PLUGINS.len()));
-            ui.separator();
-            if link_row(ui, t, "项目仓库", "GitHub / Rutools")
-                && let Err(e) = settings::open_target(std::ffi::OsStr::new(REPO_URL))
-            {
-                ui.toast(format!("打开项目地址失败：{e}"))
-                    .key("about-toast");
-            }
-            ui.separator();
-            let dir = store::data_dir()
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|| "%APPDATA%\\rutools".to_string());
-            if link_row(ui, t, "数据目录", &dir) {
-                settings::open_data_dir(ui);
-            }
-        });
+    let card = ui
+        .column()
+        .w(INFO_WIDTH)
+        .p(6)
+        .rounded(t.radius_md)
+        .bg(t.surface);
+    let card = if t.dark {
+        card.border(1.0, t.glass_border)
+    } else {
+        card
+    };
+    card.children(|ui| {
+        info_row(ui, t, "应用版本", &format!("{version} · {profile}"));
+        ui.separator();
+        info_row(ui, t, "核心架构", "Rust 2024 + CPUI 0.4");
+        ui.separator();
+        info_row(ui, t, "界面框架", "CPU 软件渲染 · 自绘无边框");
+        ui.separator();
+        info_row(ui, t, "运行平台", crate::platform::platform_summary());
+        ui.separator();
+        info_row(ui, t, "内置条目", &format!("{} 个插件", PLUGINS.len()));
+        ui.separator();
+        if link_row(ui, t, "项目仓库", "GitHub / Rutools")
+            && let Err(e) = settings::open_target(std::ffi::OsStr::new(REPO_URL))
+        {
+            ui.toast(format!("打开项目地址失败：{e}"))
+                .key("about-toast");
+        }
+        ui.separator();
+        let dir = store::data_dir()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "%APPDATA%\\rutools".to_string());
+        if link_row(ui, t, "数据目录", &dir) {
+            settings::open_data_dir(ui);
+        }
+    });
 }
 
 /// 一行只读信息：标签在左、取值在右，整行与卡片内边距对齐。

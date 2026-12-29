@@ -1,41 +1,27 @@
 //! 主题系统：设计 token、主题包与 CPUI Theme 的映射。
 //!
-//! 视觉规格（底色、柔光光斑、毛玻璃、圆角、阴影）的唯一真源是本文件里的
-//! [`Tokens`]。新增主题时：
-//! 1. 复制 `GLASS` 常量，改颜色与效果开关；
-//! 2. 添加一个 [`ThemePack`] 到 [`THEMES`]；
-//! 3. 设置页会自动列出新主题，选择结果写入 state.tsv。
+//! 视觉规格（底色、深空棱镜渐变、圆角、阴影）的唯一真源是本文件里的
+//! [`Tokens`]。整站布局采用冷雾陶瓷去线化浮岛架构，提供两套官方主题：
+//! - [`MONOLITH`]（冷雾陶瓷 · 亮色默认）：雾瓷外壳 + 纯白陶瓷浮岛 + 岩黑主交互 + 信号青点睛；
+//! - [`LUMINA`]（棱镜深空 · 深色主题）：深空蓝青外壳渐变 + 预合成不透明棱镜浮岛 + 冰靛主色 + 极光青点缀。
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cpui::{Color, Container, FontSpec, FontWeight, Gradient, Options, Theme};
 
-/// 一团弥散光斑：中心相对位置、相对宽度的尺寸、中心强度与淡出位置。
-#[derive(Clone, Copy, Debug)]
-pub struct Glow {
-    pub color: Color,
-    /// 圆心在窗口中的相对位置（0–1）。
-    pub center: (f32, f32),
-    /// 光斑方形边长相对窗口宽度（0–1+）。
-    pub size: f32,
-    /// 圆心处的不透明度。
-    pub strength: f32,
-    /// 渐变在 0–1 的哪个位置完全透明。
-    pub fade: f32,
-}
-
 /// 一套主题的全部设计 token。
 ///
-/// 颜色都是最终的 sRGB 值；毛玻璃颜色自带 alpha。UI 代码只读这里，
+/// 颜色都是最终的 sRGB 值；仅描边/悬停/选中等小面积色阶使用 alpha，大面积底面与卡片
+/// 均使用预合成不透明色，避免 CPU 软件渲染全窗混合拖慢帧率。UI 代码只读这里，
 /// 不再出现散落的 `Color::hex`，换主题时整站同步。
 #[derive(Clone, Copy, Debug)]
 pub struct Tokens {
     // ── 底色与正文 ──
-    /// 窗口底色。
+    /// 窗口外壳与无框导航底色。
     pub bg: Color,
-    /// 卡片底色（毛玻璃的基色）。
+    /// 浮岛与弹窗底色（不透明）。
     pub card: Color,
-    /// 输入框、编辑器等真正实色的表面。
+    /// 搜索胶囊、输入柔块、动作栏等内嵌表面（不透明）。
     pub surface: Color,
     /// 正文文字。
     pub text: Color,
@@ -55,23 +41,19 @@ pub struct Tokens {
     pub primary_hover: Color,
     pub primary_active: Color,
     pub on_primary: Color,
-    /// 图形、大字用的点缀色。
+    /// 信号青 / 极光青点睛色。
     pub accent: Color,
     /// 链接与小字强调。
     pub link: Color,
 
-    // ── 背景柔光 ──
-    /// 2–3 团径向光斑；顺序即绘制顺序。
-    pub glows: &'static [Glow],
-
-    // ── 毛玻璃 ──
-    /// 浮层、卡片、标签栏的半透明白。
+    // ── 棱镜与切边 ──
+    /// 深色浮岛内卡片的抬升态不透明底色；亮色保留柔和浅灰。
     pub glass: Color,
-    /// 更实的玻璃（激活标签、悬浮条）。
+    /// 预合成的不透明强棱镜底色。
     pub glass_strong: Color,
-    /// 1px 白色描边。
+    /// 内部浮岛、卡片与徽标的 1px 镜面描边 / 柔和外框。
     pub glass_border: Color,
-    /// 顶部高光。
+    /// 透明窗口与悬浮条外框使用的不透明镜面高光边线。
     pub glass_highlight: Color,
 
     // ── 图标与状态 ──
@@ -81,11 +63,11 @@ pub struct Tokens {
     pub ok: Color,
 
     // ── 形状与排版 ──
-    /// 卡片、浮层圆角。
+    /// 窗口、浮层圆角。
     pub radius: f32,
-    /// 按钮、输入框圆角。
+    /// 浮岛、卡片圆角。
     pub radius_md: f32,
-    /// 小徽标、图标圆角。
+    /// 小徽标、图标盒圆角。
     pub radius_sm: f32,
     /// 浮层阴影。
     pub shadow: Color,
@@ -108,23 +90,23 @@ pub struct Tokens {
     pub space: f32,
 
     // ── 效果开关 ──
-    /// 是否使用半透明毛玻璃（否则用实色卡片）。
-    pub glass_enabled: bool,
-    /// 是否绘制背景柔光光斑。
-    pub glow_enabled: bool,
     /// 是否绘制阴影。
     pub shadow_enabled: bool,
-    /// 深色主题；tooltip、遮罩等内建控件据此取反。
+    /// 深色主题；内建控件、语义图标盒、外壳渐变等据此切换。
     pub dark: bool,
 }
 
 impl Tokens {
     /// 映射成 CPUI 自带的 `Theme`，让按钮、输入框、滚动条等内建控件跟随主题。
     pub fn cpui(&self) -> Theme {
-        let mut t = Theme::light();
+        let mut t = if self.dark {
+            Theme::dark()
+        } else {
+            Theme::light()
+        };
         t.background = self.bg;
         t.foreground = self.text;
-        t.surface = self.surface;
+        t.surface = self.card;
         t.muted = self.hover;
         t.muted_foreground = self.muted;
         t.border = self.line;
@@ -133,8 +115,17 @@ impl Tokens {
         t.accent_hover = self.primary_hover;
         t.accent_active = self.primary_active;
         t.accent_foreground = self.on_primary;
-        // 中性按钮/徽标用浅色 hover 底，保证白卡片上的控件有轮廓。
-        t.secondary = self.hover;
+        t.switch_thumb_off = if self.dark {
+            Color::hex(0xE2ECFF)
+        } else {
+            Color::hex(0xFFFFFF)
+        };
+        // 中性按钮/徽标用柔和表面色，保证白浮岛和深玻璃上都有清晰层次。
+        t.secondary = if self.dark {
+            Color::hex(0xFFFFFF).alpha(0.08)
+        } else {
+            self.surface
+        };
         t.secondary_foreground = self.text;
         t.danger = self.danger;
         t.danger_hover = self.danger;
@@ -142,12 +133,12 @@ impl Tokens {
         t.danger_foreground = Color::hex(0xFFFFFF);
         t.success = self.ok;
         t.success_foreground = if self.dark {
-            Color::hex(0x10241A)
+            Color::hex(0x06201E)
         } else {
             Color::hex(0xFFFFFF)
         };
         t.warning = if self.dark {
-            Color::hex(0xF0A35E)
+            Color::hex(0xF5B041)
         } else {
             Color::hex(0xB26A00)
         };
@@ -156,20 +147,24 @@ impl Tokens {
         } else {
             Color::hex(0xFFFFFF)
         };
-        t.ring = self.link.alpha(0.28);
+        t.ring = self.accent.alpha(if self.dark { 0.36 } else { 0.24 });
         t.shadow = self.shadow;
         t.scrim = if self.dark {
-            Color::hex(0x000000).alpha(0.55)
+            Color::hex(0x060A14).alpha(0.56)
         } else {
-            self.text.alpha(0.30)
+            self.text.alpha(0.24)
         };
-        t.tooltip = if self.dark { self.card } else { self.text };
+        t.tooltip = if self.dark {
+            Color::hex(0x161F32)
+        } else {
+            self.text
+        };
         t.tooltip_foreground = if self.dark {
             self.text
         } else {
             Color::hex(0xFFFFFF)
         };
-        t.selection = self.primary.alpha(0.24);
+        t.selection = self.accent.alpha(if self.dark { 0.30 } else { 0.20 });
         t.radius_sm = self.radius_sm;
         t.radius = self.radius_md;
         t.radius_lg = self.radius;
@@ -187,13 +182,13 @@ impl Tokens {
         t
     }
 
-    /// 毛玻璃的竖直渐变：上更亮、下更实，模拟 `backdrop-filter` 的磨砂感。
-    pub fn glass_gradient(&self) -> Gradient {
-        if self.glass_enabled {
-            Gradient::linear(180.0, self.glass, self.glass_strong)
-        } else {
-            Gradient::linear(180.0, self.card, self.card)
-        }
+    /// 窗口外壳的线性背景渐变：深色主题返回不透明三段深空蓝靛渐变（走多线程
+    /// `shade_rect`，无 `sqrt()` 与透明混合开销）；亮色主题返回 `None` 使用纯色底面。
+    pub fn shell_gradient(&self) -> Option<Gradient> {
+        self.dark.then(|| {
+            Gradient::linear(135.0, Color::hex(0x162646), Color::hex(0x080D1A))
+                .via(Color::hex(0x0D1528))
+        })
     }
 
     /// 标题字重（主题里配 600 或 700）。
@@ -206,12 +201,14 @@ impl Tokens {
         self.heading_tracking
     }
 
-    /// 浮层/大面板：卡片材质 + 1px 描边 + 一层阴影。
+    /// 浮层/大面板：深色用不透明深空底与 1px 镜面切边，亮色用纯白实面与极轻描边。
     pub fn panel<'u, 'a>(&self, c: Container<'u, 'a>, radius: f32) -> Container<'u, 'a> {
-        let c = c
-            .rounded(radius)
-            .bg_gradient(self.glass_gradient())
-            .border(1.0, self.glass_border);
+        let border = if self.dark {
+            self.glass_border
+        } else {
+            self.line
+        };
+        let c = c.rounded(radius).bg(self.card).border(1.0, border);
         if self.shadow_enabled {
             c.shadow(self.shadow_blur, self.shadow_offset, self.shadow)
         } else {
@@ -219,215 +216,116 @@ impl Tokens {
         }
     }
 
-    /// 卡片：与浮层同一套材质，阴影更收。
+    /// 卡片：深色用抬升态不透明棱镜色块 + 1px 镜面边线（省去深底上不可见的多卡投影），
+    /// 亮色用纯白实面 + 紧凑轻投影。
     pub fn card<'u, 'a>(&self, c: Container<'u, 'a>, radius: f32) -> Container<'u, 'a> {
-        let c = c
-            .rounded(radius)
-            .bg_gradient(self.glass_gradient())
-            .border(1.0, self.glass_border);
-        if self.shadow_enabled {
-            c.shadow(self.shadow_blur, self.shadow_offset, self.shadow_soft)
+        if self.dark {
+            c.rounded(radius)
+                .bg(self.glass)
+                .border(1.0, self.glass_border)
         } else {
-            c
+            let c = c.rounded(radius).bg(self.card).border(1.0, self.line);
+            if self.shadow_enabled {
+                c.shadow(8.0, 2.0, self.shadow_soft)
+            } else {
+                c
+            }
         }
     }
 }
 
-/// 柔光玻璃：暖冷两团柔光 + 毛玻璃浮层，正文实色。
-pub const GLASS: Tokens = Tokens {
-    bg: Color::hex(0xEAF0F6),
-    card: Color::hex(0xF7F9FC),
-    surface: Color::hex(0xFFFFFF),
-    text: Color::hex(0x10151C),
-    muted: Color::hex(0x4F5B69),
-    line: Color::hex(0xD5DEE8),
-    line_strong: Color::hex(0xB9C7D6),
-    hover: Color::hex(0xDFE8F2),
-    selected: Color::hex(0xCC4520).alpha(0.12),
+/// 冷雾陶瓷（默认亮色）：雾瓷外壳 + 纯白陶瓷浮岛 + 岩黑主交互 + 信号青碧点睛。
+pub const MONOLITH: Tokens = Tokens {
+    bg: Color::hex(0xEAEFF2),
+    card: Color::hex(0xFCFDFE),
+    surface: Color::hex(0xEFF3F6),
+    text: Color::hex(0x15181C),
+    muted: Color::hex(0x5E6976),
+    line: Color::hex(0xE1E7EC),
+    line_strong: Color::hex(0xCDD6DF),
+    hover: Color::hex(0xEEF3F7),
+    selected: Color::hex(0x009E8E).alpha(0.12),
 
-    primary: Color::hex(0xCC4520),
-    primary_hover: Color::hex(0xD9572F),
-    primary_active: Color::hex(0xA9361A),
+    primary: Color::hex(0x16191D),
+    primary_hover: Color::hex(0x272C33),
+    primary_active: Color::hex(0x0D0F12),
     on_primary: Color::hex(0xFFFFFF),
-    accent: Color::hex(0x2B6CB0),
-    link: Color::hex(0x2B6CB0),
+    accent: Color::hex(0x009E8E),
+    link: Color::hex(0x00897B),
 
-    glows: &GLASS_GLOWS,
+    glass: Color::hex(0xF3F6F9),
+    glass_strong: Color::hex(0xFCFDFE),
+    glass_border: Color::hex(0xE1E7EC),
+    glass_highlight: Color::hex(0xFFFFFF),
 
-    glass: Color::hex(0xF7F9FC).alpha(0.64),
-    glass_strong: Color::hex(0xFFFFFF).alpha(0.84),
-    glass_border: Color::hex(0xFFFFFF).alpha(0.85),
-    glass_highlight: Color::hex(0xFFFFFF).alpha(0.92),
+    icon_plugin_bg: Color::hex(0xEFF3F6),
+    icon_plugin_fg: Color::hex(0x15181C),
+    danger: Color::hex(0xC93438),
+    ok: Color::hex(0x009E8E),
 
-    icon_plugin_bg: Color::hex(0xFCE3DC),
-    icon_plugin_fg: Color::hex(0xCC4520),
-    danger: Color::hex(0xB3261E),
-    ok: Color::hex(0x2E7D32),
-
-    radius: 18.0,
+    radius: 16.0,
     radius_md: 12.0,
-    radius_sm: 10.0,
-    shadow: Color::hex(0x10151C).alpha(0.10),
-    shadow_soft: Color::hex(0x10151C).alpha(0.06),
-    shadow_blur: 30.0,
-    shadow_offset: 10.0,
+    radius_sm: 8.0,
+    shadow: Color::hex(0x15181C).alpha(0.09),
+    shadow_soft: Color::hex(0x15181C).alpha(0.05),
+    shadow_blur: 12.0,
+    shadow_offset: 3.0,
     font_size: 13.0,
     font_sm: 11.0,
     font_heading: 16.0,
     font_title: 20.0,
     heading_weight: 600,
-    heading_tracking: 0.0,
+    heading_tracking: -0.1,
     space: 8.0,
 
-    glass_enabled: true,
-    glow_enabled: true,
     shadow_enabled: true,
     dark: false,
 };
 
-/// 柔光玻璃的两团光斑。
-static GLASS_GLOWS: [Glow; 2] = [
-    Glow {
-        color: Color::hex(0xFFD9C7),
-        center: (0.20, 0.13),
-        size: 0.62,
-        strength: 1.0,
-        fade: 1.0,
-    },
-    Glow {
-        color: Color::hex(0xC9E2FF),
-        center: (0.86, 0.74),
-        size: 0.70,
-        strength: 1.0,
-        fade: 1.0,
-    },
-];
+/// 棱镜深空（深色主题）：深空蓝青外壳渐变 + 预合成不透明棱镜浮岛 + 冰靛主色 + 极光青点缀。
+pub const LUMINA: Tokens = Tokens {
+    bg: Color::hex(0x0B101E),
+    card: Color::hex(0x121A2D),
+    surface: Color::hex(0x0D1424),
+    text: Color::hex(0xF1F5FE),
+    muted: Color::hex(0x95A4C0),
+    line: Color::hex(0xBEDAFE).alpha(0.12),
+    line_strong: Color::hex(0xDCEEFF).alpha(0.22),
+    hover: Color::hex(0xD2E4FF).alpha(0.08),
+    selected: Color::hex(0x6B8EFF).alpha(0.20),
 
-/// 弥散光：三团饱和的紫、粉、天蓝光斑，内容放在半透明白色卡片上。
-pub const DIFFUSE: Tokens = Tokens {
-    bg: Color::hex(0xF5F3FF),
-    card: Color::hex(0xFFFFFF),
-    surface: Color::hex(0xFFFFFF),
-    text: Color::hex(0x17142E),
-    muted: Color::hex(0x4D4870),
-    line: Color::hex(0xE3DEF7),
-    line_strong: Color::hex(0xC9C0EE),
-    hover: Color::hex(0xEFEAFF),
-    selected: Color::hex(0x5A3BEB).alpha(0.12),
+    primary: Color::hex(0x6B8EFF),
+    primary_hover: Color::hex(0x809FFF),
+    primary_active: Color::hex(0x557AEB),
+    on_primary: Color::hex(0x071226),
+    accent: Color::hex(0x35D4D0),
+    link: Color::hex(0x7FA1FF),
 
-    primary: Color::hex(0x5A3BEB),
-    primary_hover: Color::hex(0x6D52F0),
-    primary_active: Color::hex(0x4A2FD0),
-    on_primary: Color::hex(0xFFFFFF),
-    accent: Color::hex(0xE0457B),
-    link: Color::hex(0x5A3BEB),
+    glass: Color::hex(0x17223A),
+    glass_strong: Color::hex(0x121A2D),
+    glass_border: Color::hex(0xC6DFFF).alpha(0.18),
+    glass_highlight: Color::hex(0x2D4268),
 
-    glows: &DIFFUSE_GLOWS,
+    icon_plugin_bg: Color::hex(0x6B8EFF).alpha(0.16),
+    icon_plugin_fg: Color::hex(0xA5BFFF),
+    danger: Color::hex(0xFB7185),
+    ok: Color::hex(0x35D4D0),
 
-    glass: Color::hex(0xFFFFFF).alpha(0.84),
-    glass_strong: Color::hex(0xFFFFFF).alpha(0.96),
-    glass_border: Color::hex(0xFFFFFF).alpha(0.92),
-    glass_highlight: Color::hex(0xFFFFFF).alpha(0.96),
-
-    icon_plugin_bg: Color::hex(0xF0E8FF),
-    icon_plugin_fg: Color::hex(0x5A3BEB),
-    danger: Color::hex(0xC62828),
-    ok: Color::hex(0x2E7D32),
-
-    radius: 20.0,
-    radius_md: 14.0,
-    radius_sm: 10.0,
-    shadow: Color::hex(0x5A3BEB).alpha(0.14),
-    shadow_soft: Color::hex(0x5A3BEB).alpha(0.09),
-    shadow_blur: 32.0,
-    shadow_offset: 12.0,
-    font_size: 13.0,
-    font_sm: 11.0,
-    font_heading: 16.0,
-    font_title: 20.0,
-    heading_weight: 700,
-    heading_tracking: -0.2,
-    space: 8.0,
-
-    glass_enabled: true,
-    glow_enabled: true,
-    shadow_enabled: true,
-    dark: false,
-};
-
-/// 弥散光的三团光斑：紫、粉、天蓝，尺寸大、饱和度高，彼此融开。
-static DIFFUSE_GLOWS: [Glow; 3] = [
-    Glow {
-        color: Color::hex(0xC5B5FF),
-        center: (0.15, 0.20),
-        size: 1.05,
-        strength: 1.0,
-        fade: 0.78,
-    },
-    Glow {
-        color: Color::hex(0xFFB8D4),
-        center: (0.85, 0.25),
-        size: 0.95,
-        strength: 1.0,
-        fade: 0.75,
-    },
-    Glow {
-        color: Color::hex(0xA6E8FF),
-        center: (0.60, 0.95),
-        size: 1.15,
-        strength: 1.0,
-        fade: 0.80,
-    },
-];
-
-/// 智控哑光夜：石墨底、暖琥珀主色、冰青点缀；无光斑、无毛玻璃，只留一层柔影。
-pub const MATTE: Tokens = Tokens {
-    bg: Color::hex(0x141517),
-    card: Color::hex(0x1F2124),
-    surface: Color::hex(0x26282C),
-    text: Color::hex(0xF2EEE8),
-    muted: Color::hex(0xA7A097),
-    line: Color::hex(0x303237),
-    line_strong: Color::hex(0x45484E),
-    hover: Color::hex(0x26282C),
-    selected: Color::hex(0xF0A35E).alpha(0.16),
-
-    primary: Color::hex(0xF0A35E),
-    primary_hover: Color::hex(0xF4B57A),
-    primary_active: Color::hex(0xD98C45),
-    on_primary: Color::hex(0x1E1207),
-    accent: Color::hex(0x7EC4D6),
-    link: Color::hex(0xF4B57A),
-
-    glows: &[],
-
-    glass: Color::hex(0x1F2124),
-    glass_strong: Color::hex(0x2A2C30),
-    glass_border: Color::hex(0x303237),
-    glass_highlight: Color::hex(0x3A3D42),
-
-    icon_plugin_bg: Color::hex(0x33281F),
-    icon_plugin_fg: Color::hex(0xF0A35E),
-    danger: Color::hex(0xEF6A6A),
-    ok: Color::hex(0x7ED6A0),
-
-    radius: 20.0,
-    radius_md: 14.0,
-    radius_sm: 10.0,
-    shadow: Color::hex(0x000000).alpha(0.35),
-    shadow_soft: Color::hex(0x000000).alpha(0.22),
-    shadow_blur: 20.0,
-    shadow_offset: 8.0,
+    radius: 16.0,
+    radius_md: 12.0,
+    radius_sm: 8.0,
+    shadow: Color::hex(0x020612).alpha(0.46),
+    shadow_soft: Color::hex(0x020612).alpha(0.28),
+    shadow_blur: 12.0,
+    shadow_offset: 3.0,
     font_size: 13.0,
     font_sm: 11.0,
     font_heading: 16.0,
     font_title: 20.0,
     heading_weight: 600,
-    heading_tracking: 0.0,
+    heading_tracking: -0.1,
     space: 8.0,
 
-    glass_enabled: false,
-    glow_enabled: false,
     shadow_enabled: true,
     dark: true,
 };
@@ -442,28 +340,22 @@ pub struct ThemePack {
 }
 
 /// 主题注册表：新增主题只改这里，设置页与启动逻辑自动包含。
-pub const THEMES: [ThemePack; 3] = [
+pub const THEMES: [ThemePack; 2] = [
     ThemePack {
-        id: "diffuse",
-        name: "弥散光",
-        desc: "紫、粉、天蓝三团饱满光斑，白色卡片承托内容；紫主色 + 玫红点缀。",
-        tokens: DIFFUSE,
+        id: "monolith",
+        name: "冷雾陶瓷",
+        desc: "雾瓷外壳与纯白浮岛，去线留白，哑光岩黑主交互配信号青点睛。",
+        tokens: MONOLITH,
     },
     ThemePack {
-        id: "glass",
-        name: "柔光玻璃",
-        desc: "暖光与冷光斑打底，浮层毛玻璃，正文实色；橙红主色 + 雾蓝点缀。",
-        tokens: GLASS,
-    },
-    ThemePack {
-        id: "matte",
-        name: "智控哑光夜",
-        desc: "石墨底 + 暖琥珀主色 + 冰青点缀；无光斑、无毛玻璃，只留一层柔影。",
-        tokens: MATTE,
+        id: "lumina",
+        name: "棱镜深空",
+        desc: "深空蓝青折射玻璃与镜面高光切边，棱镜冰靛主色配极光青点缀。",
+        tokens: LUMINA,
     },
 ];
 
-/// 默认主题下标（弥散光）。
+/// 默认主题下标（冷雾陶瓷）。
 pub const DEFAULT_THEME: usize = 0;
 
 /// 一档界面字号：在设计稿字号上加 `offset`，再夹进这一档的 `min`–`max`。
@@ -536,9 +428,19 @@ pub fn font_px_in(scale: usize, size: f32) -> f32 {
     (size + band.offset).clamp(band.min, band.max).round()
 }
 
-/// 按稳定 id 找主题；未知 id 回退到默认主题。
+/// 按稳定 id 找主题；未知 id 返回 `None`。
 pub fn find(id: &str) -> Option<usize> {
     THEMES.iter().position(|pack| pack.id == id)
+}
+
+/// 解析持久化主题 id，并将旧版本主题平滑迁移到对应的新主题。
+///
+/// 旧深色主题 `"matte"` 迁往 `"lumina"`，其余未知或旧亮色 id 回退到默认主题 `"monolith"`。
+pub fn resolve_stored(id: &str) -> usize {
+    if let Some(index) = find(id) {
+        return index;
+    }
+    if id == "matte" { 1 } else { DEFAULT_THEME }
 }
 
 /// 取主题包；下标越界时回退到默认主题。
@@ -565,16 +467,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_theme_is_diffuse() {
-        const { assert!(DIFFUSE.glass_enabled) };
-        assert_eq!(THEMES[DEFAULT_THEME].id, "diffuse");
-        assert_eq!(DIFFUSE.glows.len(), 3);
-        assert_eq!(GLASS.glows.len(), 2);
+    fn default_theme_is_monolith() {
+        const {
+            assert!(!MONOLITH.dark);
+            assert!(MONOLITH.shadow_enabled);
+        }
+        assert_eq!(THEMES[DEFAULT_THEME].id, "monolith");
+        assert!(MONOLITH.shell_gradient().is_none());
+    }
+
+    #[test]
+    fn lumina_is_dark_prism_with_shell_gradient() {
+        const {
+            assert!(LUMINA.dark);
+            assert!(LUMINA.shadow_enabled);
+            assert!(LUMINA.card.a >= 1.0);
+            assert!(LUMINA.glass.a >= 1.0);
+            assert!(LUMINA.glass_highlight.a >= 1.0);
+            assert!(LUMINA.shadow_blur <= 12.0);
+        }
+        assert_eq!(THEMES[1].id, "lumina");
+        assert!(LUMINA.shell_gradient().is_some());
     }
 
     #[test]
     fn font_scale_maps_design_sizes_per_band() {
-        // 小 12–17、标准 13–19、大 14–20；设计稿 9/12/16 是三档的主要锚点。
         assert_eq!(font_px_in(0, 9.0), 12.0);
         assert_eq!(font_px_in(0, 12.0), 13.0);
         assert_eq!(font_px_in(0, 16.0), 17.0);
@@ -587,48 +504,43 @@ mod tests {
         assert_eq!(font_px_in(2, 12.0), 15.0);
         assert_eq!(font_px_in(2, 16.0), 19.0);
         assert_eq!(font_px_in(2, 30.0), 20.0);
-        // 越界档位按最后一档算。
         assert_eq!(font_px_in(9, 16.0), 19.0);
         assert_eq!(scale_name(1), "标准");
         assert_eq!(DEFAULT_FONT_SCALE, 0);
     }
 
     #[test]
-    fn find_unknown_falls_back_to_none() {
-        assert_eq!(find("diffuse"), Some(0));
-        assert_eq!(find("glass"), Some(1));
-        assert_eq!(find("matte"), Some(2));
-        assert_eq!(find("classic"), None);
-        assert_eq!(find("nope"), None);
+    fn find_and_migrate_legacy_themes() {
+        assert_eq!(find("monolith"), Some(0));
+        assert_eq!(find("lumina"), Some(1));
+        assert_eq!(find("diffuse"), None);
+        assert_eq!(find("glass"), None);
+        assert_eq!(find("matte"), None);
+
+        assert_eq!(resolve_stored("monolith"), 0);
+        assert_eq!(resolve_stored("lumina"), 1);
+        assert_eq!(resolve_stored("matte"), 1);
+        assert_eq!(resolve_stored("diffuse"), 0);
+        assert_eq!(resolve_stored("glass"), 0);
+        assert_eq!(resolve_stored(""), 0);
     }
 
     #[test]
-    fn cpui_theme_maps_diffuse_primary_and_radius() {
-        let theme = DIFFUSE.cpui();
-        assert_eq!(theme.accent, Color::hex(0x5A3BEB));
-        assert_eq!(theme.radius_lg, 20.0);
-        assert_eq!(theme.background, Color::hex(0xF5F3FF));
-        assert_eq!(theme.font_size_heading, font_px(16.0));
-    }
+    fn cpui_theme_maps_monolith_and_lumina_controls() {
+        let light = MONOLITH.cpui();
+        assert!(!light.is_dark());
+        assert_eq!(light.background, Color::hex(0xEAEFF2));
+        assert_eq!(light.accent, Color::hex(0x16191D));
+        assert_eq!(light.accent_foreground, Color::hex(0xFFFFFF));
+        assert_eq!(light.radius_lg, 16.0);
+        assert_eq!(light.font_size_heading, font_px(16.0));
 
-    #[test]
-    fn matte_is_dark_flat_and_shadowed() {
-        const {
-            assert!(MATTE.dark);
-            assert!(!MATTE.glass_enabled);
-            assert!(!MATTE.glow_enabled);
-            assert!(MATTE.shadow_enabled);
-        }
-        assert!(MATTE.glows.is_empty());
-    }
-
-    #[test]
-    fn cpui_theme_maps_matte_controls() {
-        let theme = MATTE.cpui();
-        assert_eq!(theme.background, Color::hex(0x141517));
-        assert_eq!(theme.accent, Color::hex(0xF0A35E));
-        assert_eq!(theme.accent_foreground, Color::hex(0x1E1207));
-        assert_eq!(theme.tooltip, Color::hex(0x1F2124));
-        assert_eq!(theme.tooltip_foreground, Color::hex(0xF2EEE8));
+        let dark = LUMINA.cpui();
+        assert!(dark.is_dark());
+        assert_eq!(dark.background, Color::hex(0x0B101E));
+        assert_eq!(dark.accent, Color::hex(0x6B8EFF));
+        assert_eq!(dark.accent_foreground, Color::hex(0x071226));
+        assert_eq!(dark.tooltip, Color::hex(0x161F32));
+        assert_eq!(dark.tooltip_foreground, Color::hex(0xF1F5FE));
     }
 }

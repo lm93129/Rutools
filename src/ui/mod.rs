@@ -2,6 +2,7 @@
 
 pub mod about;
 mod file_view;
+mod icons;
 pub mod items;
 mod markdown_preview;
 mod palette;
@@ -15,8 +16,8 @@ mod workbench;
 use std::sync::Arc;
 
 use cpui::{
-    App, AppControl, Bitmap, Color, ColorStop, Container, CursorIcon, GradientShape, IconName, Key,
-    KeyCode, Options, Rect, Response, Shortcut, Side, Sizing, Ui, Window,
+    App, AppControl, Bitmap, Color, Container, CursorIcon, IconName, Key, KeyCode, Options,
+    Response, Shortcut, Side, Ui, Window,
 };
 use cpui_desktop::{
     Acquired, Error as DesktopError, Event as DesktopEvent, GlobalShortcuts, SingleInstance, Tray,
@@ -42,20 +43,60 @@ pub struct LaunchFlags {
     pub start_hidden: bool,
 }
 
-/// 侧栏：图标、名称、对应分类。分类顺序与 plugins::CATEGORIES 保持一致。
-const NAV: [(&str, &str, Option<&str>); 12] = [
-    ("⌂", "主页", None),
-    ("▸", "快捷启动", None),
-    ("⌘", "加密安全", Some(plugins::category::CRYPTO)),
-    ("⇄", "格式转换", Some(plugins::category::CONVERTER)),
-    ("◫", "Web 开发", Some(plugins::category::WEB)),
-    ("▣", "图像媒体", Some(plugins::category::MEDIA)),
-    ("⚒", "开发工具", Some(plugins::category::DEV)),
-    ("◉", "网络工具", Some(plugins::category::NETWORK)),
-    ("∑", "数学计算", Some(plugins::category::MATH)),
-    ("◷", "测量计时", Some(plugins::category::MEASUREMENT)),
-    ("¶", "文本处理", Some(plugins::category::TEXT)),
-    ("◍", "数据校验", Some(plugins::category::DATA)),
+/// 侧栏：矢量图标、名称、对应分类。分类顺序与 plugins::CATEGORIES 保持一致。
+const NAV: [(IconName, &str, Option<&str>); 12] = [
+    (IconName::Home, "主页", None),
+    (IconName::Zap, "快捷启动", None),
+    (
+        icons::category_icon(plugins::category::CRYPTO),
+        "加密安全",
+        Some(plugins::category::CRYPTO),
+    ),
+    (
+        icons::category_icon(plugins::category::CONVERTER),
+        "格式转换",
+        Some(plugins::category::CONVERTER),
+    ),
+    (
+        icons::category_icon(plugins::category::WEB),
+        "Web 开发",
+        Some(plugins::category::WEB),
+    ),
+    (
+        icons::category_icon(plugins::category::MEDIA),
+        "图像媒体",
+        Some(plugins::category::MEDIA),
+    ),
+    (
+        icons::category_icon(plugins::category::DEV),
+        "开发工具",
+        Some(plugins::category::DEV),
+    ),
+    (
+        icons::category_icon(plugins::category::NETWORK),
+        "网络工具",
+        Some(plugins::category::NETWORK),
+    ),
+    (
+        icons::category_icon(plugins::category::MATH),
+        "数学计算",
+        Some(plugins::category::MATH),
+    ),
+    (
+        icons::category_icon(plugins::category::MEASUREMENT),
+        "测量计时",
+        Some(plugins::category::MEASUREMENT),
+    ),
+    (
+        icons::category_icon(plugins::category::TEXT),
+        "文本处理",
+        Some(plugins::category::TEXT),
+    ),
+    (
+        icons::category_icon(plugins::category::DATA),
+        "数据校验",
+        Some(plugins::category::DATA),
+    ),
 ];
 
 const MAIN_SIZE: (f32, f32) = (900.0, 600.0);
@@ -85,16 +126,6 @@ fn file_kind_at(index: usize) -> Option<finder::FileKind> {
         None
     } else {
         finder::FileKind::ALL.get(index - 1).copied()
-    }
-}
-
-pub(super) fn file_filter_glyph(index: usize) -> &'static str {
-    if index == 0 {
-        "全"
-    } else {
-        file_kind_at(index)
-            .map(finder::FileKind::glyph)
-            .unwrap_or("件")
     }
 }
 
@@ -522,9 +553,13 @@ struct State {
 /// 搜索结果与动作列表选项之间的纵向间距（逻辑像素），避免相邻行视觉粘连。
 pub(super) const OPTION_ROW_GAP: f32 = 3.0;
 
-/// 选项行悬停底色：使用前景色极低透明度叠加，避免全透明黑与白卡片插值闪烁灰块，也与 `t.selected` 区分开。
+/// 选项行悬停底色：亮色使用极淡墨色叠加避免经黑插值发灰，深色使用微透蓝白高光。
 fn option_hover_bg(t: &Tokens) -> Color {
-    t.text.alpha(0.06)
+    if t.dark {
+        Color::hex(0xD2E4FF).alpha(0.08)
+    } else {
+        t.text.alpha(0.05)
+    }
 }
 
 /// 为结果行或动作行应用选中/悬停背景：未选中态不设全透明底色，防止 `Color::mix` 过渡发灰。
@@ -535,7 +570,12 @@ pub(super) fn apply_option_row_bg<'u, 'a>(
     t: &Tokens,
 ) -> Container<'u, 'a> {
     if active {
-        row.bg(t.selected)
+        let base = row.bg(t.selected);
+        if t.dark {
+            base.border(1.0, t.glass_border)
+        } else {
+            base
+        }
     } else if selected_multi {
         row.bg(t.selected.alpha(t.selected.a * 0.75))
             .hover(|s| s.bg(t.selected))
@@ -544,7 +584,7 @@ pub(super) fn apply_option_row_bg<'u, 'a>(
     }
 }
 
-/// 一条统一搜索结果：图标 + 标题/副标题 + 来源标签。
+/// 一条统一搜索结果：矢量图标盒（或缩略图）+ 标题/副标题 + 柔和来源标签。
 fn hit_row(
     ui: &mut Ui<'_>,
     hit: &Hit,
@@ -559,7 +599,7 @@ fn hit_row(
             .items_center()
             .gap(10)
             .px(10)
-            .py(6)
+            .py(6.5)
             .rounded(t.radius_md),
         active,
         selected_multi,
@@ -569,12 +609,9 @@ fn hit_row(
         if let Some(bitmap) = thumb {
             ui.image(bitmap).size(28, 28);
         } else {
-            t.card(ui.row().size(28, 28).justify_center().items_center(), 8.0)
-                .children(|ui| {
-                    ui.text(hit.glyph.as_str())
-                        .text_size(font_px(11.0))
-                        .text_color(t.accent);
-                });
+            let (bg, fg) = icons::hit_tint(hit, t);
+            let border = t.dark.then_some(t.glass_border);
+            icons::icon_box(ui, icons::hit_icon(hit), 28.0, 14.0, 8.0, bg, fg, border);
         }
         ui.column().w_fill().gap(1).children(|ui| {
             ui.text(hit.title.as_str())
@@ -589,12 +626,23 @@ fn hit_row(
                 .truncate();
         });
         if selected_multi {
-            ui.text("✓").text_size(font_px(10.0)).text_color(t.accent);
+            ui.icon(IconName::Check).size(13).text_color(t.accent);
         }
-        ui.text(hit.tag.as_deref().unwrap_or(hit.group.label()))
-            .text_size(font_px(9.0))
-            .text_color(t.muted)
-            .truncate();
+        ui.row()
+            .px(6)
+            .py(2)
+            .rounded(6.0)
+            .bg(if t.dark {
+                Color::hex(0xFFFFFF).alpha(0.07)
+            } else {
+                t.surface
+            })
+            .children(|ui| {
+                ui.text(hit.tag.as_deref().unwrap_or(hit.group.label()))
+                    .text_size(font_px(9.0))
+                    .text_color(t.muted)
+                    .truncate();
+            });
     });
     resp
 }
@@ -1170,8 +1218,7 @@ impl State {
     /// 把当前主题同步给 CPUI 内建控件。
     fn apply_theme(&self, ui: &mut Ui<'_>) {
         let tokens = self.tokens();
-        ui.set_themes(tokens.cpui(), tokens.cpui());
-        ui.request_repaint();
+        apply_cpui_theme(ui, &tokens);
     }
 
     /// 运行时切换主题：写入状态并同步 CPUI 内建控件。
@@ -1446,32 +1493,27 @@ impl State {
     }
 }
 
-/// 顶栏侧边栏展开/收起按钮：图标随状态切换，点击不抢占正文输入框焦点。
+/// 侧边栏展开/收起按钮：图标随状态切换，点击不抢占正文输入框焦点。
 fn sidebar_toggle(ui: &mut Ui<'_>, t: &Tokens, open: bool) -> Response {
     let icon = if open {
         IconName::Sidebar
     } else {
         IconName::SidebarCollapsed
     };
+    let hover_bg = option_hover_bg(t);
     let base = ui
         .row()
-        .size(30, 26)
+        .size(28, 26)
         .rounded(t.radius_sm)
         .items_center()
         .justify_center();
     let btn = if open {
-        base.bg(t.selected)
-            .border(1, t.primary.alpha(0.28))
-            .hover(|s| s.bg(t.primary.alpha(0.20)))
+        base.hover(|s| s.bg(hover_bg))
     } else {
-        base.bg(t.glass)
-            .border(1, t.glass_border)
-            .hover(|s| s.bg(t.glass_strong).border(1, t.primary.alpha(0.35)))
+        base.bg(t.surface).hover(|s| s.bg(t.hover))
     };
     let (_, resp) = btn.children_with_response(|ui| {
-        ui.icon(icon)
-            .size(16)
-            .text_color(if open { t.primary } else { t.muted });
+        ui.icon(icon).size(15).text_color(t.muted);
     });
     if resp.hovered() {
         ui.set_cursor(CursorIcon::Pointer);
@@ -1493,20 +1535,20 @@ pub(super) struct WindowControlsState {
     pub(super) pressed: bool,
 }
 
-/// 自绘的窗口按钮：最小化 / 最大化(还原) / 关闭。
+/// 自绘的窗口按钮：使用 CPUI 线框矢量图标。
 fn window_controls(ui: &mut Ui<'_>, t: &Tokens, maximized: bool) -> WindowControlsState {
-    let ink = t.text;
-    let hover_bg = t.text.alpha(0.07);
+    let ink = t.muted;
+    let hover_bg = option_hover_bg(t);
 
     let (_, min_btn) = ui
         .row()
-        .size(30, 26)
+        .size(28, 26)
         .rounded(t.radius_sm)
         .items_center()
         .justify_center()
         .hover(|s| s.bg(hover_bg))
         .children_with_response(|ui| {
-            ui.row().size(10, 1.5).bg(ink);
+            ui.icon(IconName::Minus).size(12).text_color(ink);
         });
     if min_btn.clicked() {
         ui.minimize_window();
@@ -1514,44 +1556,30 @@ fn window_controls(ui: &mut Ui<'_>, t: &Tokens, maximized: bool) -> WindowContro
 
     let (_, max_btn) = ui
         .row()
-        .size(30, 26)
+        .size(28, 26)
         .rounded(t.radius_sm)
         .items_center()
         .justify_center()
         .hover(|s| s.bg(hover_bg))
         .children_with_response(|ui| {
-            if maximized {
-                ui.stack().size(12, 12).children(|ui| {
-                    ui.row()
-                        .absolute()
-                        .left(0)
-                        .top(2)
-                        .size(8, 8)
-                        .rounded(2)
-                        .border(1, ink);
-                    ui.row()
-                        .absolute()
-                        .left(3)
-                        .top(0)
-                        .size(8, 8)
-                        .rounded(2)
-                        .border(1, ink);
-                });
+            let icon = if maximized {
+                IconName::WindowRestore
             } else {
-                ui.row().size(9, 9).rounded(2).border(1, ink);
-            }
+                IconName::WindowMaximize
+            };
+            ui.icon(icon).size(11).text_color(ink);
         });
     let toggle_max = max_btn.clicked();
 
     let (_, close_btn) = ui
         .row()
-        .size(30, 26)
+        .size(28, 26)
         .rounded(t.radius_sm)
         .items_center()
         .justify_center()
-        .hover(|s| s.bg(t.primary.alpha(0.14)))
+        .hover(|s| s.bg(t.danger.alpha(0.14)))
         .children_with_response(|ui| {
-            ui.text("×").text_size(font_px(15.0)).text_color(ink);
+            ui.icon(IconName::Close).size(12).text_color(ink);
         });
     if close_btn.clicked() {
         ui.request_close();
@@ -1723,28 +1751,28 @@ fn round_window(ui: &Ui<'_>, done: &mut Vec<isize>) {
 }
 
 fn hint(ui: &mut Ui<'_>, label: &str, key: &str, t: &Tokens) {
+    let cap_bg = if t.dark {
+        Color::hex(0xFFFFFF).alpha(0.08)
+    } else {
+        t.surface
+    };
     ui.row().items_center().gap(4).children(|ui| {
         if !label.is_empty() {
             ui.text(label).text_size(font_px(9.0)).text_color(t.muted);
         }
-        ui.row()
-            .px(5)
-            .py(1)
-            .rounded(5)
-            .border(1, t.line)
-            .children(|ui| {
-                ui.text(key).text_size(font_px(9.0)).text_color(t.muted);
-            });
+        let cap = ui.row().px(5).py(2).rounded(5.0).bg(cap_bg);
+        let cap = if t.dark { cap.border(1.0, t.line) } else { cap };
+        cap.children(|ui| {
+            ui.text(key).text_size(font_px(8.5)).text_color(t.muted);
+        });
     });
 }
 
-/// 侧栏底部的一行：图标 + 标题 + 可选的快捷键提示；激活时套一层玻璃底。
-///
-/// 设置与关于共用，保证两行的内边距、图标列与悬停反馈完全一致。
+/// 侧栏底部的一行：无框矢量图标 + 标题 + 可选的快捷键提示；激活时浮起圆角块。
 fn footer_row(
     ui: &mut Ui<'_>,
     t: &Tokens,
-    glyph: &str,
+    icon: IconName,
     label: &str,
     key: &str,
     active: bool,
@@ -1753,23 +1781,25 @@ fn footer_row(
         .row()
         .w_fill()
         .items_center()
-        .gap(6)
+        .gap(8)
         .px(10)
-        .py(5)
+        .py(6)
         .rounded(t.radius_sm);
     let row = if active {
-        row.bg(t.glass_strong).border(1, t.glass_border)
+        if t.dark {
+            row.bg(t.selected).border(1.0, t.glass_border)
+        } else {
+            row.bg(t.card).shadow(6.0, 2.0, t.shadow_soft)
+        }
     } else {
-        row.hover(|s| s.bg(t.glass))
+        row.hover(|s| s.bg(option_hover_bg(t)))
     };
     let (_, resp) = row.children_with_response(|ui| {
-        ui.row().w(16).justify_center().children(|ui| {
-            ui.text(glyph)
-                .text_size(font_px(12.0))
-                .text_color(if active { t.primary } else { t.muted });
-        });
+        ui.icon(icon)
+            .size(14)
+            .text_color(if active { t.accent } else { t.muted });
         ui.text(label)
-            .text_size(font_px(13.0))
+            .text_size(font_px(12.5))
             .text_color(if active { t.text } else { t.muted });
         ui.spacer();
         if !key.is_empty() {
@@ -1794,30 +1824,34 @@ pub(crate) fn brand_logo(ui: &mut Ui<'_>, size: f32) {
     }
 }
 
-fn item_icon(ui: &mut Ui<'_>, item: &Item, sz: f32, fs: f32, t: &Tokens) {
-    ui.row()
-        .size(sz, sz)
-        .rounded(t.radius_sm)
-        .bg(t.icon_plugin_bg)
-        .justify_center()
-        .items_center()
-        .children(|ui| {
-            ui.text(item.glyph)
-                .text_size(font_px(fs))
-                .font_weight(t.title_weight())
-                .letter_spacing(t.title_tracking())
-                .text_color(t.icon_plugin_fg);
-        });
+fn item_icon(ui: &mut Ui<'_>, item: &Item, sz: f32, icon_sz: f32, t: &Tokens) {
+    let (bg, fg) = icons::category_tint(item.category, t);
+    let border = t.dark.then_some(t.glass_border);
+    icons::icon_box(
+        ui,
+        icons::plugin_icon(item.id, item.category),
+        sz,
+        icon_sz,
+        t.radius_sm,
+        bg,
+        fg,
+        border,
+    );
 }
 
-/// 工作台一体化外壳：无外层渐变底框与外圈留白，最大化时直角铺满。
+/// 工作台一体化外壳：亮色用纯净雾瓷底配强边，深色用不透明三段深空蓝靛渐变与镜面高光切边。
+///
+/// 不设置 `.overflow_hidden()`，避免触发 `paint_rounded_clip` 禁用全窗滚动区的像素搬移与底色优化。
 fn window_shell<'u, 'a>(
     ui: &'u mut Ui<'a>,
     t: &Tokens,
     maximized: bool,
 ) -> cpui::Container<'u, 'a> {
-    let border = if t.dark { t.glass_border } else { t.line };
-    let c = ui.column().fill().gap(0).bg(t.bg);
+    let base = ui.column().fill().gap(0);
+    let (c, border) = match t.shell_gradient() {
+        Some(grad) => (base.bg_gradient(grad), t.glass_highlight),
+        None => (base.bg(t.bg), t.line_strong),
+    };
     if maximized {
         c
     } else {
@@ -1825,34 +1859,16 @@ fn window_shell<'u, 'a>(
     }
 }
 
-/// 窗口弥散光底：底色 + 主题定义的多团径向光斑。
-///
-/// 光斑数量、位置、尺寸和强度都由 `Tokens::glows` 决定；CPUI 没有
-/// backdrop-filter，靠足够平滑的径向渐变模拟弥散光。
-pub(crate) fn paint_backdrop(ui: &mut Ui<'_>, t: &Tokens) {
-    ui.canvas(Sizing::FILL, Sizing::FILL).paint(|p| {
-        let (w, h) = p.size();
-        p.rect(Rect::new(0.0, 0.0, w, h), t.bg);
-        if !t.glow_enabled {
-            return;
-        }
-        for glow in t.glows {
-            let size = w * glow.size;
-            let rect = Rect::new(
-                w * glow.center.0 - size * 0.5,
-                h * glow.center.1 - size * 0.5,
-                size,
-                size,
-            );
-            let fade = glow.fade.clamp(0.05, 1.0);
-            let stops = [
-                ColorStop::new(glow.color.alpha(glow.strength), 0.0),
-                ColorStop::new(glow.color.alpha(glow.strength * 0.45), fade * 0.55),
-                ColorStop::new(glow.color.alpha(0.0), fade),
-            ];
-            p.fill_gradient(rect, 0.0, GradientShape::Radial, &stops);
-        }
-    });
+/// 立即切换 CPUI 内建控件配色，绕开 `theme_fade` 的 240ms 全窗重绘循环，同时保留控件微动效。
+fn apply_cpui_theme(ui: &mut Ui<'_>, tokens: &Tokens) {
+    let normal = tokens.cpui();
+    let mut instant = normal;
+    instant.motion = 0.0;
+    // 先以 motion = 0 立即对齐内建控件配色（跳过 240ms theme_fade 全窗重绘循环），
+    // 再恢复正常 motion 保留滚动滑行、开关与悬停微动效。
+    ui.set_themes(instant, instant);
+    ui.set_themes(normal, normal);
+    ui.request_repaint();
 }
 
 impl App for State {
@@ -2238,9 +2254,9 @@ pub fn run(flags: LaunchFlags) -> Result<(), Box<dyn std::error::Error>> {
         },
         None => false,
     };
-    let theme_index = crate::theme::find(&store.theme).unwrap_or(crate::theme::DEFAULT_THEME);
+    let theme_index = crate::theme::resolve_stored(&store.theme);
     let theme_id = crate::theme::at(theme_index).id;
-    // 主题被移除后（例如旧的 classic），把状态迁回当前默认主题。
+    // 旧主题迁移后（例如 diffuse / glass / matte），把状态写回新 id。
     if !store.theme.is_empty() && store.theme != theme_id {
         store.set_theme(theme_id);
     }
@@ -3095,5 +3111,114 @@ mod tests {
         assert_eq!(bitmaps.full.size(), (256, 256));
         assert_eq!(bitmaps.medium.size(), (128, 128));
         assert_eq!(bitmaps.small.size(), (48, 48));
+    }
+
+    #[test]
+    fn window_backdrop_fills_frame_in_both_themes() {
+        struct BackdropHarness {
+            theme: usize,
+            inner_rect: Rect,
+            clicked: bool,
+        }
+
+        impl App for BackdropHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let tokens = at(self.theme).tokens;
+                super::window_shell(ui, &tokens, false).children(|ui| {
+                    let (_, resp) = ui.row().fill().children_with_response(|ui| {
+                        ui.spacer();
+                    });
+                    self.inner_rect = resp.rect();
+                    if resp.clicked() {
+                        self.clicked = true;
+                    }
+                });
+            }
+        }
+
+        for (theme_idx, pack) in THEMES.iter().enumerate() {
+            let tokens = pack.tokens;
+            let mut target = Offscreen::new(900.0, 600.0, 1.0).unwrap();
+            let mut ctx = Context::new(tokens.cpui());
+            let mut app = BackdropHarness {
+                theme: theme_idx,
+                inner_rect: Rect::default(),
+                clicked: false,
+            };
+            let t0 = Instant::now();
+            ctx.input.time = Some(t0);
+            let _ = ctx.frame(&mut target, &mut app);
+            assert!(
+                app.inner_rect.w >= 896.0 && app.inner_rect.h >= 596.0,
+                "{} 主题下前景容器未铺满窗口: {:?}",
+                pack.id,
+                app.inner_rect
+            );
+
+            ctx.input.pointer = Some((450.0, 300.0));
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.input.time = Some(t0 + Duration::from_millis(16));
+            let _ = ctx.frame(&mut target, &mut app);
+            ctx.input.released = true;
+            ctx.input.down = false;
+            ctx.input.time = Some(t0 + Duration::from_millis(32));
+            let _ = ctx.frame(&mut target, &mut app);
+            assert!(app.clicked, "{} 主题下窗口外壳不应拦截前景点击", pack.id);
+        }
+    }
+
+    #[test]
+    fn switching_theme_to_lumina_applies_immediately_without_fade_loop() {
+        struct SwitchHarness {
+            dark: bool,
+            switch_now: bool,
+        }
+
+        impl App for SwitchHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                if self.switch_now {
+                    self.switch_now = false;
+                    self.dark = true;
+                    super::apply_cpui_theme(ui, &crate::theme::LUMINA);
+                }
+                let tokens = if self.dark {
+                    crate::theme::LUMINA
+                } else {
+                    crate::theme::MONOLITH
+                };
+                super::window_shell(ui, &tokens, false).children(|ui| {
+                    ui.text("主题切换测试");
+                });
+            }
+        }
+
+        let mut target = Offscreen::new(900.0, 600.0, 2.0).unwrap();
+        let mut ctx = Context::new(crate::theme::MONOLITH.cpui());
+        let mut app = SwitchHarness {
+            dark: false,
+            switch_now: false,
+        };
+        let t0 = Instant::now();
+        ctx.input.time = Some(t0);
+        let _ = ctx.frame(&mut target, &mut app);
+        assert!(!ctx.theme().is_dark());
+
+        app.switch_now = true;
+        ctx.input.time = Some(t0 + Duration::from_millis(16));
+        let _ = ctx.frame(&mut target, &mut app);
+        assert!(ctx.theme().is_dark(), "切换后应立即进入深色主题");
+        assert_eq!(ctx.theme().background, crate::theme::LUMINA.bg);
+
+        ctx.input.time = Some(t0 + Duration::from_millis(32));
+        let _ = ctx.frame(&mut target, &mut app);
+        ctx.input.time = Some(t0 + Duration::from_millis(48));
+        let idle = ctx.frame(&mut target, &mut app);
+        assert!(
+            !idle.repaint && idle.damaged == 0.0,
+            "切换到深色后不应继续触发 theme_fade 全窗重绘: repaint={}, damaged={}",
+            idle.repaint,
+            idle.damaged
+        );
     }
 }

@@ -1,6 +1,6 @@
 //! 文件大视图：多选、筛选切换、详情面板与搜索结果预览弹窗。
 
-use cpui::{CursorIcon, DragOut, Key, Shortcut, Sizing, Ui};
+use cpui::{Color, CursorIcon, DragOut, IconName, Key, Shortcut, Sizing, Ui};
 
 use super::{
     FILE_FILTER_LABELS, OPTION_ROW_GAP, ResultRow, State, View, file_kind_at, hit_context_menu,
@@ -85,7 +85,28 @@ impl State {
     pub(super) fn file_search_view(&mut self, ui: &mut Ui<'_>, t: &Tokens, preview_space: bool) {
         let mut back = false;
         ui.row().w_fill().items_center().gap(10).children(|ui| {
-            if ui.button("← 返回").ghost().small().clicked() {
+            let back_bg = if t.dark {
+                Color::hex(0xFFFFFF).alpha(0.08)
+            } else {
+                t.surface
+            };
+            let (_, back_resp) = ui
+                .row()
+                .items_center()
+                .gap(4)
+                .px(9)
+                .py(5)
+                .rounded(8.0)
+                .bg(back_bg)
+                .hover(|s| s.bg(option_hover_bg(t)))
+                .children_with_response(|ui| {
+                    ui.icon(IconName::ArrowLeft).size(13).text_color(t.text);
+                    ui.text("返回").text_size(font_px(10.5)).text_color(t.text);
+                });
+            if back_resp.hovered() {
+                ui.set_cursor(CursorIcon::Pointer);
+            }
+            if back_resp.clicked() {
                 back = true;
             }
             ui.column().w_fill().gap(1).children(|ui| {
@@ -95,23 +116,42 @@ impl State {
                     .letter_spacing(t.title_tracking())
                     .text_color(t.text)
                     .truncate();
-                ui.text("宽列表 + 详情 · ↑↓ 选择 · Space 预览 · 双击打开 · Tab 类型 · Shift 多选")
+                ui.text("↑↓ 选择 · Space 预览 · Tab 类型 · Shift 多选")
                     .text_size(font_px(9.0))
                     .text_color(t.muted)
                     .truncate();
             });
-            ui.text("*.pdf · size:>10M · modified:today · in:下载")
+            ui.text("*.pdf · size:>10M · modified:today")
                 .text_size(font_px(9.0))
-                .text_color(t.link)
+                .text_color(t.muted)
                 .truncate();
         });
         let mut query_view = self.file_view_query.clone();
-        let input = ui
-            .text_input(&mut query_view)
-            .placeholder("文件名或语法：报告、*.pdf、size:>10M、modified:today、in:下载")
+        let search_border = if t.dark {
+            t.line
+        } else {
+            Color::hex(0x000000).alpha(0.0)
+        };
+        let input_response = ui
+            .row()
             .w_fill()
-            .autofocus();
-        let input_response = input.response();
+            .h(34.0)
+            .px(11)
+            .gap(8)
+            .items_center()
+            .rounded(10.0)
+            .bg(t.surface)
+            .border(1.0, search_border)
+            .focus_within(|s| s.border(1.5, t.primary).ring(3.0, t.accent.alpha(0.16)))
+            .children(|ui| {
+                ui.icon(IconName::FileSearch).size(14).text_color(t.muted);
+                ui.text_input(&mut query_view)
+                    .placeholder("文件名或 *.pdf / size:>10M / modified:today / in:下载")
+                    .w_fill()
+                    .unframed()
+                    .autofocus()
+                    .response()
+            });
         if !preview_space {
             self.file_view_query = query_view;
         }
@@ -410,15 +450,25 @@ impl State {
                 let mut action_click: Option<(Hit, ActionKind)> = None;
                 let mut copy_multi = false;
                 if let Some(hit) = hits.get(self.file_view_selected) {
-                    t.panel(
-                        ui.scroll()
-                            .w(Sizing::Grow(0.55))
-                            .min_w(232)
-                            .max_w(340)
-                            .h_fill(),
-                        t.radius_md,
-                    )
-                    .children(|ui| {
+                    let detail_bg = if t.dark {
+                        Color::hex(0x0E1526).alpha(0.72)
+                    } else {
+                        t.surface
+                    };
+                    let detail_base = ui
+                        .scroll()
+                        .w(Sizing::Grow(0.55))
+                        .min_w(232)
+                        .max_w(340)
+                        .h_fill()
+                        .rounded(t.radius_md)
+                        .bg(detail_bg);
+                    let detail = if t.dark {
+                        detail_base.border(1.0, t.line)
+                    } else {
+                        detail_base
+                    };
+                    detail.children(|ui| {
                         ui.column().w_fill().p(12).gap(6).children(|ui| {
                             ui.text(hit.title.as_str())
                                 .text_size(font_px(13.0))

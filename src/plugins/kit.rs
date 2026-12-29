@@ -41,24 +41,26 @@ pub fn stat(ui: &mut Ui<'_>, t: &Tokens, text: &str) {
 
 /// 胶囊式模式切换；返回是否被点击。
 pub fn chip(ui: &mut Ui<'_>, t: &Tokens, label: &str, active: bool) -> bool {
-    let bg = if active { t.selected } else { clear() };
-    let border = if active {
-        t.primary.alpha(0.35)
-    } else {
-        t.line
-    };
+    let bg = if active { t.primary } else { clear() };
+    let border = if active { t.primary } else { t.line };
     let (_, resp) = ui
         .row()
-        .px(9)
+        .px(10)
         .py(4)
-        .rounded(8)
+        .rounded(999.0)
         .bg(bg)
         .border(1, border)
-        .hover(|s| s.bg(t.hover))
+        .hover(|s| {
+            if active {
+                s.bg(t.primary_hover)
+            } else {
+                s.bg(t.hover)
+            }
+        })
         .children_with_response(|ui| {
             ui.text(label)
                 .text_size(font_px(11.0))
-                .text_color(if active { t.primary } else { t.muted });
+                .text_color(if active { t.on_primary } else { t.muted });
         });
     resp.clicked()
 }

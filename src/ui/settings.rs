@@ -224,12 +224,12 @@ fn theme_cards(ui: &mut Ui<'_>, state: &mut State, t: &Tokens) {
         for (i, pack) in theme::THEMES.iter().enumerate() {
             let selected = state.theme == i;
             let (_, resp) = t
-                .card(ui.column().w_fill().p(9).gap(7), t.radius)
+                .card(ui.column().w_fill().p(10).gap(7), t.radius_md)
                 .border(
                     if selected { 1.5 } else { 1.0 },
-                    if selected { t.primary } else { t.glass_border },
+                    if selected { t.accent } else { t.line },
                 )
-                .hover(|s| s.border(1, t.primary.alpha(0.55)))
+                .hover(|s| s.border(1.0, t.accent.alpha(0.6)))
                 .children_with_response(|ui| {
                     theme_preview(ui, pack.tokens);
                     ui.row()
@@ -238,13 +238,13 @@ fn theme_cards(ui: &mut Ui<'_>, state: &mut State, t: &Tokens) {
                         .justify_between()
                         .children(|ui| {
                             ui.text(pack.name)
-                                .text_size(font_px(11.0))
+                                .text_size(font_px(11.5))
                                 .font_weight(t.title_weight())
                                 .letter_spacing(t.title_tracking())
                                 .text_color(t.text);
                             ui.text(if selected { "已应用" } else { "切换" })
                                 .text_size(font_px(9.0))
-                                .text_color(if selected { t.primary } else { t.muted });
+                                .text_color(if selected { t.accent } else { t.muted });
                         });
                     ui.text(pack.desc)
                         .text_size(font_px(9.0))
@@ -266,44 +266,79 @@ fn theme_cards(ui: &mut Ui<'_>, state: &mut State, t: &Tokens) {
     }
 }
 
-/// 主题卡里的小预览：底色 + 顶栏 + 一张卡片 + 主色按钮。
+/// 主题卡里的浮岛缩略预览：雾瓷/深空底面 + 无框侧栏 + 圆角工作岛 + 搜索柔条 + 信号青点睛。
 fn theme_preview(ui: &mut Ui<'_>, preview: Tokens) {
-    ui.canvas(Sizing::FILL, 52.0)
+    ui.canvas(Sizing::FILL, 56.0)
         .pointer_events_none()
         .paint(|p| {
             let (w, h) = p.size();
-            p.rounded(Rect::new(0.0, 0.0, w, h), 8.0, preview.bg);
-            p.rounded(Rect::new(7.0, 8.0, 10.0, 10.0), 3.0, preview.primary);
+            p.rounded(Rect::new(0.0, 0.0, w, h), 9.0, preview.bg);
+            if preview.dark {
+                p.rounded(
+                    Rect::new(0.0, 0.0, w, h * 0.55),
+                    9.0,
+                    preview.primary.alpha(0.14),
+                );
+            }
+            // 左侧无框导航短条
+            p.rounded(Rect::new(8.0, 9.0, 8.0, 8.0), 2.5, preview.primary);
             p.rounded(
-                Rect::new(22.0, 9.0, w * 0.24, 3.0),
+                Rect::new(8.0, 22.0, (w * 0.16).max(20.0), 3.0),
                 1.5,
-                preview.text.alpha(0.72),
+                preview.accent.alpha(0.85),
             );
             p.rounded(
-                Rect::new(22.0, 15.0, w * 0.14, 2.5),
-                1.2,
-                preview.muted.alpha(0.55),
-            );
-            p.rounded(Rect::new(w - 78.0, 7.0, 70.0, h - 14.0), 6.0, preview.card);
-            p.rounded(
-                Rect::new(w - 70.0, 14.0, 40.0, 3.0),
+                Rect::new(8.0, 30.0, (w * 0.13).max(16.0), 3.0),
                 1.5,
-                preview.muted.alpha(0.42),
+                preview.muted.alpha(0.45),
             );
             p.rounded(
-                Rect::new(w - 70.0, 20.0, 28.0, 3.0),
+                Rect::new(8.0, 38.0, (w * 0.15).max(18.0), 3.0),
                 1.5,
-                preview.muted.alpha(0.28),
+                preview.muted.alpha(0.32),
+            );
+            // 右侧圆角工作岛
+            let island_x = (w * 0.25).max(38.0);
+            let island_w = (w - island_x - 6.0).max(40.0);
+            p.rounded(
+                Rect::new(island_x, 5.0, island_w, h - 10.0),
+                7.0,
+                preview.card,
+            );
+            // 浮岛内顶部搜索柔条
+            p.rounded(
+                Rect::new(island_x + 7.0, 11.0, island_w - 14.0, 8.0),
+                4.0,
+                preview.surface,
+            );
+            // 浮岛快捷坞小块
+            let tile_w = ((island_w - 22.0) / 3.0).max(8.0);
+            for idx in 0..3 {
+                p.rounded(
+                    Rect::new(
+                        island_x + 7.0 + idx as f32 * (tile_w + 4.0),
+                        24.0,
+                        tile_w,
+                        12.0,
+                    ),
+                    3.0,
+                    if idx == 0 {
+                        preview.accent.alpha(0.24)
+                    } else {
+                        preview.hover
+                    },
+                );
+            }
+            // 底部信号点睛按钮
+            p.rounded(
+                Rect::new(island_x + 7.0, h - 15.0, 18.0, 4.0),
+                2.0,
+                preview.accent,
             );
             p.rounded(
-                Rect::new(w - 41.0, h - 18.0, 27.0, 7.0),
-                3.5,
+                Rect::new(island_x + island_w - 28.0, h - 16.0, 21.0, 6.0),
+                3.0,
                 preview.primary,
-            );
-            p.rounded(
-                Rect::new(7.0, h - 11.0, w - 14.0, 1.5),
-                0.75,
-                preview.line.alpha(0.55),
             );
         });
 }
@@ -1880,7 +1915,7 @@ thread_local! {
 
 fn section_header(ui: &mut Ui<'_>, t: &Tokens, title: &str, desc: &str) {
     ui.row().items_center().gap(7).children(|ui| {
-        ui.row().size(3, 12).rounded(1.5).bg(t.primary);
+        ui.row().size(3, 12).rounded(1.5).bg(t.accent);
         ui.text(title)
             .text_size(font_px(11.0))
             .font_weight(t.title_weight())
@@ -1906,15 +1941,15 @@ fn row_text(ui: &mut Ui<'_>, t: &Tokens, title: &str, desc: &str) {
 }
 
 fn keycap(ui: &mut Ui<'_>, t: &Tokens, key: &str) {
-    ui.row()
-        .px(6)
-        .py(2)
-        .rounded(5.0)
-        .border(1, t.line)
-        .bg(t.surface)
-        .children(|ui| {
-            ui.text(key).text_size(font_px(9.0)).text_color(t.text);
-        });
+    let cap = ui.row().px(6).py(2).rounded(5.0).bg(if t.dark {
+        cpui::Color::hex(0xFFFFFF).alpha(0.08)
+    } else {
+        t.surface
+    });
+    let cap = if t.dark { cap.border(1.0, t.line) } else { cap };
+    cap.children(|ui| {
+        ui.text(key).text_size(font_px(9.0)).text_color(t.text);
+    });
 }
 
 /// 把 `Ctrl+Shift+Space` 这类组合拆成独立键帽；设置页与录制覆盖层共用。
