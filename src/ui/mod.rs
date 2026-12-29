@@ -100,6 +100,8 @@ const NAV: [(IconName, &str, Option<&str>); 12] = [
 ];
 
 const MAIN_SIZE: (f32, f32) = (900.0, 600.0);
+const MAIN_MIN_SIZE: (f32, f32) = (720.0, 480.0);
+const MAIN_MAX_STORED_SIZE: (f32, f32) = (7680.0, 4320.0);
 /// 主工作台在显示器可用区域里的落点：0.5 就是正中。
 const MAIN_TOP: f32 = 0.5;
 const PALETTE_W: f32 = 726.0;
@@ -466,8 +468,13 @@ struct State {
     main_visible: bool,
     /// 透明主窗采用工作区尺寸/位置模拟最大化（避开 Win32 SW_MAXIMIZE 的 8px 外溢导致
     /// cpui-render 的 Layered::present 跳过提交）。
+    main_size: (f32, f32),
     main_maximized: bool,
     main_restore_pos: Option<(f32, f32)>,
+    main_restore_size: Option<(f32, f32)>,
+    main_maximized_size: Option<(f32, f32)>,
+    main_maximize_pending: Option<(f32, f32)>,
+    main_size_dirty_at: Option<std::time::Instant>,
     /// 悬浮条当前是否可见：按需创建，启动时为 false。
     palette_visible: bool,
     /// 悬浮条当前逻辑高度，用于在紧凑单条与展开列表之间按需 resize。
@@ -837,6 +844,7 @@ impl State {
         if !self.main_visible {
             return;
         }
+        self.flush_main_size();
         self.main_visible = false;
         self.action_panel = false;
         self.context_menu_open = false;
@@ -1469,23 +1477,112 @@ impl State {
         ui.request_repaint();
     }
 
+    /// 同步主工作台当前尺寸：防抖落盘，并在模拟最大化态下检测到用户拖动缩放时自动退出最大化。
+    pub(super) fn sync_main_window_size(&mut self, ui: &mut Ui<'_>) {
+        let current = ui.window_size();
+        if current.0 < 1.0 || current.1 < 1.0 {
+            return;
+        }
+        if self.main_maximized {
+            if let Some(prev) = self.main_maximize_pending {
+                let reached_target = self
+                    .main_maximized_size
+                    .is_some_and(|target| !size_differs(current, target, 2.0));
+                if reached_target || size_differs(current, prev, 2.0) {
+                    self.main_maximize_pending = None;
+                    self.main_maximized_size = Some(current);
+                }
+            } else if let Some(max_size) = self.main_maximized_size
+                && size_differs(current, max_size, 2.0)
+            {
+                self.main_maximized = false;
+                self.main_restore_pos = None;
+                self.main_restore_size = None;
+                self.main_maximized_size = None;
+                self.record_main_size(current.0, current.1, ui);
+            }
+            return;
+        }
+        if size_differs(current, self.main_size, 0.5) {
+            self.record_main_size(current.0, current.1, ui);
+        }
+        if self
+            .main_size_dirty_at
+            .is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(400))
+        {
+            self.flush_main_size();
+        }
+    }
+
+    fn record_main_size(&mut self, w: f32, h: f32, ui: &mut Ui<'_>) {
+        let clamped = (
+            w.round().max(MAIN_MIN_SIZE.0),
+            h.round().max(MAIN_MIN_SIZE.1),
+        );
+        self.main_size = clamped;
+        self.main_size_dirty_at = Some(std::time::Instant::now());
+        ui.request_repaint_after(std::time::Duration::from_millis(450));
+    }
+
+    pub(super) fn flush_main_size(&mut self) {
+        if self.main_size_dirty_at.take().is_some() {
+            self.store.set_main_size((
+                self.main_size.0.round() as u32,
+                self.main_size.1.round() as u32,
+            ));
+        }
+    }
+
+    /// 首次显示或从隐藏恢复时，按当前屏幕工作区夹紧尺寸并居中主工作台。
+    pub(super) fn place_main_window(&mut self, ui: &mut Ui<'_>) {
+        let cur = ui.window_size();
+        let target = if let Some(monitor) = current_monitor(ui) {
+            let clamped = clamp_main_size_to_work_area(cur, monitor.work_area);
+            if size_differs(clamped, cur, 1.0) {
+                ui.set_window_size(clamped.0, clamped.1);
+                self.main_size = clamped;
+            }
+            clamped
+        } else {
+            cur
+        };
+        place_window_with_size(ui, target, MAIN_TOP);
+    }
+
     /// 切换主工作台最大化/还原：用显示器可用区域的位置与尺寸实现无边框铺满，
     /// 避免透明分层窗口在 Win32 `SW_MAXIMIZE` 时因 8px 窗口外溢触发 `Layered::present` 跳过绘制。
     fn toggle_main_maximize(&mut self, ui: &mut Ui<'_>) {
         if self.main_maximized {
             self.main_maximized = false;
-            ui.set_window_size(MAIN_SIZE.0, MAIN_SIZE.1);
+            self.main_maximize_pending = None;
+            self.main_maximized_size = None;
+            let raw_restore = self.main_restore_size.take().unwrap_or(self.main_size);
+            let restore = current_monitor(ui)
+                .map(|m| clamp_main_size_to_work_area(raw_restore, m.work_area))
+                .unwrap_or(raw_restore);
+            let (rw, rh) = (restore.0.round(), restore.1.round());
+            self.main_size = (rw, rh);
+            ui.set_window_size(rw, rh);
             if let Some((x, y)) = self.main_restore_pos.take() {
                 ui.set_window_position(x.round(), y.round());
             } else {
-                place_window_at(ui, MAIN_SIZE.1, MAIN_TOP);
+                place_window_with_size(ui, (rw, rh), MAIN_TOP);
             }
         } else if let Some(monitor) = current_monitor(ui) {
             let area = monitor.work_area;
+            let cur = ui.window_size();
+            if cur.0 >= MAIN_MIN_SIZE.0 && cur.1 >= MAIN_MIN_SIZE.1 {
+                self.main_size = (cur.0.round(), cur.1.round());
+            }
+            self.flush_main_size();
             self.main_restore_pos = ui.window_position();
+            self.main_restore_size = Some(self.main_size);
+            let target = (area.w.round(), area.h.round());
             self.main_maximized = true;
+            self.main_maximized_size = Some(target);
+            self.main_maximize_pending = Some(cur);
             ui.set_window_position(area.x.round(), area.y.round());
-            ui.set_window_size(area.w.round(), area.h.round());
+            ui.set_window_size(target.0, target.1);
         }
         ui.request_repaint();
     }
@@ -1590,18 +1687,48 @@ fn window_controls(ui: &mut Ui<'_>, t: &Tokens, maximized: bool) -> WindowContro
 
 // ── 窗口摆位 ───────────────────────────────────────────────────────────────
 //
-// 工作台与悬浮条都是固定尺寸的无边框窗口，位置由程序决定：工作台每次打开都在屏幕正中，
-// 悬浮条每次出现都居中偏上。CPUI 在画一帧时收集 `set_window_position`，并在窗口真正
-// 显示之前应用（新建的第一帧、隐藏后重新显示的那一帧都算），所以只在「这一帧要出现」时
-// 调一次就够，平时不干预——用户仍然可以把窗口拖到别处。
+// 工作台支持拖动边框缩放并记住尺寸，悬浮条是固定尺寸的无边框窗口；每次从隐藏恢复时
+// 摆到显示器可用区域的默认落点（工作台正中，悬浮条居中偏上）。CPUI 在画一帧时收集
+// `set_window_position`，并在窗口真正显示之前应用（新建的第一帧、隐藏后重新显示的那一帧
+// 都算），所以只在「这一帧要出现」时调一次就够，平时不干预——用户仍然可以把窗口拖到别处。
 
-/// 把窗口摆到显示器可用区域的固定落点。
+fn sanitize_main_size(saved: Option<(u32, u32)>) -> (f32, f32) {
+    let Some((w, h)) = saved else {
+        return MAIN_SIZE;
+    };
+    (
+        (w as f32).clamp(MAIN_MIN_SIZE.0, MAIN_MAX_STORED_SIZE.0),
+        (h as f32).clamp(MAIN_MIN_SIZE.1, MAIN_MAX_STORED_SIZE.1),
+    )
+}
+
+fn clamp_main_size_to_work_area(size: (f32, f32), work_area: cpui::Rect) -> (f32, f32) {
+    let max_w = work_area.w.max(1.0);
+    let max_h = work_area.h.max(1.0);
+    let min_w = MAIN_MIN_SIZE.0.min(max_w);
+    let min_h = MAIN_MIN_SIZE.1.min(max_h);
+    (
+        size.0.clamp(min_w, max_w).round(),
+        size.1.clamp(min_h, max_h).round(),
+    )
+}
+
+fn size_differs(a: (f32, f32), b: (f32, f32), tol: f32) -> bool {
+    (a.0 - b.0).abs() > tol || (a.1 - b.1).abs() > tol
+}
+
+/// 把指定尺寸的窗口摆到显示器可用区域的固定落点。
 ///
 /// `top` 是窗口在「去掉任务栏后多出来的竖向空间」里的位置：`0.5` 是正中，越小越往上。
 /// 显示器按窗口当前所在的那块算；窗口还没落到任何显示器上时退回主显示器。
-fn place_window(ui: &mut Ui<'_>, top: f32) {
-    let (_, h) = ui.window_size();
-    place_window_at(ui, h, top);
+fn place_window_with_size(ui: &mut Ui<'_>, size: (f32, f32), top: f32) {
+    let Some(monitor) = current_monitor(ui) else {
+        return;
+    };
+    let area = monitor.work_area;
+    let x = area.x + ((area.w - size.0) * 0.5).max(0.0);
+    let y = area.y + ((area.h - size.1) * top).max(0.0);
+    ui.set_window_position(x.round(), y.round());
 }
 
 fn current_monitor(ui: &Ui<'_>) -> Option<cpui::Monitor> {
@@ -1631,14 +1758,8 @@ fn current_monitor(ui: &Ui<'_>) -> Option<cpui::Monitor> {
 }
 
 fn place_window_at(ui: &mut Ui<'_>, anchor_h: f32, top: f32) {
-    let Some(monitor) = current_monitor(ui) else {
-        return;
-    };
-    let area = monitor.work_area;
     let (w, _) = ui.window_size();
-    let x = area.x + ((area.w - w) * 0.5).max(0.0);
-    let y = area.y + ((area.h - anchor_h) * top).max(0.0);
-    ui.set_window_position(x.round(), y.round());
+    place_window_with_size(ui, (w, anchor_h), top);
 }
 
 fn summon_tooltip(summon: &str) -> String {
@@ -1850,6 +1971,7 @@ impl App for State {
             return true;
         }
         if self.store.toggles.tray && self.store.toggles.minimize_to_tray && self.tray.is_some() {
+            self.flush_main_size();
             self.hide_main = true;
             return false;
         }
@@ -1857,12 +1979,14 @@ impl App for State {
             self.quit_ask = true;
             return false;
         }
+        self.flush_main_size();
         self.quit_requested = true;
         false
     }
 
     fn update(&mut self, app: &mut AppControl<'_>) {
         if std::mem::take(&mut self.quit_requested) {
+            self.flush_main_size();
             app.quit();
             return;
         }
@@ -2215,13 +2339,15 @@ pub fn run(flags: LaunchFlags) -> Result<(), Box<dyn std::error::Error>> {
     crate::platform::autostart::sync_if_enabled();
     let autostart_on = crate::platform::autostart::enabled();
     let start_hidden = flags.start_hidden && (store.toggles.tray || hotkey_ok);
+    let initial_size = sanitize_main_size(store.main_size);
     let base = Options::new("rutools")
-        .size(MAIN_SIZE.0 as u32, MAIN_SIZE.1 as u32)
+        .size(initial_size.0 as u32, initial_size.1 as u32)
+        .min_size(MAIN_MIN_SIZE.0 as u32, MAIN_MIN_SIZE.1 as u32)
         .themes(tokens.cpui(), tokens.cpui());
     let mut options = crate::theme::ui_font(base)
         .decorations(false)
         .transparent(true)
-        .resizable(false)
+        .resizable(true)
         .visible(!start_hidden);
     // 标题栏与任务栏图标：与 exe 嵌入图标及托盘同源。
     if let Some(icon) = app_icon() {
@@ -2271,8 +2397,13 @@ pub fn run(flags: LaunchFlags) -> Result<(), Box<dyn std::error::Error>> {
             place_main: true,
             place_palette: false,
             main_visible: !start_hidden,
+            main_size: initial_size,
             main_maximized: false,
             main_restore_pos: None,
+            main_restore_size: None,
+            main_maximized_size: None,
+            main_maximize_pending: None,
+            main_size_dirty_at: None,
             palette_visible: false,
             palette_height: PALETTE_COMPACT_H,
             want_palette: false,
@@ -3116,6 +3247,118 @@ mod tests {
             let _ = ctx.frame(&mut target, &mut app);
             assert!(app.clicked, "{} 主题下窗口外壳不应拦截前景点击", pack.id);
         }
+    }
+
+    #[test]
+    fn sanitize_main_size_respects_defaults_and_bounds() {
+        assert_eq!(super::sanitize_main_size(None), super::MAIN_SIZE);
+        assert_eq!(
+            super::sanitize_main_size(Some((1280, 820))),
+            (1280.0, 820.0)
+        );
+        assert_eq!(
+            super::sanitize_main_size(Some((320, 200))),
+            super::MAIN_MIN_SIZE
+        );
+        assert_eq!(
+            super::sanitize_main_size(Some((12000, 9000))),
+            super::MAIN_MAX_STORED_SIZE
+        );
+    }
+
+    #[test]
+    fn clamp_main_size_to_work_area_handles_smaller_screens() {
+        let large = Rect::new(0.0, 0.0, 1920.0, 1040.0);
+        assert_eq!(
+            super::clamp_main_size_to_work_area((1200.0, 800.0), large),
+            (1200.0, 800.0)
+        );
+        assert_eq!(
+            super::clamp_main_size_to_work_area((2400.0, 1400.0), large),
+            (1920.0, 1040.0)
+        );
+        assert_eq!(
+            super::clamp_main_size_to_work_area((500.0, 300.0), large),
+            super::MAIN_MIN_SIZE
+        );
+        // 极端小工作区时上限优先，不能超过屏幕可用区域。
+        let tiny = Rect::new(0.0, 0.0, 640.0, 420.0);
+        assert_eq!(
+            super::clamp_main_size_to_work_area((900.0, 600.0), tiny),
+            (640.0, 420.0)
+        );
+    }
+
+    #[test]
+    fn simulated_maximize_exits_on_manual_resize_and_restores_saved_size() {
+        struct MaximizeHarness {
+            step_idx: usize,
+            state_size: (f32, f32),
+            maximized: bool,
+            restore_size: Option<(f32, f32)>,
+            maximized_size: Option<(f32, f32)>,
+            maximize_pending: Option<(f32, f32)>,
+        }
+
+        impl MaximizeHarness {
+            fn sync(&mut self, current: (f32, f32)) {
+                if self.maximized {
+                    if let Some(prev) = self.maximize_pending {
+                        let reached_target = self
+                            .maximized_size
+                            .is_some_and(|target| !super::size_differs(current, target, 2.0));
+                        if reached_target || super::size_differs(current, prev, 2.0) {
+                            self.maximize_pending = None;
+                            self.maximized_size = Some(current);
+                        }
+                    } else if let Some(max_size) = self.maximized_size
+                        && super::size_differs(current, max_size, 2.0)
+                    {
+                        self.maximized = false;
+                        self.restore_size = None;
+                        self.maximized_size = None;
+                        self.state_size = (
+                            current.0.round().max(super::MAIN_MIN_SIZE.0),
+                            current.1.round().max(super::MAIN_MIN_SIZE.1),
+                        );
+                    }
+                } else if super::size_differs(current, self.state_size, 0.5) {
+                    self.state_size = (
+                        current.0.round().max(super::MAIN_MIN_SIZE.0),
+                        current.1.round().max(super::MAIN_MIN_SIZE.1),
+                    );
+                }
+                self.step_idx += 1;
+            }
+        }
+
+        // 先手动缩放到 1120x740，再进入模拟最大化（目标 1920x1040）。
+        let mut h = MaximizeHarness {
+            step_idx: 0,
+            state_size: (1120.0, 740.0),
+            maximized: true,
+            restore_size: Some((1120.0, 740.0)),
+            maximized_size: Some((1920.0, 1040.0)),
+            maximize_pending: Some((1120.0, 740.0)),
+        };
+
+        // 刚发出最大化请求时，下一帧仍可能读到旧尺寸 1120x740，不应误退出最大化。
+        h.sync((1120.0, 740.0));
+        assert!(h.maximized);
+        assert!(h.maximize_pending.is_some());
+
+        // 到达目标尺寸后清除 pending 并记录最大化尺寸。
+        h.sync((1920.0, 1040.0));
+        assert!(h.maximized);
+        assert!(h.maximize_pending.is_none());
+        assert_eq!(h.maximized_size, Some((1920.0, 1040.0)));
+        assert_eq!(h.restore_size, Some((1120.0, 740.0)));
+
+        // 用户在最大化态拖边缩放到 1400x860，应自动退出模拟最大化并更新尺寸。
+        h.sync((1400.0, 860.0));
+        assert!(!h.maximized);
+        assert_eq!(h.state_size, (1400.0, 860.0));
+        assert_eq!(h.restore_size, None);
     }
 
     #[test]

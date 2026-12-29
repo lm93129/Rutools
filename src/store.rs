@@ -254,6 +254,8 @@ pub struct Store {
     pub theme: String,
     /// 界面字号档位下标：0 小、1 标准、2 大。
     pub font_scale: usize,
+    /// 主工作台上次调整后的逻辑尺寸（宽, 高）；`None` 表示使用默认尺寸。
+    pub main_size: Option<(u32, u32)>,
     pub toggles: Toggles,
     pub keys: Keymap,
     /// 文件搜索的扫描范围、排除规则和隐藏项开关。
@@ -287,6 +289,7 @@ impl Store {
             usage: Vec::new(),
             theme: String::new(),
             font_scale: crate::theme::DEFAULT_FONT_SCALE,
+            main_size: None,
             toggles: Toggles::default(),
             keys: Keymap::default(),
             file: FileSettings::default(),
@@ -341,6 +344,16 @@ impl Store {
                 Some("font") => {
                     if let Some(index) = fields.next().and_then(|s| s.parse::<usize>().ok()) {
                         store.font_scale = index.min(crate::theme::FONT_BANDS.len() - 1);
+                    }
+                }
+                Some("main_size") => {
+                    let w = fields.next().and_then(|s| s.parse::<u32>().ok());
+                    let h = fields.next().and_then(|s| s.parse::<u32>().ok());
+                    if let (Some(w), Some(h)) = (w, h)
+                        && w > 0
+                        && h > 0
+                    {
+                        store.main_size = Some((w, h));
                     }
                 }
                 Some("pref") => {
@@ -488,6 +501,12 @@ impl Store {
             out.push('\n');
         }
         out.push_str(&format!("font\t{}\n", self.font_scale));
+        if let Some((w, h)) = self.main_size
+            && w > 0
+            && h > 0
+        {
+            out.push_str(&format!("main_size\t{w}\t{h}\n"));
+        }
         self.keys.render(&mut out);
         out.push_str(&format!(
             "pref\ttray\t{}\npref\tconfirm_exit\t{}\npref\tminimize_to_tray\t{}\npref\tfullscreen_guard\t{}\n",
@@ -675,6 +694,15 @@ impl Store {
             return;
         }
         self.font_scale = index;
+        self.save();
+    }
+
+    /// 记录主工作台上次调整后的逻辑尺寸并写盘；忽略零尺寸或未变化的值。
+    pub fn set_main_size(&mut self, size: (u32, u32)) {
+        if size.0 == 0 || size.1 == 0 || self.main_size == Some(size) {
+            return;
+        }
+        self.main_size = Some(size);
         self.save();
     }
 
@@ -1012,6 +1040,34 @@ mod tests {
             Store::parse("font\tnope\n").font_scale,
             crate::theme::DEFAULT_FONT_SCALE
         );
+    }
+
+    #[test]
+    fn main_size_parses_round_trips_and_survives_clear_history() {
+        let mut s = Store::empty();
+        assert_eq!(s.main_size, None);
+        assert!(!s.render().contains("main_size\t"));
+
+        // 非法或零尺寸会被忽略。
+        assert_eq!(Store::parse("main_size\t0\t600\n").main_size, None);
+        assert_eq!(Store::parse("main_size\t900\t0\n").main_size, None);
+        assert_eq!(Store::parse("main_size\tabc\t600\n").main_size, None);
+        assert_eq!(Store::parse("main_size\t900\n").main_size, None);
+
+        s.set_main_size((0, 600));
+        assert_eq!(s.main_size, None);
+
+        s.set_main_size((1180, 760));
+        assert_eq!(s.main_size, Some((1180, 760)));
+        let rendered = s.render();
+        assert!(rendered.contains("main_size\t1180\t760\n"));
+        assert_eq!(Store::parse(&rendered).main_size, Some((1180, 760)));
+
+        // 清除使用记录应保留窗口尺寸。
+        s.toggle_favorite("hosts");
+        s.clear_history();
+        assert!(s.favorites.is_empty());
+        assert_eq!(s.main_size, Some((1180, 760)));
     }
 
     #[test]

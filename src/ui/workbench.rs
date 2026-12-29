@@ -7,10 +7,9 @@ use cpui::{
 use super::icons;
 use super::items::{self, Item};
 use super::{
-    Capture, MAIN_TOP, NAV, OPTION_ROW_GAP, State, View, about, apply_option_row_bg, brand_logo,
+    Capture, NAV, OPTION_ROW_GAP, State, View, about, apply_option_row_bg, brand_logo,
     file_kind_at, footer_row, hint, hit_context_menu, hit_file_path, hit_row, item_icon,
-    option_hover_bg, place_window, settings, sidebar_toggle, update_dialog, window_controls,
-    window_shell,
+    option_hover_bg, settings, sidebar_toggle, update_dialog, window_controls, window_shell,
 };
 use crate::platform;
 use crate::plugins::{PLUGINS, PluginKind};
@@ -343,15 +342,21 @@ impl State {
     }
 
     pub(super) fn main_ui(&mut self, ui: &mut Ui<'_>) {
-        // 从隐藏恢复的第一帧：CPUI 会在窗口真正显示之前应用这次移动。
+        // 透明分层可缩放窗口剥离 WS_MAXIMIZEBOX 并拦截 SC_MAXIMIZE，避免触发原生 SW_MAXIMIZE 白屏。
+        if let Some(hwnd) = super::window_hwnd(ui) {
+            platform::guard_layered_resizable_window(hwnd);
+        }
+        self.sync_main_window_size(ui);
+        // 从隐藏恢复的第一帧：CPUI 会在窗口真正显示之前应用这次移动与尺寸夹紧。
         if std::mem::take(&mut self.place_main) && !self.main_maximized {
-            place_window(ui, MAIN_TOP);
+            self.place_main_window(ui);
         }
         if self.capture.is_some() {
             self.capture_ui(ui);
             return;
         }
         if std::mem::take(&mut self.hide_main) {
+            self.flush_main_size();
             self.main_visible = false;
             self.action_panel = false;
             ui.hide_window();

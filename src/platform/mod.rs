@@ -30,6 +30,7 @@ pub use shell::{
 };
 pub use window::{
     WindowInfo, activate_window, begin_alt_space_capture, cursor_pos, end_alt_space_capture,
-    explorer_folder_for_window, foreground_window, kill_process, list_windows, private_mb,
-    take_captured_alt_space, trim_working_set, window_class_name, working_set_mb,
+    explorer_folder_for_window, foreground_window, guard_layered_resizable_window, kill_process,
+    list_windows, private_mb, take_captured_alt_space, trim_working_set, window_class_name,
+    working_set_mb,
 };

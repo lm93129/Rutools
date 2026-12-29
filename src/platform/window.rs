@@ -1,19 +1,23 @@
 //! 窗口枚举与激活、前台窗口探测、光标位置以及进程管理与内存统计。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use super::Hwnd;
 
 const SW_RESTORE: i32 = 9;
+const GWL_STYLE: i32 = -16;
 const GWL_EXSTYLE: i32 = -20;
 const WS_EX_TOOLWINDOW: i32 = 0x0000_0080;
+const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
 const PROCESS_TERMINATE: u32 = 0x0001;
+const WM_STYLECHANGING: u32 = 0x007C;
 const WM_NCDESTROY: u32 = 0x0082;
 const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_SYSCHAR: u32 = 0x0106;
 const WM_SYSCOMMAND: u32 = 0x0112;
+const SC_MAXIMIZE: usize = 0xF030;
 const SC_KEYMENU: usize = 0xF100;
 const VK_SHIFT: i32 = 0x10;
 const VK_CONTROL: i32 = 0x11;
@@ -23,6 +27,13 @@ const VK_LWIN: i32 = 0x5B;
 const VK_RWIN: i32 = 0x5C;
 /// 区分本模块安装的子过程，与 cpui 使用的子类 id 错开。
 const ALT_SPACE_SUBCLASS_ID: usize = 0x7275_746B;
+const LAYERED_MAXIMIZE_GUARD_SUBCLASS_ID: usize = 0x7275_746D;
+
+#[repr(C)]
+struct StyleStruct {
+    style_old: u32,
+    style_new: u32,
+}
 
 type SubclassProc = unsafe extern "system" fn(Hwnd, u32, usize, isize, usize, usize) -> isize;
 
@@ -45,6 +56,7 @@ unsafe extern "system" {
     fn GetClassNameW(hwnd: Hwnd, buf: *mut u16, max: i32) -> i32;
     fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
     fn GetWindowLongW(hwnd: Hwnd, index: i32) -> i32;
+    fn SetWindowLongW(hwnd: Hwnd, index: i32, new_long: i32) -> i32;
     fn GetCurrentThreadId() -> u32;
     fn AttachThreadInput(id_attach: u32, id_attach_to: u32, attach: i32) -> i32;
     fn EnumWindows(callback: extern "system" fn(Hwnd, isize) -> i32, lparam: isize) -> i32;
@@ -306,6 +318,103 @@ struct AltSpaceCapture {
 thread_local! {
     /// 单线程 UI 窗口的 Alt+Space 录制状态；用 thread_local 管理避免裸指针堆分配。
     static ALT_SPACE_CAPTURE: RefCell<AltSpaceCapture> = RefCell::new(AltSpaceCapture::default());
+    /// 已挂载透明可缩放窗口防原生最大化子类的句柄。
+    static LAYERED_GUARD_HWND: Cell<Hwnd> = const { Cell::new(0) };
+}
+
+fn strip_maximize_box_style(style: u32) -> u32 {
+    style & !WS_MAXIMIZEBOX
+}
+
+fn is_sc_maximize(wparam: usize) -> bool {
+    (wparam & 0xFFF0) == SC_MAXIMIZE
+}
+
+unsafe extern "system" fn layered_maximize_guard_subclass(
+    hwnd: Hwnd,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+    _uid: usize,
+    _ref_data: usize,
+) -> isize {
+    if msg == WM_NCDESTROY {
+        // SAFETY: 窗口销毁前卸载本子过程，并清理匹配的句柄记录。
+        unsafe {
+            RemoveWindowSubclass(
+                hwnd,
+                Some(layered_maximize_guard_subclass),
+                LAYERED_MAXIMIZE_GUARD_SUBCLASS_ID,
+            );
+        }
+        LAYERED_GUARD_HWND.with(|cell| {
+            if cell.get() == hwnd {
+                cell.set(0);
+            }
+        });
+        // SAFETY: 将 WM_NCDESTROY 继续沿子类链向下传递。
+        return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+    }
+
+    if msg == WM_STYLECHANGING && wparam == GWL_STYLE as usize && lparam != 0 {
+        // SAFETY: Windows 在 WM_STYLECHANGING 中保证 lparam 指向有效的 STYLESTRUCT。
+        let styles = unsafe { &mut *(lparam as *mut StyleStruct) };
+        styles.style_new = strip_maximize_box_style(styles.style_new);
+        // SAFETY: 继续交给下一层窗口过程处理其余样式变更。
+        return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+    }
+
+    if msg == WM_SYSCOMMAND && is_sc_maximize(wparam) {
+        // 阻止 Aero Snap / Win+Up / 系统菜单触发原生 SW_MAXIMIZE 导致分层窗口白屏。
+        return 0;
+    }
+
+    // SAFETY: 其余消息原样交给下一层窗口过程处理。
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+/// 为透明可缩放的 `WS_EX_LAYERED` 窗口安装防原生最大化守卫：
+/// 保留 `WS_SIZEBOX` 边框缩放能力，同时剥离 `WS_MAXIMIZEBOX` 并拦截 `SC_MAXIMIZE`。
+pub fn guard_layered_resizable_window(hwnd: Hwnd) {
+    if hwnd == 0 {
+        return;
+    }
+    let old_hwnd = LAYERED_GUARD_HWND.with(Cell::get);
+    if old_hwnd == hwnd {
+        return;
+    }
+    if old_hwnd != 0 {
+        // SAFETY: 卸载此前绑定在其他窗口句柄上的本子过程。
+        unsafe {
+            RemoveWindowSubclass(
+                old_hwnd,
+                Some(layered_maximize_guard_subclass),
+                LAYERED_MAXIMIZE_GUARD_SUBCLASS_ID,
+            );
+        }
+        LAYERED_GUARD_HWND.with(|cell| cell.set(0));
+    }
+    // SAFETY: hwnd 是当前 UI 线程的存活窗口，仅移除 WS_MAXIMIZEBOX，保留缩放样式。
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    let stripped = strip_maximize_box_style(style);
+    if stripped != style {
+        // SAFETY: 同上，将移除 WS_MAXIMIZEBOX 后的样式写回当前存活窗口。
+        unsafe {
+            SetWindowLongW(hwnd, GWL_STYLE, stripped as i32);
+        }
+    }
+    // SAFETY: hwnd 是当前 UI 线程正在运行的窗口；ref_data 为 0，不传递裸指针。
+    let ok = unsafe {
+        SetWindowSubclass(
+            hwnd,
+            Some(layered_maximize_guard_subclass),
+            LAYERED_MAXIMIZE_GUARD_SUBCLASS_ID,
+            0,
+        )
+    };
+    if ok != 0 {
+        LAYERED_GUARD_HWND.with(|cell| cell.set(hwnd));
+    }
 }
 
 fn is_alt_only_mods(alt: bool, ctrl: bool, shift: bool, win: bool) -> bool {
@@ -466,5 +575,23 @@ mod tests {
     fn captured_alt_space_starts_empty() {
         end_alt_space_capture();
         assert!(!take_captured_alt_space());
+    }
+
+    #[test]
+    fn strip_maximize_box_preserves_resize_style() {
+        const WS_SIZEBOX: u32 = 0x0004_0000;
+        const WS_MINIMIZEBOX: u32 = 0x0002_0000;
+        let style = WS_SIZEBOX | WS_MAXIMIZEBOX | WS_MINIMIZEBOX;
+        assert_eq!(strip_maximize_box_style(style), WS_SIZEBOX | WS_MINIMIZEBOX);
+        assert_eq!(strip_maximize_box_style(WS_SIZEBOX), WS_SIZEBOX);
+    }
+
+    #[test]
+    fn is_sc_maximize_masks_low_four_bits() {
+        assert!(is_sc_maximize(SC_MAXIMIZE));
+        assert!(is_sc_maximize(SC_MAXIMIZE | 0x0002));
+        assert!(is_sc_maximize(SC_MAXIMIZE | 0x000F));
+        assert!(!is_sc_maximize(SC_KEYMENU));
+        assert!(!is_sc_maximize(0xF020));
     }
 }

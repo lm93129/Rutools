@@ -194,27 +194,52 @@ impl TransformPage {
                 }
             });
 
-            ui.row().w_fill().gap(12).children(|ui| {
-                if text_area(
-                    ui,
-                    t,
-                    self.spec.input_label,
-                    &mut self.input,
-                    self.spec.rows,
-                    self.spec.input_hint,
-                ) {
-                    self.run();
-                }
+            let fill_height = self.spec.rows > 1;
+            let body_row = ui.row().w_fill().gap(12);
+            let body_row = if fill_height {
+                body_row.h_fill()
+            } else {
+                body_row
+            };
+            body_row.children(|ui| {
+                let in_col = ui.column().w_fill().gap(5);
+                let in_col = if fill_height { in_col.h_fill() } else { in_col };
+                in_col.children(|ui| {
+                    ui.text(self.spec.input_label)
+                        .text_size(font_px(10.0))
+                        .text_color(t.muted);
+                    let mut in_input = ui.text_input(&mut self.input).w_fill();
+                    if fill_height {
+                        in_input = in_input.multiline(self.spec.rows).h_fill();
+                    }
+                    if in_input
+                        .placeholder(self.spec.input_hint)
+                        .response()
+                        .changed()
+                    {
+                        self.run();
+                    }
+                });
 
-                ui.column().w_fill().gap(5).children(|ui| {
+                let out_col = ui.column().w_fill().gap(5);
+                let out_col = if fill_height {
+                    out_col.h_fill()
+                } else {
+                    out_col
+                };
+                out_col.children(|ui| {
                     ui.text(self.spec.output_label)
                         .text_size(font_px(10.0))
                         .text_color(t.muted);
-                    ui.text_input(&mut self.output)
+                    let mut out_input = ui
+                        .text_input(&mut self.output)
                         .multiline(self.spec.rows)
                         .read_only()
-                        .w_fill()
-                        .placeholder(self.spec.output_hint);
+                        .w_fill();
+                    if fill_height {
+                        out_input = out_input.h_fill();
+                    }
+                    out_input.placeholder(self.spec.output_hint);
                 });
             });
 
