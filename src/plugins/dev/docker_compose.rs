@@ -24,7 +24,7 @@ pub struct RunSpec {
     pub ignored: Vec<String>,
 }
 
-/// 把一段 shell 风格的文本切成参数：支持单引号、双引号与反斜杠转义。
+/// 把一段 shell 风格的文本切成参数：支持单引号、双引号、反斜杠转义与行尾续行。
 pub fn split_args(input: &str) -> Result<Vec<String>, String> {
     let mut args = Vec::new();
     let mut current = String::new();
@@ -48,6 +48,11 @@ pub fn split_args(input: &str) -> Result<Vec<String>, String> {
                     match chars.next() {
                         Some('"') => break,
                         Some('\\') => match chars.next() {
+                            // 双引号内同样支持反斜杠续行。
+                            Some('\n') => {}
+                            Some('\r') if chars.peek() == Some(&'\n') => {
+                                chars.next();
+                            }
                             Some(c @ ('"' | '\\' | '$' | '`')) => current.push(c),
                             Some(c) => {
                                 current.push('\\');
@@ -60,13 +65,18 @@ pub fn split_args(input: &str) -> Result<Vec<String>, String> {
                     }
                 }
             }
-            '\\' => {
-                has_token = true;
-                match chars.next() {
-                    Some(c) => current.push(c),
-                    None => return Err("反斜杠后面缺少字符".to_string()),
+            '\\' => match chars.next() {
+                // 行尾反斜杠是 shell 续行符，直接丢弃（兼容 CRLF）。
+                Some('\n') => {}
+                Some('\r') if chars.peek() == Some(&'\n') => {
+                    chars.next();
                 }
-            }
+                Some(c) => {
+                    has_token = true;
+                    current.push(c);
+                }
+                None => return Err("反斜杠后面缺少字符".to_string()),
+            },
             c if c.is_whitespace() => {
                 if has_token {
                     args.push(std::mem::take(&mut current));
@@ -87,6 +97,35 @@ pub fn split_args(input: &str) -> Result<Vec<String>, String> {
 
 /// 需要忽略的运行期开关：它们只影响本地终端，不写进 compose。
 const IGNORED_FLAGS: [&str; 6] = ["-d", "--detach", "-i", "-t", "-it", "--interactive"];
+
+/// 把 shell 的当前目录展开（`$(pwd)`、`${PWD}`、`$PWD`）改写为 compose 可识别的相对路径 `.`。
+/// Compose 不会执行命令替换，`$(pwd)` 原样写进 YAML 会触发插值错误。
+pub fn expand_pwd(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find('$') {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        let consumed = if tail.starts_with("$(pwd)") || tail.starts_with("${PWD}") {
+            6
+        } else if tail.starts_with("$PWD")
+            && !tail[4..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            4
+        } else {
+            out.push('$');
+            rest = &tail[1..];
+            continue;
+        };
+        out.push('.');
+        rest = &tail[consumed..];
+    }
+    out.push_str(rest);
+    out
+}
 
 /// 解析 docker run 参数。允许开头带 `docker run` 或 `docker container run`。
 pub fn parse_run(input: &str) -> Result<RunSpec, String> {
@@ -138,11 +177,14 @@ pub fn parse_run(input: &str) -> Result<RunSpec, String> {
         match flag.as_str() {
             "--name" => spec.name = Some(take_value(&mut index)?),
             "-p" | "--publish" => spec.ports.push(take_value(&mut index)?),
-            "-v" | "--volume" => spec.volumes.push(take_value(&mut index)?),
+            "-v" | "--volume" => {
+                let value = take_value(&mut index)?;
+                spec.volumes.push(expand_pwd(&value));
+            }
             "-e" | "--env" => spec.env.push(take_value(&mut index)?),
             "--restart" => spec.restart = Some(take_value(&mut index)?),
             "--network" | "--net" => spec.network = Some(take_value(&mut index)?),
-            "-w" | "--workdir" => spec.workdir = Some(take_value(&mut index)?),
+            "-w" | "--workdir" => spec.workdir = Some(expand_pwd(&take_value(&mut index)?)),
             "-u" | "--user" => spec.user = Some(take_value(&mut index)?),
             "--entrypoint" => spec.entrypoint = Some(take_value(&mut index)?),
             other if IGNORED_FLAGS.contains(&other) => {
@@ -468,5 +510,69 @@ mod tests {
         page.run();
         assert!(page.error.is_empty());
         assert!(page.output.contains("container_name: web"));
+    }
+
+    /// 用户反馈的 komari 示例：带行尾续行与 $(pwd) 卷路径。
+    const KOMARI: &str = r"docker run -d \
+  -p 25774:25774 \
+  -v $(pwd)/data:/app/data \
+  --name komari \
+  --restart unless-stopped \
+  ghcr.io/komari-monitor/komari:latest";
+
+    #[test]
+    fn handles_line_continuations_and_pwd_volume() {
+        let spec = parse_run(KOMARI).unwrap();
+        assert_eq!(spec.image, "ghcr.io/komari-monitor/komari:latest");
+        assert_eq!(spec.name.as_deref(), Some("komari"));
+        assert_eq!(spec.ports, vec!["25774:25774"]);
+        assert_eq!(spec.volumes, vec!["./data:/app/data"]);
+        assert_eq!(spec.restart.as_deref(), Some("unless-stopped"));
+        assert!(spec.command.is_empty());
+        let yaml = to_compose(&spec);
+        assert!(!yaml.contains("$(pwd)"), "{yaml}");
+        let value: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+        let service = &value["services"]["komari"];
+        assert_eq!(
+            service["image"].as_str(),
+            Some("ghcr.io/komari-monitor/komari:latest")
+        );
+        assert_eq!(service["container_name"].as_str(), Some("komari"));
+        assert_eq!(service["restart"].as_str(), Some("unless-stopped"));
+        assert_eq!(service["ports"][0].as_str(), Some("25774:25774"));
+        assert_eq!(service["volumes"][0].as_str(), Some("./data:/app/data"));
+    }
+
+    #[test]
+    fn handles_crlf_line_continuations() {
+        let command = KOMARI.replace("\\\n", "\\\r\n");
+        let spec = parse_run(&command).unwrap();
+        assert_eq!(spec.image, "ghcr.io/komari-monitor/komari:latest");
+        assert_eq!(spec.volumes, vec!["./data:/app/data"]);
+    }
+
+    #[test]
+    fn joins_continued_lines_inside_and_outside_quotes() {
+        let args = split_args(
+            r#"run \
+  -e "A=1 \
+2" -e 'B=3 \
+4' img"#,
+        )
+        .unwrap();
+        assert_eq!(args, vec!["run", "-e", "A=1 2", "-e", "B=3 \\\n4", "img"]);
+    }
+
+    #[test]
+    fn expands_pwd_forms_in_volumes_and_workdir() {
+        assert_eq!(expand_pwd("$(pwd)/data:/app/data"), "./data:/app/data");
+        assert_eq!(expand_pwd("${PWD}/data:/app/data"), "./data:/app/data");
+        assert_eq!(expand_pwd("$PWD/data:/app/data"), "./data:/app/data");
+        assert_eq!(expand_pwd("$(pwd):/app"), ".:/app");
+        assert_eq!(expand_pwd("$PWDX:/data"), "$PWDX:/data");
+        assert_eq!(expand_pwd("/host/data:/app/data"), "/host/data:/app/data");
+        let spec = parse_run("docker run -v $(pwd)/data:/app/data -w ${PWD}/app img").unwrap();
+        assert_eq!(spec.volumes, vec!["./data:/app/data"]);
+        assert_eq!(spec.workdir.as_deref(), Some("./app"));
     }
 }
