@@ -935,10 +935,10 @@ impl State {
         let text = t.text;
         let muted = t.muted;
 
-        // 顶部横向 6 格「固定快捷坞」：一键直达高频工具
-        let dock_indices = featured_dock();
+        // 顶部横向 6 格快捷坞：收藏优先，其余按使用次数动态补位
+        let dock_indices = featured_dock(&self.store);
         ui.row().w_fill().gap(8).children(|ui| {
-            for (slot, plugin_idx) in dock_indices.into_iter().enumerate() {
+            for (slot, &plugin_idx) in dock_indices.iter().enumerate() {
                 self.dock_tile(ui, plugin_idx, slot, t);
             }
         });
@@ -1082,13 +1082,15 @@ impl State {
                     }
                     ui.row().h(6.0);
                 }
-                ui.text("常用推荐")
+                ui.text("为你推荐")
                     .text_size(font_px(10.0))
                     .font_weight(t.title_weight())
                     .text_color(muted)
                     .mx(10)
                     .my(2);
-                for i in recommended() {
+                let mut exclude = dock_indices.clone();
+                exclude.extend(recent.iter().map(|item| item.plugin));
+                for i in recommended(&self.store, &exclude) {
                     let item = items::plugin_item(i);
                     self.item_row(ui, &item, "打开", t);
                 }
@@ -1970,9 +1972,34 @@ impl State {
     }
 }
 
-/// 首页顶部 6 格固定快捷坞：覆盖最高频的 6 个内置插件入口。
-fn featured_dock() -> Vec<usize> {
-    const IDS: [&str; 6] = [
+/// 把候选插件下标加入列表：受上限与排除列表约束，且不重复。
+fn push_unique(out: &mut Vec<usize>, idx: usize, limit: usize, exclude: &[usize]) {
+    if out.len() < limit && !exclude.contains(&idx) && !out.contains(&idx) {
+        out.push(idx);
+    }
+}
+
+/// 按使用次数排序的内置插件下标：次数降序，其次最近使用时间降序，最后按插件顺序稳定排序。
+fn usage_ranked_plugins(store: &store::Store) -> Vec<usize> {
+    let mut entries: Vec<(usize, u32, u64)> = store
+        .usage
+        .iter()
+        .filter_map(|(id, count, ts)| {
+            let item = items::resolve(id)?;
+            (*count > 0).then_some((item.plugin, *count, *ts))
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    entries.into_iter().map(|(idx, _, _)| idx).collect()
+}
+
+/// 首页顶部 6 格快捷坞：收藏优先，其余按使用次数补位；冷启动时回退到默认入口。
+fn featured_dock(store: &store::Store) -> Vec<usize> {
+    const DEFAULT_IDS: [&str; 6] = [
         "hosts",
         "math-evaluator",
         "json-viewer",
@@ -1980,19 +2007,23 @@ fn featured_dock() -> Vec<usize> {
         "color-picker",
         "translate",
     ];
-    let mut out: Vec<usize> = IDS
-        .iter()
-        .filter_map(|id| items::resolve(id).map(|item| item.plugin))
-        .collect();
-    if out.len() < 6 {
-        for idx in 0..PLUGINS.len() {
-            if !out.contains(&idx) {
-                out.push(idx);
-            }
-            if out.len() == 6 {
-                break;
-            }
+    const LIMIT: usize = 6;
+    let mut out = Vec::with_capacity(LIMIT);
+    for id in &store.favorites {
+        if let Some(item) = items::resolve(id) {
+            push_unique(&mut out, item.plugin, LIMIT, &[]);
         }
+    }
+    for idx in usage_ranked_plugins(store) {
+        push_unique(&mut out, idx, LIMIT, &[]);
+    }
+    for id in DEFAULT_IDS {
+        if let Some(item) = items::resolve(id) {
+            push_unique(&mut out, item.plugin, LIMIT, &[]);
+        }
+    }
+    for idx in 0..PLUGINS.len() {
+        push_unique(&mut out, idx, LIMIT, &[]);
     }
     out
 }
@@ -2010,22 +2041,86 @@ fn short_dock_title<'a>(id: &str, fallback: &'a str) -> &'a str {
     }
 }
 
-/// 首页「热门推荐」：挑几个覆盖不同分类的高频工具，尚未实现时回退到前四个。
-fn recommended() -> Vec<usize> {
-    const IDS: [&str; 6] = [
+/// 首页「为你推荐」：冷启动用默认精选；有使用记录后，优先推荐未用过且累计使用较少的分类，
+/// 其次补未用过的工具，仍不足时按使用次数从少到多补位。
+fn recommended(store: &store::Store, exclude: &[usize]) -> Vec<usize> {
+    const DEFAULT_IDS: [&str; 6] = [
         "uuid-generator",
         "json-viewer",
         "crontab-generator",
         "ipv4-subnet-calculator",
         "text-statistics",
-        "color-converter",
+        "color-picker",
     ];
-    let mut out: Vec<usize> = IDS
+    const LIMIT: usize = 6;
+    let has_plugin_usage = store
+        .usage
         .iter()
-        .filter_map(|id| items::resolve(id).map(|item| item.plugin))
-        .collect();
-    if out.is_empty() {
-        out.extend(0..PLUGINS.len().min(4));
+        .any(|(id, count, _)| *count > 0 && items::resolve(id).is_some());
+    let mut out = Vec::with_capacity(LIMIT);
+    if !has_plugin_usage {
+        for id in DEFAULT_IDS {
+            if let Some(item) = items::resolve(id) {
+                push_unique(&mut out, item.plugin, LIMIT, &[]);
+            }
+        }
+        for idx in 0..PLUGINS.len() {
+            push_unique(&mut out, idx, LIMIT, &[]);
+        }
+        return out;
+    }
+
+    let mut categories: Vec<&'static str> = Vec::new();
+    for plugin in PLUGINS.iter() {
+        if !categories.contains(&plugin.category) {
+            categories.push(plugin.category);
+        }
+    }
+    let mut category_usage = vec![0u32; categories.len()];
+    for (id, count, _) in &store.usage {
+        if let Some(item) = items::resolve(id)
+            && let Some(pos) = categories.iter().position(|c| *c == item.category)
+        {
+            category_usage[pos] = category_usage[pos].saturating_add(*count);
+        }
+    }
+    let used = |idx: usize| store.usage_of(PLUGINS[idx].id).0 > 0;
+    let mut category_order: Vec<usize> = (0..categories.len()).collect();
+    category_order.sort_by_key(|&ci| (category_usage[ci], ci));
+    for ci in category_order {
+        if out.len() >= LIMIT {
+            break;
+        }
+        let category = categories[ci];
+        if let Some(idx) = (0..PLUGINS.len()).find(|&idx| {
+            PLUGINS[idx].category == category
+                && !used(idx)
+                && !exclude.contains(&idx)
+                && !out.contains(&idx)
+        }) {
+            out.push(idx);
+        }
+    }
+    for idx in 0..PLUGINS.len() {
+        if out.len() >= LIMIT {
+            break;
+        }
+        if !used(idx) {
+            push_unique(&mut out, idx, LIMIT, exclude);
+        }
+    }
+    if out.len() < LIMIT {
+        let mut rest: Vec<(usize, u32, u64)> = (0..PLUGINS.len())
+            .filter(|idx| !exclude.contains(idx) && !out.contains(idx))
+            .map(|idx| {
+                let (count, ts) = store.usage_of(PLUGINS[idx].id);
+                (idx, count, ts)
+            })
+            .collect();
+        rest.sort_by_key(|&(idx, count, ts)| (count, ts, idx));
+        for (idx, _, _) in rest {
+            push_unique(&mut out, idx, LIMIT, exclude);
+        }
     }
     out
 }
@@ -2038,7 +2133,15 @@ mod tests {
 
     use super::super::MAIN_SIZE;
     use super::workbench_topbar_ui;
+    use super::{featured_dock, recommended};
+    use crate::plugins::PLUGINS;
+    use crate::store::Store;
     use crate::theme::{DEFAULT_THEME, at};
+    use crate::ui::items;
+
+    fn plugin_index(id: &str) -> usize {
+        items::resolve(id).expect("plugin exists").plugin
+    }
 
     struct TopbarHarness {
         search: String,
@@ -2254,5 +2357,127 @@ mod tests {
         let _ = ctx.frame(&mut target, &mut app);
         assert_eq!(app.action, Some(PluginMenuAction::RemoveFromQuickLaunch));
         assert!(!app.menu_open);
+    }
+
+    #[test]
+    fn featured_dock_falls_back_to_defaults_without_usage() {
+        let store = Store::empty();
+        let ids: Vec<&str> = featured_dock(&store)
+            .into_iter()
+            .map(|idx| items::plugin_item(idx).id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "hosts",
+                "math-evaluator",
+                "json-viewer",
+                "qrcode",
+                "color-picker",
+                "translate"
+            ]
+        );
+    }
+
+    #[test]
+    fn featured_dock_prioritizes_favorites_and_most_used() {
+        let mut store = Store::empty();
+        store.toggle_favorite("qrcode");
+        store.toggle_favorite("not-a-plugin");
+        for _ in 0..3 {
+            store.bump_usage("translate", 10);
+        }
+        for _ in 0..5 {
+            store.bump_usage("json-viewer", 20);
+        }
+        store.bump_usage("not-a-plugin", 30);
+        store.bump_usage("hosts", 30);
+
+        let dock = featured_dock(&store);
+        assert_eq!(dock.len(), 6);
+        assert_eq!(dock[0], plugin_index("qrcode"), "收藏应排在快捷坞最前");
+        assert_eq!(dock[1], plugin_index("json-viewer"));
+        assert_eq!(dock[2], plugin_index("translate"));
+        assert_eq!(dock[3], plugin_index("hosts"));
+        assert_eq!(dock[4], plugin_index("math-evaluator"));
+        assert_eq!(dock[5], plugin_index("color-picker"));
+        let mut unique = dock;
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), 6);
+    }
+
+    #[test]
+    fn recommended_uses_curated_defaults_without_usage() {
+        let store = Store::empty();
+        let ids: Vec<&str> = recommended(&store, &[])
+            .into_iter()
+            .map(|idx| items::plugin_item(idx).id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "uuid-generator",
+                "json-viewer",
+                "crontab-generator",
+                "ipv4-subnet-calculator",
+                "text-statistics",
+                "color-picker"
+            ]
+        );
+    }
+
+    #[test]
+    fn recommended_prefers_unused_and_diverse_categories() {
+        let mut store = Store::empty();
+        for _ in 0..4 {
+            store.bump_usage("hosts", 100);
+            store.bump_usage("json-viewer", 100);
+            store.bump_usage("translate", 100);
+        }
+        let dock = featured_dock(&store);
+        let blocked = plugin_index("token-generator");
+        let mut exclude = dock.clone();
+        exclude.push(blocked);
+
+        let rec = recommended(&store, &exclude);
+        assert_eq!(rec.len(), 6);
+        let mut unique = rec.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), 6);
+        for &idx in &rec {
+            assert!(!exclude.contains(&idx), "推荐不应与快捷坞或排除项重复");
+            assert_eq!(
+                store.usage_of(items::plugin_item(idx).id).0,
+                0,
+                "应优先推荐未使用过的插件"
+            );
+        }
+        let mut categories: Vec<&str> = rec
+            .iter()
+            .map(|&idx| items::plugin_item(idx).category)
+            .collect();
+        categories.sort_unstable();
+        categories.dedup();
+        assert_eq!(categories.len(), 6, "6 个推荐应覆盖 6 个不同分类");
+    }
+
+    #[test]
+    fn recommended_falls_back_to_least_used_when_every_plugin_was_used() {
+        let mut store = Store::empty();
+        for (i, plugin) in PLUGINS.iter().enumerate() {
+            for _ in 0..=i as u32 {
+                store.bump_usage(plugin.id, 100 + i as u64);
+            }
+        }
+        let rec = recommended(&store, &[]);
+        assert_eq!(rec.len(), 6);
+        let counts: Vec<u32> = rec
+            .iter()
+            .map(|&idx| store.usage_of(items::plugin_item(idx).id).0)
+            .collect();
+        assert_eq!(counts[0], 1);
+        assert!(counts.windows(2).all(|pair| pair[0] <= pair[1]));
     }
 }
