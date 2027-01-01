@@ -654,12 +654,12 @@ fn privacy_page(ui: &mut Ui<'_>, state: &mut State, t: &Tokens) {
                     .text_color(t.primary);
             });
         ui.column().w_fill().gap(2).children(|ui| {
-            ui.text("全部本地运行")
+            ui.text("本地优先，按需联网")
                 .text_size(font_px(12.0))
                 .font_weight(t.title_weight())
                 .letter_spacing(t.title_tracking())
                 .text_color(t.text);
-            ui.text("不需要账号，不上传搜索词、输入内容或取色结果。除可选的 Hosts 写入与开机启动项外，不修改系统设置。")
+            ui.text("不需要账号；剪贴板、取色结果等只保存在本机，不上传。翻译插件会把输入文本发送给所选翻译源，自动更新仅访问 GitHub Releases；除可选的 Hosts 写入与开机启动项外，不修改系统设置。")
                 .text_size(font_px(9.0))
                 .text_color(t.muted);
         });
@@ -703,7 +703,7 @@ fn privacy_page(ui: &mut Ui<'_>, state: &mut State, t: &Tokens) {
                     ui,
                     t,
                     "剪贴板",
-                    "只在本机记录文本、文件与图片（最多 300 条），不上传；密码管理器标记的内容不会记录。",
+                    "只在本机记录文本、文件与图片（最多 300 条），不上传。",
                 );
                 ui.badge("本地").success();
             });
@@ -927,7 +927,7 @@ fn storage_page(ui: &mut Ui<'_>, state: &mut State, t: &Tokens) {
 
     translate_settings(ui, state, t);
 
-    section_header(ui, t, "应用", "本机构建，不自动联网检查更新。");
+    section_header(ui, t, "应用", "本机构建。");
     t.card(ui.column().w_fill().px(14).py(2), t.radius)
         .children(|ui| {
             setting_row(ui, t).children(|ui| {
