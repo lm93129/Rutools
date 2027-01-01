@@ -1,7 +1,7 @@
 //! 压缩包预览：把压缩包内容展示成树形列表，显示类型、大小与修改时间。
 //!
-//! zip / rar / 7z 统一经纯 Rust 的 `rarchive` 读取（MIT，无需 UnRAR / C 库）；
-//! tar 及其 gz / xz / bz2 / zst 压缩流经 `tar` 与对应解码器读取，不在此处解压条目。
+//! zip 经纯 Rust 的 `zip` 读取，7z 经纯 Rust 的 `sevenz-rust2` 读取（不使用 C 压缩库）；
+//! tar 及其 gz / xz / bz2 压缩流经 `tar` 与对应解码器读取，不在此处解压条目。
 
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -21,39 +21,32 @@ const MAX_DEPTH: usize = 64;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Zip,
-    Rar,
     SevenZ,
     Tar,
     TarGz,
-    TarZst,
     TarXz,
     TarBz2,
     Gz,
     Xz,
     Bz2,
-    Zst,
 }
 
 fn kind_of(name: &str) -> Option<Kind> {
     let lower = name.to_ascii_lowercase();
     for (suffix, kind) in [
         (".tar.gz", Kind::TarGz),
-        (".tar.zst", Kind::TarZst),
         (".tar.xz", Kind::TarXz),
         (".tar.bz2", Kind::TarBz2),
         (".tgz", Kind::TarGz),
-        (".tzst", Kind::TarZst),
         (".txz", Kind::TarXz),
         (".tbz2", Kind::TarBz2),
         (".tbz", Kind::TarBz2),
         (".tar", Kind::Tar),
         (".zip", Kind::Zip),
-        (".rar", Kind::Rar),
         (".7z", Kind::SevenZ),
         (".gz", Kind::Gz),
         (".xz", Kind::Xz),
         (".bz2", Kind::Bz2),
-        (".zst", Kind::Zst),
     ] {
         if lower.ends_with(suffix) {
             return Some(kind);
@@ -69,17 +62,14 @@ pub(super) fn is_archive(name: &str) -> bool {
 fn label_of(kind: Kind) -> &'static str {
     match kind {
         Kind::Zip => "ZIP",
-        Kind::Rar => "RAR",
         Kind::SevenZ => "7Z",
         Kind::Tar => "TAR",
         Kind::TarGz => "TAR.GZ",
-        Kind::TarZst => "TAR.ZST",
         Kind::TarXz => "TAR.XZ",
         Kind::TarBz2 => "TAR.BZ2",
         Kind::Gz => "GZ",
         Kind::Xz => "XZ",
         Kind::Bz2 => "BZ2",
-        Kind::Zst => "ZST",
     }
 }
 
@@ -105,60 +95,114 @@ fn system_time_text(time: SystemTime) -> String {
     dt.format("%Y-%m-%d %H:%M").to_string()
 }
 
-fn dos_time_text(dos: u32) -> String {
-    let date = dos >> 16;
-    let time = dos & 0xFFFF;
-    let year = 1980 + ((date >> 9) & 0x7F);
-    let month = (date >> 5) & 0x0F;
-    let day = date & 0x1F;
-    let hour = (time >> 11) & 0x1F;
-    let minute = (time >> 5) & 0x3F;
-    let second = (time & 0x1F) * 2;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+fn nt_time_text(entry: &sevenz_rust2::ArchiveEntry) -> String {
+    const EPOCH_DIFF: u64 = 116_444_736_000_000_000;
+    let filetime: u64 = entry.last_modified_date.into();
+    if filetime < EPOCH_DIFF {
         return String::new();
     }
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+    let seconds = (filetime - EPOCH_DIFF) / 10_000_000;
+    UNIX_EPOCH
+        .checked_add(Duration::from_secs(seconds))
+        .map(system_time_text)
+        .unwrap_or_default()
 }
 
-fn rarchive_error(error: rarchive::Error) -> String {
+fn zip_error(error: zip::result::ZipError) -> String {
     match error {
-        rarchive::Error::NeedPassword => {
+        zip::result::ZipError::UnsupportedArchive(message)
+            if message == zip::result::ZipError::PASSWORD_REQUIRED =>
+        {
             "压缩包已加密，需要密码才能查看目录；请按 Enter 用系统应用打开。".to_string()
         }
-        rarchive::Error::BadPassword => "压缩包密码不正确。".to_string(),
-        rarchive::Error::OldFormat => "暂不支持 RAR 1.3 / 1.4 压缩包。".to_string(),
-        rarchive::Error::NotArchive => "无法识别该压缩包格式（文件可能损坏）。".to_string(),
-        rarchive::Error::Corrupt(what) => format!("压缩包已损坏：{what}"),
-        rarchive::Error::Unsupported(what) => format!("暂不支持该压缩包：{what}"),
-        rarchive::Error::Io(error) => format!("无法读取压缩包：{error}"),
-        rarchive::Error::BadChecksum(name) => format!("压缩包校验失败：{name}"),
+        zip::result::ZipError::UnsupportedArchive(message) => {
+            format!("暂不支持该 ZIP 压缩包：{message}")
+        }
+        zip::result::ZipError::InvalidArchive(message) => {
+            format!("ZIP 压缩包已损坏：{message}")
+        }
+        zip::result::ZipError::CompressionMethodNotSupported(_) => {
+            "压缩包使用了暂不支持的压缩方式。".to_string()
+        }
+        other => format!("无法读取压缩包：{other}"),
     }
 }
 
-fn load_rarchive(path: &Path) -> Result<(Vec<EntryInfo>, bool, Vec<String>), String> {
-    let archive = rarchive::Archive::open(path).map_err(rarchive_error)?;
-    let entries = archive.entries();
-    let mut infos = Vec::new();
-    for entry in entries.iter().take(MAX_ENTRIES) {
+fn sevenz_error(error: sevenz_rust2::Error) -> String {
+    match error {
+        sevenz_rust2::Error::PasswordRequired => {
+            "压缩包已加密，需要密码才能查看目录；请按 Enter 用系统应用打开。".to_string()
+        }
+        sevenz_rust2::Error::UnsupportedCompressionMethod(method) => {
+            format!("暂不支持该 7Z 压缩包的压缩方式：{method}")
+        }
+        other => format!("无法读取 7Z 压缩包：{other}"),
+    }
+}
+
+fn load_zip(path: &Path) -> Result<(Vec<EntryInfo>, bool, Vec<String>), String> {
+    let file = std::fs::File::open(path).map_err(|error| format!("无法打开压缩包：{error}"))?;
+    let archive = zip::ZipArchive::new(file).map_err(zip_error)?;
+    let total = archive.len();
+    let mut infos = Vec::with_capacity(total.min(MAX_ENTRIES));
+    let mut any_encrypted = false;
+    for index in 0..total.min(MAX_ENTRIES) {
+        let entry = archive.by_index_data(index).map_err(zip_error)?;
+        let name = match entry.name() {
+            Ok(name) => name.into_owned(),
+            Err(_) => String::from_utf8_lossy(entry.name_raw()).into_owned(),
+        };
+        if entry.encrypted() {
+            any_encrypted = true;
+        }
         let modified = entry
-            .mtime
-            .map(system_time_text)
-            .or_else(|| entry.dos_time.map(dos_time_text))
+            .last_modified()
+            .map(|time| time.to_string())
             .unwrap_or_default();
         infos.push(EntryInfo {
-            name: entry.name.clone(),
-            is_dir: entry.is_dir,
-            size: entry.size,
-            packed: entry.packed_size,
+            name,
+            is_dir: entry.is_dir(),
+            size: entry.size(),
+            packed: entry.compressed_size(),
             modified,
         });
     }
     let mut notes = Vec::new();
-    if archive.needs_password() {
+    if any_encrypted {
         notes.push("压缩包含加密条目，目录仍可查看。".to_string());
     }
-    let truncated = entries.len() > MAX_ENTRIES;
-    Ok((infos, truncated, notes))
+    Ok((infos, total > MAX_ENTRIES, notes))
+}
+
+fn load_7z(path: &Path) -> Result<(Vec<EntryInfo>, bool, Vec<String>), String> {
+    let reader = sevenz_rust2::ArchiveReader::open(path, sevenz_rust2::Password::empty())
+        .map_err(sevenz_error)?;
+    let archive = reader.archive();
+    let total = archive.files.len();
+    let mut infos = Vec::with_capacity(total.min(MAX_ENTRIES));
+    let mut any_encrypted = false;
+    for (index, entry) in archive.files.iter().enumerate().take(MAX_ENTRIES) {
+        if archive.is_file_encrypted(index) {
+            any_encrypted = true;
+        }
+        let modified = if entry.has_last_modified_date {
+            nt_time_text(entry)
+        } else {
+            String::new()
+        };
+        infos.push(EntryInfo {
+            name: entry.name.clone(),
+            is_dir: entry.is_directory,
+            size: entry.size,
+            packed: entry.compressed_size,
+            modified,
+        });
+    }
+    let mut notes = Vec::new();
+    if any_encrypted {
+        notes.push("压缩包含加密条目，目录仍可查看。".to_string());
+    }
+    Ok((infos, total > MAX_ENTRIES, notes))
 }
 
 fn load_tar(path: &Path, kind: Kind) -> Result<(Vec<EntryInfo>, bool), String> {
@@ -168,11 +212,6 @@ fn load_tar(path: &Path, kind: Kind) -> Result<(Vec<EntryInfo>, bool), String> {
         Kind::TarGz => Box::new(flate2::read::GzDecoder::new(file)),
         Kind::TarXz => Box::new(lzma_rust2::XzReader::new(file, true)),
         Kind::TarBz2 => Box::new(bzip2::read::BzDecoder::new(file)),
-        Kind::TarZst => {
-            let decoder = zstd::stream::read::Decoder::new(file)
-                .map_err(|error| format!("无法解压 ZST 压缩包：{error}"))?;
-            Box::new(decoder)
-        }
         _ => return Err("不是 tar 压缩包。".to_string()),
     };
     let mut archive = tar::Archive::new(reader);
@@ -358,7 +397,6 @@ fn load_single_stream(path: &Path, name: &str, kind: Kind, size_bytes: u64) -> P
         Kind::Gz => ".gz",
         Kind::Xz => ".xz",
         Kind::Bz2 => ".bz2",
-        Kind::Zst => ".zst",
         _ => "",
     };
     let inner = if !suffix.is_empty() && name.to_ascii_lowercase().ends_with(suffix) {
@@ -413,23 +451,23 @@ pub(super) fn load(path: &Path, name: &str, size_bytes: u64) -> PreviewBody {
         return PreviewBody::Message("不是支持的压缩包格式。".to_string());
     };
     match kind {
-        Kind::Zip | Kind::Rar | Kind::SevenZ => match load_rarchive(path) {
+        Kind::Zip => match load_zip(path) {
             Ok((infos, truncated, notes)) => {
                 build_preview(label_of(kind), &infos, truncated, notes)
             }
             Err(message) => PreviewBody::Message(message),
         },
-        Kind::Tar | Kind::TarGz | Kind::TarZst | Kind::TarXz | Kind::TarBz2 => {
-            match load_tar(path, kind) {
-                Ok((infos, truncated)) => {
-                    build_preview(label_of(kind), &infos, truncated, Vec::new())
-                }
-                Err(message) => PreviewBody::Message(message),
+        Kind::SevenZ => match load_7z(path) {
+            Ok((infos, truncated, notes)) => {
+                build_preview(label_of(kind), &infos, truncated, notes)
             }
-        }
-        Kind::Gz | Kind::Xz | Kind::Bz2 | Kind::Zst => {
-            load_single_stream(path, name, kind, size_bytes)
-        }
+            Err(message) => PreviewBody::Message(message),
+        },
+        Kind::Tar | Kind::TarGz | Kind::TarXz | Kind::TarBz2 => match load_tar(path, kind) {
+            Ok((infos, truncated)) => build_preview(label_of(kind), &infos, truncated, Vec::new()),
+            Err(message) => PreviewBody::Message(message),
+        },
+        Kind::Gz | Kind::Xz | Kind::Bz2 => load_single_stream(path, name, kind, size_bytes),
     }
 }
 
@@ -493,9 +531,10 @@ mod tests {
         assert!(is_archive("a.ZIP"));
         assert!(is_archive("a.tar.gz"));
         assert!(is_archive("a.tgz"));
-        assert!(is_archive("a.rar"));
         assert!(is_archive("a.7z"));
-        assert!(is_archive("a.tar.zst"));
+        assert!(!is_archive("a.rar"));
+        assert!(!is_archive("a.tar.zst"));
+        assert!(!is_archive("a.zst"));
         assert!(!is_archive("a.txt"));
         assert!(!is_archive("a.gz.txt"));
     }
@@ -569,12 +608,52 @@ mod tests {
 
     #[test]
     fn invalid_archive_shows_message() {
-        let dir = std::env::temp_dir().join(format!("rt-preview-rar-bad-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rt-preview-7z-bad-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("broken.rar");
+        let path = dir.join("broken.7z");
         std::fs::write(&path, b"not an archive").unwrap();
         assert!(matches!(load_state(&path).body, PreviewBody::Message(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sevenz_preview_builds_tree_and_summary() {
+        let dir = std::env::temp_dir().join(format!("rt-preview-7z-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.7z");
+        let mut writer = sevenz_rust2::ArchiveWriter::create(&path).unwrap();
+        writer
+            .push_archive_entry(
+                sevenz_rust2::ArchiveEntry::new_file("docs/readme.txt"),
+                Some(&b"hello"[..]),
+            )
+            .unwrap();
+        writer
+            .push_archive_entry(
+                sevenz_rust2::ArchiveEntry::new_file("root.txt"),
+                Some(&b"root"[..]),
+            )
+            .unwrap();
+        writer.finish().unwrap();
+        match load_state(&path).body {
+            PreviewBody::Archive { summary, rows, .. } => {
+                assert!(summary.contains("7Z 压缩包"));
+                assert!(summary.contains("1 个文件夹"));
+                assert!(summary.contains("2 个文件"));
+                assert!(rows.iter().any(|row| row.name == "docs" && row.is_dir));
+                assert!(
+                    rows.iter()
+                        .any(|row| row.name == "readme.txt" && row.depth == 1)
+                );
+                assert!(
+                    rows.iter()
+                        .any(|row| row.name == "root.txt" && row.depth == 0)
+                );
+            }
+            _ => panic!("应为压缩包预览"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

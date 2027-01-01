@@ -1,11 +1,10 @@
 //! OpenDocument（ODT / ODS / ODP）预览：从压缩包读取 content.xml，提取文字、标题与表格。
 
-use std::io;
+use std::io::Read;
 use std::path::Path;
 
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
-use rarchive::{Archive, Entry, Sink};
 
 use super::markdown::{MdBlock, MdSpan, MdStyle};
 use super::state::PreviewBody;
@@ -416,69 +415,56 @@ fn parse_content_xml(
     Ok((builder.blocks, builder.truncated))
 }
 
-#[derive(Default)]
-struct ContentSink {
-    data: Vec<u8>,
-    found: bool,
-    too_big: bool,
-}
-
-impl Sink for ContentSink {
-    fn begin(&mut self, entry: &Entry) -> io::Result<bool> {
-        if !entry.is_dir && entry.name == "content.xml" {
-            self.found = true;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    }
-
-    fn data(&mut self, bytes: &[u8]) -> io::Result<()> {
-        if self.data.len().saturating_add(bytes.len()) > CONTENT_LIMIT {
-            self.too_big = true;
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "content too large",
-            ));
-        }
-        self.data.extend_from_slice(bytes);
-        Ok(())
-    }
-
-    fn end(&mut self, _: &Entry) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-fn archive_error(error: rarchive::Error) -> String {
+fn zip_error(error: zip::result::ZipError) -> String {
     match error {
-        rarchive::Error::NeedPassword | rarchive::Error::BadPassword => {
+        zip::result::ZipError::UnsupportedArchive(message)
+            if message == zip::result::ZipError::PASSWORD_REQUIRED =>
+        {
             "文档已加密，暂不支持预览；请按 Enter 用办公软件打开。".to_string()
         }
-        rarchive::Error::NotArchive | rarchive::Error::Corrupt(_) => {
+        zip::result::ZipError::FileNotFound => "文档缺少 content.xml，无法预览。".to_string(),
+        zip::result::ZipError::InvalidArchive(_) | zip::result::ZipError::Io(_) => {
             "无法解析该 OpenDocument 文档（文件可能损坏或不是有效的 ODF）。".to_string()
+        }
+        zip::result::ZipError::CompressionMethodNotSupported(_) => {
+            "文档使用了暂不支持的压缩方式。".to_string()
         }
         other => format!("无法读取文档：{other}"),
     }
 }
 
 pub(super) fn load(path: &Path, _size_bytes: u64) -> PreviewBody {
-    let archive = match Archive::open(path) {
-        Ok(archive) => archive,
-        Err(error) => return PreviewBody::Message(archive_error(error)),
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) => return PreviewBody::Message(format!("无法打开文档：{error}")),
     };
-    let mut sink = ContentSink::default();
-    let result = archive.extract(&mut sink);
-    if sink.too_big {
+    let mut archive = match zip::ZipArchive::new(file) {
+        Ok(archive) => archive,
+        Err(error) => return PreviewBody::Message(zip_error(error)),
+    };
+    let entry = match archive.by_name("content.xml") {
+        Ok(entry) => entry,
+        Err(error) => return PreviewBody::Message(zip_error(error)),
+    };
+    if entry.encrypted() {
+        return PreviewBody::Message(
+            "文档已加密，暂不支持预览；请按 Enter 用办公软件打开。".to_string(),
+        );
+    }
+    if entry.size() > CONTENT_LIMIT as u64 {
         return PreviewBody::Message("文档内容过大，无法预览。".to_string());
     }
-    if let Err(error) = result {
-        return PreviewBody::Message(archive_error(error));
+    let mut data = Vec::new();
+    if let Err(error) = entry.take(CONTENT_LIMIT as u64 + 1).read_to_end(&mut data) {
+        return PreviewBody::Message(format!("无法读取文档：{error}"));
     }
-    if !sink.found {
-        return PreviewBody::Message("文档缺少 content.xml，无法预览。".to_string());
+    if data.len() > CONTENT_LIMIT {
+        return PreviewBody::Message("文档内容过大，无法预览。".to_string());
     }
-    let xml = String::from_utf8_lossy(&sink.data);
+    if data.is_empty() {
+        return PreviewBody::Message("文档缺少可读的 content.xml，无法预览。".to_string());
+    }
+    let xml = String::from_utf8_lossy(&data);
     let filename = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())

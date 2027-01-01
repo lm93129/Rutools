@@ -23,7 +23,7 @@ encoding_rs = "0.8"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 hmac = "0.12"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "ico", "webp", "tiff", "tga", "qoi", "pnm", "dds", "hdr", "exr"] }
-lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "xz"] }
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz"] }
 mail-parser = { version = "1.1", default-features = false, features = ["full_encoding"] }
 md-5 = "0.10"
 nokhwa = { version = "0.10", default-features = false, features = ["input-native"] }
@@ -33,7 +33,6 @@ pulldown-cmark = "0.12"
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 quick-xml = "0.37"
 rand = "0.8"
-rarchive = "0.1"
 rc4 = "0.1"
 regex = "1"
 ripemd = "0.1"
@@ -42,6 +41,7 @@ semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
+sevenz-rust2 = { version = "0.30", default-features = false }
 sha1 = "0.10"
 sha2 = "0.10"
 sha3 = "0.10"
@@ -55,6 +55,7 @@ unicode-normalization = "0.1"
 ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default", "gzip"] }
 url = "2"
 uuid = { version = "1", features = ["v1", "v3", "v4", "v5"] }
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
 windows = { version = "0.62", features = [
     "Data_Pdf",
     "Foundation",
@@ -63,7 +64,10 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",
     "Win32_System_WinRT",
 ] }
-zstd = { version = "0.14", default-features = false }
+
+[dev-dependencies]
+# 仅测试用：生成最小 7z 夹具验证目录树预览，不进入 release 构建
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["compress"] }
 
 [profile.release]
 opt-level = 3
