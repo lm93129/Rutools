@@ -141,41 +141,42 @@ fn palette_quick_launch_ui(
                             .rounded(tokens.radius_md)
                             .hover(|s| s.bg(option_hover_bg(tokens)))
                             .children_with_response(|ui| {
-                                let (tile_bg, tile_fg) = if let Some(pid) = entry.plugin_id()
-                                    && let Some(item) = items::resolve(pid)
-                                {
-                                    icons::category_tint(item.category, tokens)
-                                } else {
-                                    (tokens.icon_plugin_bg, tokens.icon_plugin_fg)
-                                };
                                 let tile_border = tokens.dark.then_some(tokens.glass_border);
-                                let icon_box = ui
-                                    .row()
-                                    .size(34, 34)
-                                    .rounded(tokens.radius_sm)
-                                    .bg(tile_bg)
-                                    .justify_center()
-                                    .items_center();
-                                let icon_box = match tile_border {
-                                    Some(c) => icon_box.border(1.0, c),
-                                    None => icon_box,
-                                };
-                                icon_box.children(|ui| {
-                                    if let Some(bmp) = icon {
-                                        ui.image(bmp).size(26, 26);
-                                    } else if let Some(pid) = entry.plugin_id()
-                                        && let Some(item) = items::resolve(pid)
-                                    {
-                                        ui.icon(icons::plugin_icon(item.id, item.category))
-                                            .size(16)
-                                            .text_color(tile_fg);
-                                    } else {
-                                        ui.text(placeholder.as_str())
-                                            .text_size(font_px(13.0))
-                                            .font_weight(tokens.title_weight())
-                                            .text_color(tile_fg);
-                                    }
-                                });
+                                let plugin_item = entry.plugin_id().and_then(items::resolve);
+                                if let Some(item) = plugin_item {
+                                    icons::plugin_box(
+                                        ui,
+                                        item.id,
+                                        item.category,
+                                        36.0,
+                                        20.0,
+                                        tokens.radius_sm,
+                                        tile_border,
+                                        tokens,
+                                    );
+                                } else {
+                                    let icon_box = ui
+                                        .row()
+                                        .size(34, 34)
+                                        .rounded(tokens.radius_sm)
+                                        .bg(tokens.icon_plugin_bg)
+                                        .justify_center()
+                                        .items_center();
+                                    let icon_box = match tile_border {
+                                        Some(c) => icon_box.border(1.0, c),
+                                        None => icon_box,
+                                    };
+                                    icon_box.children(|ui| {
+                                        if let Some(bmp) = icon {
+                                            ui.image(bmp).size(26, 26);
+                                        } else {
+                                            ui.text(placeholder.as_str())
+                                                .text_size(font_px(13.0))
+                                                .font_weight(tokens.title_weight())
+                                                .text_color(tokens.icon_plugin_fg);
+                                        }
+                                    });
+                                }
                                 ui.text(entry.name.as_str())
                                     .text_size(font_px(10.0))
                                     .text_color(tokens.text)

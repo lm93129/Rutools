@@ -1097,7 +1097,7 @@ impl State {
     }
 
     /// 快捷坞单格瓷砖：居中圆角矢量图标盒 + 单行短标题，支持点击与右键菜单。
-    fn dock_tile(&mut self, ui: &mut Ui<'_>, plugin_idx: usize, slot: usize, t: &Tokens) {
+    fn dock_tile(&mut self, ui: &mut Ui<'_>, plugin_idx: usize, _slot: usize, t: &Tokens) {
         let item = items::plugin_item(plugin_idx);
         let tile_bg = if t.dark {
             Color::hex(0xFFFFFF).alpha(0.06)
@@ -1129,23 +1129,19 @@ impl State {
             let (ico_bg, ico_fg) = if t.dark {
                 icons::category_tint(item.category, t)
             } else {
-                let fg = if matches!(slot, 0 | 2) {
-                    t.accent
-                } else {
-                    t.text
-                };
-                (t.card, fg)
+                (t.card, t.icon_plugin_fg)
             };
             let border = t.dark.then_some(t.glass_border);
             icons::icon_box(
                 ui,
-                icons::plugin_icon(item.id, item.category),
-                34.0,
-                16.0,
-                10.0,
+                icons::IconArt::Plugin(item.id),
+                36.0,
+                20.0,
+                11.0,
                 ico_bg,
                 ico_fg,
                 border,
+                icons::accent_for(t),
             );
             ui.text(short_dock_title(item.id, item.title))
                 .text_size(font_px(11.0))
@@ -1221,7 +1217,7 @@ impl State {
             .rounded(10.0)
             .hover(|s| s.bg(option_hover_bg(t)))
             .children_with_response(|ui| -> Response {
-                item_icon(ui, item, 28.0, 14.0, t);
+                item_icon(ui, item, 28.0, 16.0, t);
                 ui.column().w_fill().gap(1).children(|ui| {
                     ui.text(item.title)
                         .text_size(font_px(12.0))
@@ -1825,6 +1821,7 @@ impl State {
                 self.set_view(View::Home);
                 ui.request_repaint();
             }
+            item_icon(ui, &items::plugin_item(index), 32.0, 18.0, t);
             ui.column().gap(1).children(|ui| {
                 ui.text(plugin.title)
                     .text_size(font_px(14.0))

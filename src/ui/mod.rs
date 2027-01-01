@@ -7,6 +7,7 @@ pub mod items;
 mod markdown_preview;
 mod palette;
 mod pdf_preview;
+mod plugin_icons;
 pub mod preview;
 mod quick_launch;
 pub mod settings;
@@ -616,7 +617,17 @@ fn hit_row(
         } else {
             let (bg, fg) = icons::hit_tint(hit, t);
             let border = t.dark.then_some(t.glass_border);
-            icons::icon_box(ui, icons::hit_icon(hit), 28.0, 14.0, 8.0, bg, fg, border);
+            icons::icon_box(
+                ui,
+                icons::hit_art(hit),
+                28.0,
+                16.0,
+                8.0,
+                bg,
+                fg,
+                border,
+                icons::accent_for(t),
+            );
         }
         ui.column().w_fill().gap(1).children(|ui| {
             ui.text(hit.title.as_str())
@@ -1884,17 +1895,16 @@ pub(crate) fn brand_logo(ui: &mut Ui<'_>, size: f32) {
 }
 
 fn item_icon(ui: &mut Ui<'_>, item: &Item, sz: f32, icon_sz: f32, t: &Tokens) {
-    let (bg, fg) = icons::category_tint(item.category, t);
     let border = t.dark.then_some(t.glass_border);
-    icons::icon_box(
+    icons::plugin_box(
         ui,
-        icons::plugin_icon(item.id, item.category),
+        item.id,
+        item.category,
         sz,
         icon_sz,
         t.radius_sm,
-        bg,
-        fg,
         border,
+        t,
     );
 }
 

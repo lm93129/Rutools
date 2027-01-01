@@ -5,11 +5,30 @@
 
 use std::path::Path;
 
-use cpui::{Color, IconName, Ui};
+use cpui::{Color, IconName, Sizing, Ui};
 
+use super::plugin_icons;
 use crate::plugins::{PLUGINS, category};
 use crate::search::launcher::{Group, Hit, Target};
+use crate::search::tools::TOOLS;
 use crate::theme::Tokens;
+
+/// 图标盒内绘制的矢量内容：内建单图标、插件专属组合图标或系统工具图标。
+#[derive(Clone, Copy, Debug)]
+pub(super) enum IconArt {
+    Named(IconName),
+    Plugin(&'static str),
+    Tool(&'static str),
+}
+
+/// 图标内部点睛色：亮色用信号青，深色用低饱和暖琥珀金，与四类冰彩前景都能拉开层次。
+pub(super) fn accent_for(t: &Tokens) -> Color {
+    if t.dark {
+        Color::hex(0xF2C572)
+    } else {
+        t.accent
+    }
+}
 
 /// 插件分类对应的线框矢量图标。
 pub(super) const fn category_icon(cat: &str) -> IconName {
@@ -22,7 +41,7 @@ pub(super) const fn category_icon(cat: &str) -> IconName {
         b if bytes_eq(b, category::NETWORK.as_bytes()) => IconName::Server,
         b if bytes_eq(b, category::MATH.as_bytes()) => IconName::Sigma,
         b if bytes_eq(b, category::MEASUREMENT.as_bytes()) => IconName::Timer,
-        b if bytes_eq(b, category::TEXT.as_bytes()) => IconName::Type,
+        b if bytes_eq(b, category::TEXT.as_bytes()) => IconName::Text,
         b if bytes_eq(b, category::DATA.as_bytes()) => IconName::ShieldCheck,
         _ => IconName::Modules,
     }
@@ -40,29 +59,6 @@ const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
         i += 1;
     }
     true
-}
-
-/// 单个插件的矢量图标：高频插件使用专属语义图标，其余回退到所属分类图标。
-pub(super) fn plugin_icon(id: &str, cat: &str) -> IconName {
-    match id {
-        "hosts" => IconName::Server,
-        "calculator" | "math-evaluator" => IconName::Sigma,
-        "qrcode" | "wifi-qr" => IconName::Modules,
-        "color-picker" | "color-converter" => IconName::Pipette,
-        "json-viewer" | "json-minify" | "json-to-csv" | "json-diff" | "json-to-yaml"
-        | "json-to-toml" | "json-to-xml" => IconName::Braces,
-        "uuid-generator" | "ulid-generator" | "token-generator" | "rsa-keypair" => IconName::Key,
-        "hash" | "hmac-generator" | "pw-hash" | "pdf-signature" => IconName::Shield,
-        "jwt" => IconName::LockKeyhole,
-        "regex-tester" | "regex-cheatsheet" => IconName::Regex,
-        "git-cheatsheet" => IconName::GitBranch,
-        "crontab-generator" => IconName::Clock,
-        "translate" => IconName::Globe,
-        "diff" => IconName::Compare,
-        "camera" => IconName::Camera,
-        "timer" => IconName::Timer,
-        _ => category_icon(cat),
-    }
 }
 
 /// 文件类型筛选侧栏（0=全部，1..=7 对应 `FileKind::ALL`）的矢量图标。
@@ -103,61 +99,80 @@ pub(super) fn file_path_icon(path: &Path, is_dir: bool) -> IconName {
     }
 }
 
-/// 统一搜索结果条目的矢量图标。
-pub(super) fn hit_icon(hit: &Hit) -> IconName {
+/// 统一搜索结果条目的矢量图标：插件、系统工具、计算与翻译都走专属图标，不再回退分类或统一扳手。
+pub(super) fn hit_art(hit: &Hit) -> IconArt {
     match &hit.target {
         Target::Plugin(idx) => PLUGINS
             .get(*idx)
-            .map(|p| plugin_icon(p.id, p.category))
-            .unwrap_or(IconName::Modules),
-        Target::File { path, is_dir } => file_path_icon(path, *is_dir),
-        Target::App(_) => IconName::Rocket,
-        Target::Tool(_) => IconName::Wrench,
-        Target::Bookmark { .. } => IconName::Bookmark,
-        Target::Setting { .. } => IconName::Gear,
-        Target::Window { .. } => IconName::FloatingWindow,
-        Target::Clip(_) => IconName::Clipboard,
-        Target::Calc { .. } | Target::CalcPaper { .. } => IconName::Sigma,
-        Target::Translate { .. } => IconName::Globe,
-        Target::FileSearch { .. } | Target::FileSearchView { .. } => IconName::FileSearch,
+            .map(|p| IconArt::Plugin(p.id))
+            .unwrap_or(IconArt::Named(IconName::Modules)),
+        Target::Tool(idx) => TOOLS
+            .get(*idx)
+            .map(|tool| IconArt::Tool(tool.id))
+            .unwrap_or(IconArt::Named(IconName::Wrench)),
+        Target::Calc { .. } => IconArt::Plugin("calculator"),
+        Target::CalcPaper { .. } => IconArt::Plugin("math-evaluator"),
+        Target::Translate { .. } => IconArt::Plugin("translate"),
+        Target::File { path, is_dir } => IconArt::Named(file_path_icon(path, *is_dir)),
+        Target::App(_) => IconArt::Named(IconName::Rocket),
+        Target::Bookmark { .. } => IconArt::Named(IconName::Bookmark),
+        Target::Setting { .. } => IconArt::Named(IconName::Gear),
+        Target::Window { .. } => IconArt::Named(IconName::FloatingWindow),
+        Target::Clip(_) => IconArt::Named(IconName::Clipboard),
+        Target::FileSearch { .. } | Target::FileSearchView { .. } => {
+            IconArt::Named(IconName::FileSearch)
+        }
     }
 }
 
 /// 按插件分类返回 `(背景色, 前景色)`。
 ///
-/// 亮色冷雾陶瓷统一使用雾灰图标盒，避免花哨杂色；
-/// 深色棱镜深空启用青 / 碧 / 紫 / 靛四组低饱和语义微光。
+/// 亮色冷雾陶瓷统一使用雾灰图标盒；深色棱镜深空启用青 / 碧 / 紫 / 靛四组低饱和语义色，
+/// 且预合成为不透明底色（减少软件渲染逐像素混合开销，同时供图标叠层徽章挖空遮挡使用）。
 pub(super) fn category_tint(cat: &str, t: &Tokens) -> (Color, Color) {
     if !t.dark {
         return (t.icon_plugin_bg, t.icon_plugin_fg);
     }
     match cat {
         category::NETWORK | category::WEB => {
-            (Color::hex(0x35D4D0).alpha(0.16), Color::hex(0x67F0EC))
+            (t.card.mix(Color::hex(0x35D4D0), 0.16), Color::hex(0x67F0EC))
         }
-        category::DEV | category::DATA => (Color::hex(0x34D399).alpha(0.16), Color::hex(0x7EF2C4)),
+        category::DEV | category::DATA => {
+            (t.card.mix(Color::hex(0x34D399), 0.16), Color::hex(0x7EF2C4))
+        }
         category::MEDIA | category::TEXT => {
-            (Color::hex(0xA78BFA).alpha(0.18), Color::hex(0xD0C0FF))
+            (t.card.mix(Color::hex(0xA78BFA), 0.18), Color::hex(0xD0C0FF))
         }
-        _ => (Color::hex(0x6B8EFF).alpha(0.18), Color::hex(0xA5BFFF)),
+        _ => (t.card.mix(Color::hex(0x6B8EFF), 0.18), Color::hex(0xA5BFFF)),
     }
 }
 
 /// 按搜索结果分组返回 `(背景色, 前景色)`。
 pub(super) fn hit_tint(hit: &Hit, t: &Tokens) -> (Color, Color) {
-    if let Target::Plugin(idx) = &hit.target
-        && let Some(plugin) = PLUGINS.get(*idx)
-    {
-        return category_tint(plugin.category, t);
+    match &hit.target {
+        Target::Plugin(idx) => {
+            if let Some(plugin) = PLUGINS.get(*idx) {
+                return category_tint(plugin.category, t);
+            }
+        }
+        Target::Calc { .. } | Target::CalcPaper { .. } => {
+            return category_tint(category::MATH, t);
+        }
+        Target::Translate { .. } => {
+            return category_tint(category::TEXT, t);
+        }
+        _ => {}
     }
     if !t.dark {
         return (t.icon_plugin_bg, t.icon_plugin_fg);
     }
     match hit.group {
-        Group::File => (Color::hex(0x35D4D0).alpha(0.16), Color::hex(0x67F0EC)),
-        Group::Calc => (Color::hex(0x6B8EFF).alpha(0.18), Color::hex(0xA5BFFF)),
-        Group::Clip | Group::Window => (Color::hex(0xA78BFA).alpha(0.18), Color::hex(0xD0C0FF)),
-        _ => (Color::hex(0x34D399).alpha(0.16), Color::hex(0x7EF2C4)),
+        Group::File => (t.card.mix(Color::hex(0x35D4D0), 0.16), Color::hex(0x67F0EC)),
+        Group::Calc => (t.card.mix(Color::hex(0x6B8EFF), 0.18), Color::hex(0xA5BFFF)),
+        Group::Clip | Group::Window => {
+            (t.card.mix(Color::hex(0xA78BFA), 0.18), Color::hex(0xD0C0FF))
+        }
+        _ => (t.card.mix(Color::hex(0x34D399), 0.16), Color::hex(0x7EF2C4)),
     }
 }
 
@@ -165,13 +180,14 @@ pub(super) fn hit_tint(hit: &Hit, t: &Tokens) -> (Color, Color) {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn icon_box(
     ui: &mut Ui<'_>,
-    icon: IconName,
+    art: IconArt,
     box_sz: f32,
     icon_sz: f32,
     radius: f32,
     bg: Color,
     fg: Color,
     border: Option<Color>,
+    accent: Color,
 ) {
     let base = ui
         .row()
@@ -184,7 +200,57 @@ pub(super) fn icon_box(
         Some(color) => base.border(1.0, color),
         None => base,
     };
-    container.children(|ui| {
-        ui.icon(icon).size(icon_sz).text_color(fg);
+    let named_tool = match art {
+        IconArt::Tool(id) => plugin_icons::tool_named_icon(id),
+        _ => None,
+    };
+    container.children(|ui| match art {
+        IconArt::Named(icon) => {
+            ui.icon(icon).size(icon_sz).text_color(fg);
+        }
+        IconArt::Tool(_) if named_tool.is_some() => {
+            if let Some(icon) = named_tool {
+                ui.icon(icon).size(icon_sz).text_color(fg);
+            }
+        }
+        _ => {
+            ui.canvas(Sizing::Fixed(icon_sz), Sizing::Fixed(icon_sz))
+                .pointer_events_none()
+                .paint(|p| match art {
+                    IconArt::Plugin(id) => {
+                        plugin_icons::paint_plugin(p, id, icon_sz, fg, accent, bg);
+                    }
+                    IconArt::Tool(id) => {
+                        plugin_icons::paint_tool(p, id, icon_sz, fg, accent, bg);
+                    }
+                    IconArt::Named(_) => {}
+                });
+        }
     });
+}
+
+/// 按插件 ID 绘制专属图标盒（分类色板 + 主题点睛色）。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plugin_box(
+    ui: &mut Ui<'_>,
+    id: &'static str,
+    cat: &str,
+    box_sz: f32,
+    icon_sz: f32,
+    radius: f32,
+    border: Option<Color>,
+    t: &Tokens,
+) {
+    let (bg, fg) = category_tint(cat, t);
+    icon_box(
+        ui,
+        IconArt::Plugin(id),
+        box_sz,
+        icon_sz,
+        radius,
+        bg,
+        fg,
+        border,
+        accent_for(t),
+    );
 }

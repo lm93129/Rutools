@@ -241,41 +241,43 @@ impl State {
                             .card(ui.row().w_fill().items_center().gap(10).p(10), t.radius_md)
                             .hover(|s| s.border(1, t.primary.alpha(0.45)))
                             .children_with_response(|ui| -> Response {
-                                let (tile_bg, tile_fg) = if let Some(pid) = entry.plugin_id()
-                                    && let Some(item) = items::resolve(pid)
-                                {
-                                    icons::category_tint(item.category, t)
+                                let tile_border = t.dark.then_some(t.glass_border);
+                                let plugin_item = entry.plugin_id().and_then(items::resolve);
+                                if let Some(item) = plugin_item {
+                                    icons::plugin_box(
+                                        ui,
+                                        item.id,
+                                        item.category,
+                                        36.0,
+                                        20.0,
+                                        t.radius_sm,
+                                        tile_border,
+                                        t,
+                                    );
                                 } else {
-                                    (t.icon_plugin_bg, t.icon_plugin_fg)
-                                };
-                                let icon_box = ui
-                                    .row()
-                                    .size(36, 36)
-                                    .rounded(t.radius_sm)
-                                    .bg(tile_bg)
-                                    .justify_center()
-                                    .items_center();
-                                let icon_box = if t.dark {
-                                    icon_box.border(1.0, t.glass_border)
-                                } else {
-                                    icon_box
-                                };
-                                icon_box.children(|ui| {
-                                    if let Some(bmp) = icon {
-                                        ui.image(&bmp).size(28, 28);
-                                    } else if let Some(pid) = entry.plugin_id()
-                                        && let Some(item) = items::resolve(pid)
-                                    {
-                                        ui.icon(icons::plugin_icon(item.id, item.category))
-                                            .size(16)
-                                            .text_color(tile_fg);
+                                    let icon_box = ui
+                                        .row()
+                                        .size(36, 36)
+                                        .rounded(t.radius_sm)
+                                        .bg(t.icon_plugin_bg)
+                                        .justify_center()
+                                        .items_center();
+                                    let icon_box = if t.dark {
+                                        icon_box.border(1.0, t.glass_border)
                                     } else {
-                                        ui.text(placeholder.as_str())
-                                            .text_size(font_px(14.0))
-                                            .font_weight(t.title_weight())
-                                            .text_color(tile_fg);
-                                    }
-                                });
+                                        icon_box
+                                    };
+                                    icon_box.children(|ui| {
+                                        if let Some(bmp) = icon {
+                                            ui.image(&bmp).size(28, 28);
+                                        } else {
+                                            ui.text(placeholder.as_str())
+                                                .text_size(font_px(14.0))
+                                                .font_weight(t.title_weight())
+                                                .text_color(t.icon_plugin_fg);
+                                        }
+                                    });
+                                }
                                 ui.column().w_fill().gap(2).children(|ui| {
                                     ui.text(entry.name.as_str())
                                         .text_size(font_px(12.0))
