@@ -12,7 +12,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use cpui::{Bitmap, Waker};
 
 use super::{
-    archive, cert, email, font, hex, html, image, info, markdown, odf, pdf, pe, rtf, table, text,
+    archive, cert, email, font, hex, html, image, info, markdown, media, odf, pdf, pe, rtf, table,
+    text,
 };
 use crate::search::finder::FileKind;
 use crate::search::launcher::{Hit, Target};
@@ -62,6 +63,10 @@ pub enum PreviewBody {
         summary: String,
         rows: Vec<archive::ArchiveRow>,
         notes: Vec<String>,
+    },
+    /// 音视频预览或最终降级信息卡，动态帧与进度由 `MediaRuntime` 持有。
+    Media {
+        card: media::MediaCard,
     },
     /// 未知二进制的十六进制转储（文件开头若干字节）。
     Hex {
@@ -309,6 +314,8 @@ pub struct InlinePreview {
     worker: PreviewWorker,
     /// PDF 懒渲染会话；绘制层可变借用它请求可见页并淘汰缓存。
     pub(super) pdf: pdf::PdfRuntime,
+    /// 音视频播放会话；绘制层借用它绘制帧、控制条或信息卡。
+    pub(super) media: media::MediaRuntime,
 }
 
 impl InlinePreview {
@@ -322,6 +329,7 @@ impl InlinePreview {
             cancel: None,
             worker: PreviewWorker::new(),
             pdf: pdf::PdfRuntime::new(),
+            media: media::MediaRuntime::new(),
         }
     }
 
@@ -348,6 +356,7 @@ impl InlinePreview {
             cancel.store(true, Ordering::Relaxed);
         }
         self.pdf.reset();
+        self.media.reset();
         self.target = None;
         self.state = None;
     }
@@ -389,12 +398,19 @@ impl InlinePreview {
             Target::File { path, .. } => {
                 self.loading = true;
                 self.state = Some(loading_state(hit));
-                if pdf::is_pdf_path(path) {
+                if media::is_media_path(path) {
+                    // 音视频走独立播放会话：纯 Rust 解码优先，MFPlay 兜底。
+                    self.cancel = None;
+                    self.pdf.reset();
+                    self.media.start(path.clone(), waker);
+                } else if pdf::is_pdf_path(path) {
                     // PDF 走独立的按需渲染会话：先读页数与页尺寸，滚动到可见页再渲染位图。
                     self.cancel = None;
+                    self.media.reset();
                     self.pdf.start(path.clone(), waker);
                 } else {
                     self.pdf.reset();
+                    self.media.reset();
                     let cancel = Arc::new(AtomicBool::new(false));
                     self.cancel = Some(cancel.clone());
                     self.worker.submit(PreviewJob {
@@ -408,6 +424,7 @@ impl InlinePreview {
             }
             _ => {
                 self.pdf.reset();
+                self.media.reset();
                 self.loading = false;
                 self.state = Some(info::for_hit(hit));
             }
@@ -446,6 +463,9 @@ impl InlinePreview {
         if self.poll_pdf() {
             changed = true;
         }
+        if self.poll_media() {
+            changed = true;
+        }
         changed
     }
 
@@ -479,6 +499,30 @@ impl InlinePreview {
                     }
                     changed = true;
                 }
+            }
+        }
+        changed
+    }
+
+    /// 处理媒体会话事件：首次就绪结束 loading，引擎切换与最终降级更新卡片。
+    fn poll_media(&mut self) -> bool {
+        let mut changed = false;
+        for event in self.media.poll() {
+            match event {
+                media::MediaPoll::Opened(card) => {
+                    if let Some(state) = self.state.as_mut() {
+                        state.body = PreviewBody::Media { card };
+                    }
+                    self.loading = false;
+                    changed = true;
+                }
+                media::MediaPoll::Updated(card) => {
+                    if let Some(state) = self.state.as_mut() {
+                        state.body = PreviewBody::Media { card };
+                    }
+                    changed = true;
+                }
+                media::MediaPoll::Changed => changed = true,
             }
         }
         changed

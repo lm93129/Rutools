@@ -28,6 +28,31 @@ pub(super) fn sample_file_hit(path: &Path) -> Hit {
     }
 }
 
+/// 生成 `seconds` 秒、8 kHz 单声道 16-bit PCM 的正弦波 WAV，供媒体预览测试使用。
+pub(super) fn write_tone_wav(path: &Path, seconds: u32) {
+    let rate = 8000u32;
+    let samples = rate * seconds;
+    let data_len = samples * 2;
+    let mut bytes = Vec::with_capacity(44 + data_len as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&rate.to_le_bytes());
+    bytes.extend_from_slice(&(rate * 2).to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_len.to_le_bytes());
+    for i in 0..samples {
+        let v = ((i * 4) as f32 * std::f32::consts::TAU / rate as f32).sin() * 4000.0;
+        bytes.extend_from_slice(&(v as i16).to_le_bytes());
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
 pub(super) fn wait_for_preview(preview: &mut InlinePreview) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while preview.loading() && Instant::now() < deadline {

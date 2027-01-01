@@ -3,7 +3,7 @@
 use cpui::{Key, Place, Ui};
 
 use super::state::{InlinePreview, PreviewBody, PreviewState};
-use super::{archive, document, email, font, hex, image, info, markdown, pdf, table, text};
+use super::{archive, document, email, font, hex, image, info, markdown, media, pdf, table, text};
 use crate::theme::{Tokens, font_px};
 
 /// 预览弹窗：同窗口内遮罩 + 居中面板的模态层。
@@ -33,6 +33,7 @@ pub fn render_preview_dialog(ui: &mut Ui<'_>, preview: &mut InlinePreview, t: &T
         state,
         loading,
         pdf,
+        media,
         ..
     } = preview;
     let state = state.as_ref();
@@ -192,6 +193,9 @@ pub fn render_preview_dialog(ui: &mut Ui<'_>, preview: &mut InlinePreview, t: &T
                                     PreviewBody::Info { rows } => {
                                         info::render(ui, rows, t);
                                     }
+                                    PreviewBody::Media { card: _ } => {
+                                        media::render(ui, media, state.title.as_str(), panel_w, t);
+                                    }
                                     PreviewBody::Message(message) => {
                                         ui.column()
                                             .w_fill()
@@ -230,6 +234,11 @@ fn preview_kind_label(state: Option<&PreviewState>) -> &'static str {
         Some(PreviewBody::Document { .. }) => "文档预览",
         Some(PreviewBody::Archive { .. }) => "压缩包预览",
         Some(PreviewBody::Hex { .. }) => "十六进制预览",
+        Some(PreviewBody::Media { card }) => match card.engine {
+            media::Engine::Unsupported => "信息卡",
+            _ if card.meta.has_video => "视频预览",
+            _ => "音频预览",
+        },
         Some(PreviewBody::Info { .. }) => "信息卡",
         _ => "",
     }
@@ -439,6 +448,42 @@ mod tests {
             assert!(!app.dismissed);
             assert!(app.preview.is_open());
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_dialog_renders_media_card() {
+        use crate::ui::preview::test_util::write_tone_wav;
+
+        let dir = std::env::temp_dir().join(format!("rt-preview-media-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("tone.wav");
+        write_tone_wav(&wav, 1);
+        let mut preview = InlinePreview::new();
+        preview.toggle_hit(&sample_file_hit(&wav), Waker::new(|| {}));
+        wait_for_preview(&mut preview);
+        let state = preview.state().expect("preview state");
+        match &state.body {
+            PreviewBody::Media { card } => {
+                assert_eq!(card.engine, media::Engine::FilmCraft);
+                assert!(!card.meta.has_video);
+                assert!(card.meta.duration > 0.8 && card.meta.duration < 1.2);
+            }
+            _ => panic!("WAV 应走媒体预览"),
+        }
+        let mut app = PreviewDialogHarness {
+            preview,
+            dismissed: false,
+        };
+        let mut target = Offscreen::new(760.0, 560.0, 1.0).unwrap();
+        let mut ctx = Context::new(crate::theme::at(DEFAULT_THEME).tokens.cpui());
+        ctx.input.time = Some(Instant::now());
+        let _ = ctx.frame(&mut target, &mut app);
+        let _ = ctx.frame(&mut target, &mut app);
+        assert!(!app.dismissed, "媒体预览不应被意外关闭");
+        assert!(app.preview.is_open());
+        app.preview.close();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

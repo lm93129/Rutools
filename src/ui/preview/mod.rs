@@ -26,6 +26,7 @@ mod html;
 mod image;
 mod info;
 pub(crate) mod markdown;
+mod media;
 mod odf;
 mod pdf;
 mod pe;
