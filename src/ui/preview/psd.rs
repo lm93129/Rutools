@@ -58,8 +58,7 @@ impl<'a> Reader<'a> {
 }
 
 pub(super) fn decode(path: &Path, max_side: u32, max_pixels: u64) -> Result<PsdImage, String> {
-    let file =
-        std::fs::File::open(path).map_err(|error| format!("无法读取 PSD 文件：{error}"))?;
+    let file = std::fs::File::open(path).map_err(|error| format!("无法读取 PSD 文件：{error}"))?;
     let mut data = Vec::new();
     file.take(MAX_FILE_BYTES + 1)
         .read_to_end(&mut data)

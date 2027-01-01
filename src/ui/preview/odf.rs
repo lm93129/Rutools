@@ -628,6 +628,9 @@ mod tests {
         let (blocks, truncated) = parse_content_xml(&xml, false, true).unwrap();
         assert!(truncated);
         let debug = format!("{blocks:?}");
-        assert!(debug.contains("表2") && debug.contains("第二表内容"), "{debug}");
+        assert!(
+            debug.contains("表2") && debug.contains("第二表内容"),
+            "{debug}"
+        );
     }
 }

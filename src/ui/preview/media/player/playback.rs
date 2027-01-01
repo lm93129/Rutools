@@ -316,7 +316,10 @@ fn clock_loop(s: &Shared, media: &Media, make_sink: impl FnOnce() -> Box<dyn Aud
             sink.pause(!want_play);
             playing = want_play;
         }
-        if playing && out_ch > 0 && let Some(mc) = audio_channels {
+        if playing
+            && out_ch > 0
+            && let Some(mc) = audio_channels
+        {
             loop {
                 if pending.is_empty() {
                     if s.duration > 0.0 && next_sample as f64 / rate as f64 >= s.duration {
@@ -380,7 +383,10 @@ mod tests {
     fn map_channels_handles_common_and_degenerate_layouts() {
         assert_eq!(map_channels(&[0.5, -0.5], 0, 2), vec![0.5, -0.5]);
         assert_eq!(map_channels(&[0.25, 0.75], 2, 2), vec![0.25, 0.75]);
-        assert_eq!(map_channels(&[0.5, -0.25], 1, 2), vec![0.5, 0.5, -0.25, -0.25]);
+        assert_eq!(
+            map_channels(&[0.5, -0.25], 1, 2),
+            vec![0.5, 0.5, -0.25, -0.25]
+        );
         assert_eq!(map_channels(&[0.2, 0.8], 2, 1), vec![0.5]);
         assert!(map_channels(&[1.0, 2.0], 1, 0).is_empty());
     }

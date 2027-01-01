@@ -317,9 +317,9 @@ impl Builder {
     }
 
     fn table_over_limit(&self) -> bool {
-        self.table
-            .as_ref()
-            .is_some_and(|t| t.rows.len() >= TABLE_ROWS_MAX || t.current_row.len() >= TABLE_COLS_MAX)
+        self.table.as_ref().is_some_and(|t| {
+            t.rows.len() >= TABLE_ROWS_MAX || t.current_row.len() >= TABLE_COLS_MAX
+        })
     }
 
     fn consume_budget<'a>(&mut self, text: &'a str) -> Option<&'a str> {

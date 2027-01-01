@@ -327,7 +327,16 @@ mod tests {
         let u8p = vec![128u8; 16];
         let v8p = vec![128u8; 16];
         // 超大 shift 必须安全夹紧而不发生移位溢出或越界。
-        let big_shift = yuv(&frame, &P8(&y8), &P8(&u8p), &P8(&v8p), (100, 100), &c8, 3, 2);
+        let big_shift = yuv(
+            &frame,
+            &P8(&y8),
+            &P8(&u8p),
+            &P8(&v8p),
+            (100, 100),
+            &c8,
+            3,
+            2,
+        );
         assert_eq!(big_shift.len(), 3 * 2 * 4);
         // 正常 YUV8 缩放。
         let scaled8 = yuv(&frame, &P8(&y8), &P8(&u8p), &P8(&v8p), (1, 1), &c8, 6, 3);
@@ -352,7 +361,16 @@ mod tests {
         assert_eq!(scaled16.len(), 2 * 2 * 4);
         assert!(scaled16.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
         // 截断平面应返回全零缓冲而不越界。
-        let short = yuv(&frame, &P8(&[1, 2]), &P8(&[1]), &P8(&[1]), (1, 1), &c8, 2, 2);
+        let short = yuv(
+            &frame,
+            &P8(&[1, 2]),
+            &P8(&[1]),
+            &P8(&[1]),
+            (1, 1),
+            &c8,
+            2,
+            2,
+        );
         assert_eq!(short, vec![0u8; 16]);
     }
 }

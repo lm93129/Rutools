@@ -285,9 +285,7 @@ impl PreviewWorker {
                         .unwrap_or_else(|_| PreviewState {
                             title,
                             subtitle,
-                            body: PreviewBody::Message(
-                                "预览失败：处理该文件时出错。".to_string(),
-                            ),
+                            body: PreviewBody::Message("预览失败：处理该文件时出错。".to_string()),
                         });
                         WorkerOutcome::Ready(Box::new(state))
                     };

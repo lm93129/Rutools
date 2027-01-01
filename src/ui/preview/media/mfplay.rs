@@ -408,11 +408,12 @@ impl MfPlay {
             |_| path.as_os_str().encode_wide().count(),
             |p| p.as_os_str().encode_wide().count(),
         );
-        let has_extended = path
-            .as_os_str()
-            .encode_wide()
-            .take(4)
-            .eq([b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]);
+        let has_extended = path.as_os_str().encode_wide().take(4).eq([
+            b'\\' as u16,
+            b'\\' as u16,
+            b'?' as u16,
+            b'\\' as u16,
+        ]);
         let long = abs_len >= 260 || has_extended;
         let url = if long {
             Vec::new()

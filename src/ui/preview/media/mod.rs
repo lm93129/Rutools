@@ -15,9 +15,7 @@ use std::time::{Duration, Instant};
 use cpui::{Bitmap, Ui, Waker};
 
 use self::meta::MediaMeta;
-use self::player::{
-    NullSink, Player, PlayerState, open_abortable, to_rgba, wasapi_sink,
-};
+use self::player::{NullSink, Player, PlayerState, open_abortable, to_rgba, wasapi_sink};
 use super::extension_lower;
 use crate::theme::{Tokens, font_px};
 
@@ -1211,7 +1209,11 @@ mod tests {
         image::DynamicImage::ImageRgba8(img)
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
-        assert!(png.len() > 8192, "测试 PNG 需大于 8 KiB，实际 {}", png.len());
+        assert!(
+            png.len() > 8192,
+            "测试 PNG 需大于 8 KiB，实际 {}",
+            png.len()
+        );
 
         let data_size = (16 + png.len()) as u32;
         let mut data_atom = Vec::with_capacity(data_size as usize);
@@ -1229,7 +1231,10 @@ mod tests {
 
         let extracted = meta::find_covr(&box_bytes).expect("应完整提取大于 8 KiB 的 covr PNG");
         assert_eq!(extracted, png);
-        assert!(meta::decode_cover(&extracted).is_some(), "提取的封面应可解码");
+        assert!(
+            meta::decode_cover(&extracted).is_some(),
+            "提取的封面应可解码"
+        );
     }
 
     #[test]

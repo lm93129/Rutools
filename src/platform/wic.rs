@@ -302,7 +302,15 @@ unsafe fn copy_pixels(
     // SAFETY: source 为有效的 IWICBitmapSource；第 7 项是 CopyPixels。
     let copy: CopyPixelsFn = unsafe { std::mem::transmute(*com_vtable(source).add(7)) };
     // SAFETY: 缓冲区长度已由调用方用 checked_mul 和 u32::try_from 校验；prc 为空表示整幅位图。
-    let hr = unsafe { copy(source, std::ptr::null(), stride, buf_len, pixels.as_mut_ptr()) };
+    let hr = unsafe {
+        copy(
+            source,
+            std::ptr::null(),
+            stride,
+            buf_len,
+            pixels.as_mut_ptr(),
+        )
+    };
     if hr < 0 {
         Err(format!("读取像素失败（HRESULT {hr:#010x}）"))
     } else {

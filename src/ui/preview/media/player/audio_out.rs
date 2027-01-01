@@ -279,11 +279,11 @@ pub fn wasapi_sink() -> anyhow::Result<Box<dyn AudioSink>> {
         let channels = format.channels;
         let is_ext_float = format.format_tag == WAVE_FORMAT_EXTENSIBLE
             && format.cb_size >= 22
-            && std::ptr::read_unaligned(
-                std::ptr::addr_of!((*(mix_guard.0 as *const WaveFormatExtensible)).sub_format),
-            ) == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
-        let float_mix =
-            format.bits_per_sample == 32 && (format.format_tag == WAVE_FORMAT_IEEE_FLOAT || is_ext_float);
+            && std::ptr::read_unaligned(std::ptr::addr_of!(
+                (*(mix_guard.0 as *const WaveFormatExtensible)).sub_format
+            )) == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+        let float_mix = format.bits_per_sample == 32
+            && (format.format_tag == WAVE_FORMAT_IEEE_FLOAT || is_ext_float);
         (rate, channels, float_mix)
     };
     if rate == 0 || channels == 0 {

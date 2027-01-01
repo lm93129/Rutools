@@ -238,7 +238,10 @@ pub(super) enum PdfEvent {
         result: Result<Bitmap, String>,
     },
     /// 请求的宽度已过期，后台直接跳过以释放前端 pending 槽位。
-    Skipped { page: usize, width: u32 },
+    Skipped {
+        page: usize,
+        width: u32,
+    },
 }
 
 /// 一个打开的 PDF 会话：文档对象留在后台线程上，按请求逐页渲染。
@@ -260,7 +263,16 @@ impl PdfSession {
         let thread_width = latest_width.clone();
         let _ = thread::Builder::new()
             .name("rutools-pdf".into())
-            .spawn(move || run_session(path, request_rx, event_tx, waker, thread_cancel, thread_width));
+            .spawn(move || {
+                run_session(
+                    path,
+                    request_rx,
+                    event_tx,
+                    waker,
+                    thread_cancel,
+                    thread_width,
+                )
+            });
         Self {
             requests: request_tx,
             events: event_rx,
@@ -303,7 +315,8 @@ fn run_session(
         waker.wake();
         return;
     };
-    let opened = open_document(&path).and_then(|doc| read_meta(&doc, &cancel).map(|meta| (doc, meta)));
+    let opened =
+        open_document(&path).and_then(|doc| read_meta(&doc, &cancel).map(|meta| (doc, meta)));
     match opened {
         Ok((doc, meta)) => {
             if cancel.load(Ordering::Relaxed) {

@@ -738,7 +738,10 @@ mod tests {
         let cp = b"{\\rtf1\\ansi\\ansicpg936 \\'c4\\'e3\\mac \\'61}";
         let (blocks, _) = parse_rtf(cp, false);
         let rendered = format!("{blocks:?}");
-        assert!(rendered.contains("你") && rendered.contains('a'), "{rendered}");
+        assert!(
+            rendered.contains("你") && rendered.contains('a'),
+            "{rendered}"
+        );
 
         let mut big = b"{\\rtf1\\ansi ".to_vec();
         big.extend(std::iter::repeat_n(b'A', 1024 * 1024 + 1024));
@@ -782,6 +785,9 @@ mod tests {
                 _ => 0,
             })
             .sum();
-        assert!(total_chars <= OUTPUT_LIMIT, "十六进制转义输出超限：{total_chars}");
+        assert!(
+            total_chars <= OUTPUT_LIMIT,
+            "十六进制转义输出超限：{total_chars}"
+        );
     }
 }

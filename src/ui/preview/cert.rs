@@ -491,7 +491,8 @@ mod tests {
             &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b],
         ));
         let issuer = name("测试颁发者", "示例机构");
-        let validity = seq(&[tlv(0x18, b"20250101000000Z"), tlv(0x18, b"20261231235959Z")].concat());
+        let validity =
+            seq(&[tlv(0x18, b"20250101000000Z"), tlv(0x18, b"20261231235959Z")].concat());
         let subject = name("测试证书", "示例组织");
         let tbs = seq(&[version, serial, alg.clone(), issuer, validity, subject].concat());
         let der = seq(&[tbs, alg, tlv(0x03, &[0x00])].concat());

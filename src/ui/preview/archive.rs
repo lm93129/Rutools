@@ -532,7 +532,8 @@ fn build_preview(
 }
 
 fn check_single_stream_magic(path: &Path, kind: Kind) -> Result<u64, String> {
-    let mut file = std::fs::File::open(path).map_err(|error| format!("无法打开压缩文件：{error}"))?;
+    let mut file =
+        std::fs::File::open(path).map_err(|error| format!("无法打开压缩文件：{error}"))?;
     let length = file
         .metadata()
         .map_err(|error| format!("无法读取压缩文件信息：{error}"))?
@@ -587,7 +588,9 @@ fn load_single_stream(path: &Path, name: &str, kind: Kind, size_bytes: u64) -> P
         } else {
             let size = gzip_unpacked_size(path);
             if size.is_some() {
-                notes.push("解压后大小按 GZ 尾标 32 位记录估算（超过 4 GiB 时会回绕）。".to_string());
+                notes.push(
+                    "解压后大小按 GZ 尾标 32 位记录估算（超过 4 GiB 时会回绕）。".to_string(),
+                );
             }
             size
         }
@@ -654,12 +657,14 @@ pub(super) fn load(path: &Path, name: &str, size_bytes: u64, cancel: &AtomicBool
             }
             Err(message) => PreviewBody::Message(message),
         },
-        Kind::Tar | Kind::TarGz | Kind::TarXz | Kind::TarBz2 => match load_tar(path, kind, cancel) {
-            Ok((infos, truncated, notes)) => {
-                build_preview(label_of(kind), &infos, truncated, notes)
+        Kind::Tar | Kind::TarGz | Kind::TarXz | Kind::TarBz2 => {
+            match load_tar(path, kind, cancel) {
+                Ok((infos, truncated, notes)) => {
+                    build_preview(label_of(kind), &infos, truncated, notes)
+                }
+                Err(message) => PreviewBody::Message(message),
             }
-            Err(message) => PreviewBody::Message(message),
-        },
+        }
         Kind::Gz | Kind::Xz | Kind::Bz2 => load_single_stream(path, name, kind, size_bytes),
     }
 }
@@ -972,7 +977,8 @@ mod tests {
 
     #[test]
     fn forged_single_stream_files_return_message() {
-        let dir = std::env::temp_dir().join(format!("rt-preview-single-bad-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("rt-preview-single-bad-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for name in ["fake.gz", "fake.xz", "fake.bz2"] {

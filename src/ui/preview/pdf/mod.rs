@@ -199,7 +199,9 @@ impl PdfRuntime {
                 .cache
                 .iter()
                 .enumerate()
-                .filter(|(_, entry)| !wanted.is_some_and(|(a, b)| entry.page >= a && entry.page <= b))
+                .filter(|(_, entry)| {
+                    !wanted.is_some_and(|(a, b)| entry.page >= a && entry.page <= b)
+                })
                 .min_by_key(|(_, entry)| entry.used)
                 .map(|(idx, _)| idx);
             if let Some(victim) = outside_victim {
@@ -351,7 +353,8 @@ pub(super) fn render(
                 .show(|ui, index| {
                     built.push(index);
                     let size = sizes[index];
-                    let page_h = (page_w * size.height / size.width.max(1.0)).clamp(1.0, page_w * 8.0);
+                    let page_h =
+                        (page_w * size.height / size.width.max(1.0)).clamp(1.0, page_w * 8.0);
                     let bitmap = pdf.bitmap(index, render_width);
                     let failed =
                         bitmap.is_none() && (pdf.failed(index, render_width) || pdf.disconnected);
@@ -646,7 +649,10 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
-        assert!(runtime.disconnected, "损坏 PDF 的后台线程退出后应标记 disconnected");
+        assert!(
+            runtime.disconnected,
+            "损坏 PDF 的后台线程退出后应标记 disconnected"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
