@@ -3,6 +3,7 @@
 //! 搜索界面只通过 `InlinePreview` 的打开/关闭/切换/跟随与 `poll` 交互；
 //! 弹窗绘制在 `dialog.rs`，各类型的读取与渲染在对应的类型模块里。
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -10,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use cpui::{Bitmap, Waker};
 
-use super::{image, info, markdown, pdf, text};
+use super::{cert, hex, image, info, markdown, pdf, pe, text};
 use crate::search::finder::FileKind;
 use crate::search::launcher::{Hit, Target};
 
@@ -32,6 +33,12 @@ pub enum PreviewBody {
         bitmap: Bitmap,
         width: u32,
         height: u32,
+    },
+    /// 未知二进制的十六进制转储（文件开头若干字节）。
+    Hex {
+        text: String,
+        total_size: u64,
+        shown: usize,
     },
     Info {
         rows: Vec<(String, String)>,
@@ -98,8 +105,10 @@ pub fn load(path: &Path) -> PreviewState {
         kind.map_or("文件", FileKind::label),
         path.to_string_lossy()
     );
-    let body = if is_dir {
-        info::directory(path)
+    let body = if meta.is_none() {
+        info::missing(path)
+    } else if is_dir {
+        info::directory(path, meta.as_ref())
     } else if image::is_supported(&name) {
         image::load(path, size)
     } else if markdown::is_markdown(&name) {
@@ -108,15 +117,40 @@ pub fn load(path: &Path) -> PreviewState {
         pdf::load(path)
     } else if text::is_text_like(&name) {
         text::load(path)
+    } else if pe::is_pe_name(&name) {
+        pe::load(path, &name)
+    } else if cert::is_cert_name(&name) {
+        cert::load(path)
     } else if kind == Some(FileKind::Image) {
-        info::unsupported_image(path)
+        // 内置解码器不支持的图片格式（webp / tif / psd 等）同样是未知二进制。
+        hex::load(path, size)
     } else {
-        info::unsupported(kind, path)
+        sniff_unknown(path, size)
     };
     PreviewState {
         title: name,
         subtitle: format!("{size_text} · {subtitle}"),
         body,
+    }
+}
+
+/// 未知扩展名的降级分流：读开头 8 KiB 判断像文本还是二进制。
+fn sniff_unknown(path: &Path, size: u64) -> PreviewBody {
+    if size == 0 {
+        return PreviewBody::Message("（空文件）".to_string());
+    }
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) => return PreviewBody::Message(format!("读取失败：{error}")),
+    };
+    let mut head = Vec::new();
+    if let Err(error) = file.take(super::hex::HEX_LIMIT).read_to_end(&mut head) {
+        return PreviewBody::Message(format!("读取失败：{error}"));
+    }
+    if text::looks_like_text(&head) {
+        text::load(path)
+    } else {
+        hex::load(path, size)
     }
 }
 
@@ -417,9 +451,54 @@ mod tests {
     use crate::ui::preview::test_util::{sample_file_hit, wait_for_preview};
 
     #[test]
-    fn unknown_format_is_info_card() {
-        let state = load(Path::new("C:\\tmp\\archive.zip"));
+    fn unknown_binary_is_hex_preview() {
+        let dir = std::env::temp_dir().join(format!("rt-preview-unknown-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("archive.zip");
+        std::fs::write(&path, b"PK\x03\x04\x14\x00\x00\x00\x08\x00").unwrap();
+        let state = load(&path);
+        assert!(
+            matches!(state.body, PreviewBody::Hex { .. }),
+            "未知二进制应为十六进制预览"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_text_is_text_preview() {
+        let dir =
+            std::env::temp_dir().join(format!("rt-preview-unknown-text-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("script.custom");
+        std::fs::write(&path, "hello unknown text\n").unwrap();
+        let state = load(&path);
+        assert!(
+            matches!(state.body, PreviewBody::Text { .. }),
+            "未知文本应为文本预览"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_file_is_info_card() {
+        let state = load(Path::new("C:\\tmp\\no-such-rutools-preview-file.zip"));
         assert!(matches!(state.body, PreviewBody::Info { .. }));
+    }
+
+    #[test]
+    fn pe_and_certificate_dispatch_to_info_cards() {
+        let dir = std::env::temp_dir().join(format!("rt-preview-dispatch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("tool.dll");
+        std::fs::write(&exe, b"not pe").unwrap();
+        assert!(matches!(load(&exe).body, PreviewBody::Info { .. }));
+        let cert = dir.join("cert.cer");
+        std::fs::write(&cert, b"not a certificate").unwrap();
+        assert!(matches!(load(&cert).body, PreviewBody::Info { .. }));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

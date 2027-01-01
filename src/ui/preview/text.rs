@@ -76,6 +76,20 @@ pub(super) fn is_text_like(name: &str) -> bool {
     )
 }
 
+/// 未知扩展名的内容嗅探：没有 NUL 字节且控制字符不超过 5% 时按文本处理。
+///
+/// 更严格的判断（如 UTF-16 BOM）需要解码支持，目前文本预览器只接受无 NUL 的内容。
+pub(super) fn looks_like_text(head: &[u8]) -> bool {
+    if head.is_empty() || head.contains(&0) {
+        return false;
+    }
+    let control = head
+        .iter()
+        .filter(|&&b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x0c | 0x1b))
+        .count();
+    control * 20 <= head.len()
+}
+
 /// 截断到 64KB 后避免把尾部多字节 UTF-8 字符切碎成乱码。
 fn trim_incomplete_utf8_tail(bytes: &mut Vec<u8>) {
     let len = bytes.len();

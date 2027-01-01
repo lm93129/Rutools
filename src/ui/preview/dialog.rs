@@ -3,7 +3,7 @@
 use cpui::{Key, Place, Ui};
 
 use super::state::{InlinePreview, PreviewBody, PreviewState};
-use super::{image, info, markdown, pdf, text};
+use super::{hex, image, info, markdown, pdf, text};
 use crate::theme::{Tokens, font_px};
 
 /// 预览弹窗：同窗口内遮罩 + 居中面板的模态层。
@@ -142,6 +142,13 @@ pub fn render_preview_dialog(ui: &mut Ui<'_>, preview: &mut InlinePreview, t: &T
                                             t,
                                         );
                                     }
+                                    PreviewBody::Hex {
+                                        text,
+                                        total_size,
+                                        shown,
+                                    } => {
+                                        hex::render(ui, text, *total_size, *shown, t);
+                                    }
                                     PreviewBody::Info { rows } => {
                                         info::render(ui, rows, t);
                                     }
@@ -177,6 +184,8 @@ fn preview_kind_label(state: Option<&PreviewState>) -> &'static str {
         Some(PreviewBody::Pdf { .. }) => "PDF 预览",
         Some(PreviewBody::Text { .. }) => "文本预览",
         Some(PreviewBody::Image { .. }) => "图片预览",
+        Some(PreviewBody::Hex { .. }) => "十六进制预览",
+        Some(PreviewBody::Info { .. }) => "信息卡",
         _ => "",
     }
 }
@@ -191,7 +200,7 @@ mod tests {
     use crate::search::launcher::{Group, Hit, Target};
     use crate::theme::DEFAULT_THEME;
     use crate::ui::preview::InlinePreview;
-    use crate::ui::preview::test_util::PreviewDialogHarness;
+    use crate::ui::preview::test_util::{PreviewDialogHarness, sample_file_hit, wait_for_preview};
 
     #[test]
     fn preview_dialog_opens_and_escape_dismisses_it() {
@@ -274,5 +283,35 @@ mod tests {
         assert!(preview_panel_width(760.0) > 512.0);
         assert!(preview_panel_width(400.0) <= 400.0);
         assert!(preview_content_height(600.0) > 420.0);
+    }
+
+    #[test]
+    fn preview_dialog_renders_hex_and_info_cards() {
+        let dir = std::env::temp_dir().join(format!("rt-preview-render-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("folder")).unwrap();
+        let binary = dir.join("data.bin");
+        std::fs::write(&binary, [0u8, 1, 2, 3, 0xff, 0x41, 0x42]).unwrap();
+        for path in [binary, dir.join("folder")] {
+            let mut preview = InlinePreview::new();
+            preview.toggle_hit(&sample_file_hit(&path), Waker::new(|| {}));
+            wait_for_preview(&mut preview);
+            let state = preview.state().expect("preview state");
+            assert!(matches!(
+                state.body,
+                PreviewBody::Hex { .. } | PreviewBody::Info { .. }
+            ));
+            let mut app = PreviewDialogHarness {
+                preview,
+                dismissed: false,
+            };
+            let mut target = Offscreen::new(760.0, 560.0, 1.0).unwrap();
+            let mut ctx = Context::new(crate::theme::at(DEFAULT_THEME).tokens.cpui());
+            ctx.input.time = Some(Instant::now());
+            let _ = ctx.frame(&mut target, &mut app);
+            assert!(!app.dismissed);
+            assert!(app.preview.is_open());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
