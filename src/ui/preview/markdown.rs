@@ -1,10 +1,13 @@
-//! 搜索结果预览弹窗里的 Markdown 渲染。
+//! Markdown 预览：pulldown-cmark 解析 + CPUI 容器/文本/rich_text 排版。
 //!
-//! 解析由 pulldown-cmark 完成，图形部分只使用 CPUI 的容器、文本和 rich_text：
 //! 标题、段落、强调、链接、列表、引用、代码块、表格都会按对应结构展示。
+//! 更新弹窗（`ui::update_dialog.rs`）也复用这里的 `parse` / `render_blocks`。
+
+use std::path::Path;
 
 use cpui::Ui;
 
+use super::state::PreviewBody;
 use crate::theme::{Tokens, font_px};
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -58,7 +61,7 @@ fn heading_level(level: pulldown_cmark::HeadingLevel) -> u8 {
     }
 }
 
-pub fn parse(source: &str) -> Vec<MdBlock> {
+pub(crate) fn parse(source: &str) -> Vec<MdBlock> {
     use pulldown_cmark::Options;
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
@@ -420,7 +423,7 @@ fn render_spans(ui: &mut Ui<'_>, spans: &[MdSpan], size: f32, t: &Tokens, headin
     }
 }
 
-pub(super) fn render_blocks(ui: &mut Ui<'_>, blocks: &[MdBlock], t: &Tokens) {
+pub(crate) fn render_blocks(ui: &mut Ui<'_>, blocks: &[MdBlock], t: &Tokens) {
     for block in blocks {
         render_block(ui, block, t);
     }
@@ -526,6 +529,43 @@ fn render_block(ui: &mut Ui<'_>, block: &MdBlock, t: &Tokens) {
     }
 }
 
+/// Markdown 扩展名（含 mdx / mkdn 等变体）。
+pub(super) fn is_markdown(name: &str) -> bool {
+    matches!(
+        super::extension_lower(name).as_str(),
+        "md" | "markdown" | "mdown" | "mkd" | "mkdn" | "mdx"
+    )
+}
+
+pub(super) fn load(path: &Path) -> PreviewBody {
+    match super::text::read_limited(path) {
+        Ok((text, truncated)) => PreviewBody::Markdown {
+            blocks: parse(&text),
+            truncated,
+        },
+        Err(message) => PreviewBody::Message(message),
+    }
+}
+
+pub(super) fn render(ui: &mut Ui<'_>, blocks: &[MdBlock], truncated: bool, t: &Tokens) {
+    if truncated {
+        ui.text("仅显示前 64 KiB（按截断部分渲染）")
+            .text_size(font_px(9.0))
+            .text_color(t.muted);
+    }
+    ui.scroll().w_fill().h_fill().children(|ui| {
+        if blocks.is_empty() {
+            ui.text("（没有可渲染的 Markdown 内容）")
+                .text_size(font_px(10.0))
+                .text_color(t.muted);
+        } else {
+            ui.column().w_fill().gap(8.0).children(|ui| {
+                render_blocks(ui, blocks, t);
+            });
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -587,5 +627,37 @@ mod tests {
             }
             _ => panic!("应解析出表格: {blocks:?}"),
         }
+    }
+
+    #[test]
+    fn markdown_file_preview_uses_structured_blocks() {
+        let dir = std::env::temp_dir().join(format!("rt-preview-md-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("doc.md");
+        std::fs::write(
+            &path,
+            "# 标题\n\n正文 **粗体**\n\n- 项一\n- 项二\n\n```rust\nfn main() {}\n```\n",
+        )
+        .unwrap();
+        let state = crate::ui::preview::state::load(&path);
+        assert_eq!(state.title, "doc.md");
+        match state.body {
+            crate::ui::preview::state::PreviewBody::Markdown { blocks, truncated } => {
+                assert!(!truncated);
+                assert!(matches!(blocks[0], super::MdBlock::Heading { .. }));
+                assert!(
+                    blocks
+                        .iter()
+                        .any(|b| matches!(b, super::MdBlock::List { .. }))
+                );
+                assert!(
+                    blocks
+                        .iter()
+                        .any(|b| matches!(b, super::MdBlock::Code { .. }))
+                );
+            }
+            _ => panic!("应为 Markdown 预览"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

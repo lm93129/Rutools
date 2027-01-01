@@ -189,10 +189,10 @@ fn check_cpui_and_win32_pitfalls(rel: &str, body: &str) {
             "{rel}:{} 禁止调用 GetVersion/GetVersionEx*（会受 Version Lie 影响），请复用 platform::os（ntdll::RtlGetVersion）",
             idx + 1
         );
-        if rel != "src/ui/pdf_preview.rs" {
+        if rel != "src/ui/preview/pdf/engine.rs" {
             assert!(
                 !contains_crate_prefix(code, "windows::"),
-                "{rel}:{} 除 src/ui/pdf_preview.rs 外禁止引入 windows::，请保持轻量直接 FFI 写法",
+                "{rel}:{} 除 src/ui/preview/pdf/engine.rs 外禁止引入 windows::，请保持轻量直接 FFI 写法",
                 idx + 1
             );
         }
@@ -247,23 +247,20 @@ fn architecture_boundaries() {
         "本项目保持纯桌面二进制形态，不应新增 src/lib.rs"
     );
 
-    // WinRT PDF 渲染包含阻塞 .join()，只能由 src/ui/preview.rs 的后台 worker 调用。
+    // WinRT PDF 渲染包含阻塞 .join()，只能由 src/ui/preview/pdf/engine.rs 的后台会话线程调用。
     let mut files = Vec::new();
     collect_rs_files(&manifest_dir.join("src"), &mut files);
     for path in files {
         let rel = rel_unix(manifest_dir, &path);
-        if matches!(
-            rel.as_str(),
-            "src/ui/mod.rs" | "src/ui/preview.rs" | "src/ui/pdf_preview.rs"
-        ) {
+        if rel == "src/ui/mod.rs" || rel.starts_with("src/ui/preview/") {
             continue;
         }
         let content = std::fs::read_to_string(&path).expect("读取源码失败");
         for (idx, line) in content.lines().enumerate() {
             let code = strip_line_comment(line);
             assert!(
-                !code.contains("pdf_preview"),
-                "{rel}:{} 禁止直接引用 pdf_preview（WinRT .join() 只能在 src/ui/preview.rs 的后台 worker 调用）",
+                !code.contains("pdf_preview") && !code.contains("preview::pdf"),
+                "{rel}:{} 禁止直接引用 PDF 预览内部模块（WinRT .join() 只能在 src/ui/preview/pdf/engine.rs 的后台会话线程调用）",
                 idx + 1
             );
         }

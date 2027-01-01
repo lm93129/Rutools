@@ -1,10 +1,10 @@
 //! 应用内更新详情弹窗与更新完成后变更说明弹窗。
 //!
-//! 复用 `preview.rs` 的同窗口 overlay 居中模态层风格与 `markdown_preview` 排版渲染器。
+//! 复用 `preview/dialog.rs` 的同窗口 overlay 居中模态层风格与 `preview::markdown` 排版渲染器。
 
 use cpui::{Key, Place, Ui};
 
-use super::markdown_preview;
+use super::preview::markdown;
 use crate::theme::{Tokens, font_px};
 use crate::updater::state::{JustUpdated, UpdatePhase};
 use crate::updater::{self, ReleaseEntry, UpdateStatus};
@@ -327,8 +327,8 @@ fn render_releases_scroll(
                                             .text_color(t.muted);
                                     }
                                 });
-                            let blocks = markdown_preview::parse(&entry.notes);
-                            markdown_preview::render_blocks(ui, &blocks, t);
+                            let blocks = markdown::parse(&entry.notes);
+                            markdown::render_blocks(ui, &blocks, t);
                         });
                     }
                 });

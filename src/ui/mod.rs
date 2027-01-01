@@ -4,9 +4,7 @@ pub mod about;
 mod file_view;
 mod icons;
 pub mod items;
-mod markdown_preview;
 mod palette;
-mod pdf_preview;
 mod plugin_icons;
 pub mod preview;
 mod quick_launch;
@@ -731,7 +729,7 @@ impl State {
     /// 当前搜索窗口的预览弹窗。
     fn search_preview_dialog(&mut self, ui: &mut Ui<'_>) {
         let tokens = self.tokens();
-        if preview::render_preview_dialog(ui, &self.inline_preview, &tokens) {
+        if preview::render_preview_dialog(ui, &mut self.inline_preview, &tokens) {
             self.inline_preview.close();
         }
     }
