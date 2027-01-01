@@ -7,6 +7,7 @@ pub mod fullscreen;
 pub mod icons;
 pub mod os;
 pub mod shell;
+pub mod wic;
 pub mod window;
 
 use std::ffi::OsStr;

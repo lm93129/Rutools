@@ -29,6 +29,7 @@ pub(crate) mod markdown;
 mod odf;
 mod pdf;
 mod pe;
+mod psd;
 mod rtf;
 mod state;
 mod table;

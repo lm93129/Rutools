@@ -165,7 +165,7 @@ pub fn load(path: &Path) -> PreviewState {
     } else if cert::is_cert_name(&name) {
         cert::load(path)
     } else if kind == Some(FileKind::Image) {
-        // 内置解码器不支持的图片格式（webp / tif / psd 等）同样是未知二进制。
+        // 内置解码器仍不支持的图片格式（如 AI 矢量文件）按未知二进制降级。
         hex::load(path, size)
     } else {
         sniff_unknown(path, size)

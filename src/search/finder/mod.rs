@@ -81,8 +81,9 @@ impl FileKind {
                 "ods", "csv",
             ],
             FileKind::Image => &[
-                "png", "jpg", "jpeg", "bmp", "gif", "svg", "ico", "webp", "psd", "ai", "tif",
-                "tiff", "heic",
+                "png", "jpg", "jpeg", "bmp", "gif", "svg", "ico", "webp", "psd", "psb", "ai",
+                "tif", "tiff", "heic", "heif", "hif", "avif", "tga", "qoi", "pnm", "pbm", "pgm",
+                "ppm", "dds", "hdr", "exr",
             ],
             FileKind::Video => &[
                 "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "mpg", "mpeg",
