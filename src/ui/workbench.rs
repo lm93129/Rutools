@@ -19,6 +19,11 @@ use crate::store;
 use crate::theme::{Tokens, font_px};
 use crate::updater::{self, state::UpdatePhase};
 
+/// 工作岛与顶栏搜索框的稳定控件键：侧栏展开/收起会增减同层控件、改变位置计数，
+/// 用显式 key 固定搜索框的 Id，避免输入后侧栏自动收起导致输入框失焦。
+const ISLAND_KEY: &str = "workbench-island";
+const SEARCH_KEY: &str = "workbench-search";
+
 struct TopbarOutcome {
     submitted: bool,
     toggle_sidebar: bool,
@@ -74,34 +79,35 @@ fn workbench_topbar_ui(
                 sidebar_pressed = resp.pressed();
                 sidebar_clicked = resp.clicked();
             }
-            let (search, search_box_pressed) = ui
-                .row()
-                .w_fill()
-                .h(36.0)
-                .px(12)
-                .gap(8)
-                .items_center()
-                .rounded(10.0)
-                .bg(tokens.surface)
-                .border(1.0, search_border)
-                .focus_within(|s| {
-                    s.bg(search_focus_bg)
-                        .border(1.5, tokens.primary)
-                        .ring(3.0, tokens.accent.alpha(0.16))
-                })
-                .children_with_response(|ui| {
-                    ui.icon(IconName::Search).size(14).text_color(muted);
-                    let resp = ui
-                        .text_input(search_text)
-                        .placeholder("搜索应用、文件或工具")
-                        .w_fill()
-                        .unframed()
-                        .response();
-                    if search_text.is_empty() {
-                        hint(ui, "", "Alt Space", tokens);
-                    }
-                    resp
-                });
+            let (search, search_box_pressed) = ui.key(SEARCH_KEY, |ui| {
+                ui.row()
+                    .w_fill()
+                    .h(36.0)
+                    .px(12)
+                    .gap(8)
+                    .items_center()
+                    .rounded(10.0)
+                    .bg(tokens.surface)
+                    .border(1.0, search_border)
+                    .focus_within(|s| {
+                        s.bg(search_focus_bg)
+                            .border(1.5, tokens.primary)
+                            .ring(3.0, tokens.accent.alpha(0.16))
+                    })
+                    .children_with_response(|ui| {
+                        ui.icon(IconName::Search).size(14).text_color(muted);
+                        let resp = ui
+                            .text_input(search_text)
+                            .placeholder("搜索应用、文件或工具")
+                            .w_fill()
+                            .unframed()
+                            .response();
+                        if search_text.is_empty() {
+                            hint(ui, "", "Alt Space", tokens);
+                        }
+                        resp
+                    })
+            });
             let query_changed = search.changed();
             let search_clicked = search.clicked();
             if let Some(shortcut) = focus_search
@@ -464,14 +470,15 @@ impl State {
                 // ── 右侧工作岛：冷雾陶瓷纯白浮岛 / 棱镜深空折射玻璃岛 ──
                 let outer_pad = if maximized { 6.0 } else { 8.0 };
                 let left_pad = if self.sidebar.open { 0.0 } else { outer_pad };
-                ui.column()
-                    .w_fill()
-                    .h_fill()
-                    .pt(outer_pad)
-                    .pr(outer_pad)
-                    .pb(outer_pad)
-                    .pl(left_pad)
-                    .children(|ui| {
+                ui.key(ISLAND_KEY, |ui| {
+                    ui.column()
+                        .w_fill()
+                        .h_fill()
+                        .pt(outer_pad)
+                        .pr(outer_pad)
+                        .pb(outer_pad)
+                        .pl(left_pad)
+                        .children(|ui| {
                         let island_radius = if maximized { 10.0 } else { tokens.radius_md };
                         let island = if tokens.dark {
                             ui.column()
@@ -675,6 +682,7 @@ impl State {
                                     });
                                 });
                         });
+                    });
                     });
             });
         });
@@ -2133,6 +2141,7 @@ mod tests {
     use cpui::{App, Context, FrameOutput, Offscreen, Ui};
 
     use super::super::MAIN_SIZE;
+    use super::ISLAND_KEY;
     use super::workbench_topbar_ui;
     use super::{featured_dock, recommended};
     use crate::plugins::PLUGINS;
@@ -2193,6 +2202,85 @@ mod tests {
         ctx.input.released = true;
         ctx.input.down = false;
         step(ctx, target, app, now + Duration::from_millis(16))
+    }
+
+    /// 顶栏 + 侧栏条件分支的控件树：与主界面一致，侧栏展开时才在工作岛前声明。
+    struct IslandHarness {
+        search: String,
+        sidebar_open: bool,
+        collapsed_after_typing: bool,
+    }
+
+    impl App for IslandHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let tokens = at(DEFAULT_THEME).tokens;
+            ui.row().fill().gap(0).items_stretch().children(|ui| {
+                if self.sidebar_open {
+                    ui.column().w(160.0).children(|ui| {
+                        ui.text("主页");
+                    });
+                }
+                ui.key(ISLAND_KEY, |ui| {
+                    ui.column().w_fill().h_fill().children(|ui| {
+                        let outcome = workbench_topbar_ui(
+                            ui,
+                            &mut self.search,
+                            self.sidebar_open,
+                            false,
+                            None,
+                            &tokens,
+                        );
+                        // 真实主界面在顶栏返回后看到首个字符就自动收起侧栏。
+                        if outcome.query_changed && self.sidebar_open {
+                            self.sidebar_open = false;
+                            self.collapsed_after_typing = true;
+                            ui.request_repaint();
+                        }
+                    });
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn topbar_search_keeps_focus_after_typing_when_sidebar_collapses() {
+        let tokens = at(DEFAULT_THEME).tokens;
+        let mut target = Offscreen::new(MAIN_SIZE.0, MAIN_SIZE.1, 1.0).unwrap();
+        let mut ctx = Context::new(tokens.cpui());
+        let mut app = IslandHarness {
+            search: String::new(),
+            sidebar_open: true,
+            collapsed_after_typing: false,
+        };
+        let t0 = Instant::now();
+        ctx.input.time = Some(t0);
+        let _ = ctx.frame(&mut target, &mut app);
+
+        // 点击顶栏搜索框取得焦点（侧栏展开时搜索框位于侧栏右侧）。
+        ctx.input.pointer = Some((300.0, 24.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.input.time = Some(t0 + Duration::from_millis(16));
+        let _ = ctx.frame(&mut target, &mut app);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.input.time = Some(t0 + Duration::from_millis(32));
+        let _ = ctx.frame(&mut target, &mut app);
+
+        // 输入第一个字母：进入搜索态，侧栏自动收起，控件树的位置计数随之改变。
+        ctx.input.text.push('a');
+        ctx.input.time = Some(t0 + Duration::from_millis(48));
+        let _ = ctx.frame(&mut target, &mut app);
+        assert!(app.collapsed_after_typing, "输入后侧栏应收起");
+        assert_eq!(app.search, "a");
+
+        // 侧栏收起后的下一帧：焦点必须仍在搜索框，第二个字母无需再次点击即可输入。
+        ctx.input.time = Some(t0 + Duration::from_millis(64));
+        let _ = ctx.frame(&mut target, &mut app);
+        ctx.input.text.push('b');
+        ctx.input.time = Some(t0 + Duration::from_millis(80));
+        let _ = ctx.frame(&mut target, &mut app);
+        assert_eq!(app.search, "ab", "侧栏收起后搜索框应保持焦点");
     }
 
     #[test]
