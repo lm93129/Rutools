@@ -6,18 +6,18 @@
 //!
 //! WinRT 的 .join() 会阻塞线程，因此所有调用都在 PDF worker 线程上执行，绝不能在 UI 线程执行。
 
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 
 use cpui::{Bitmap, Waker};
 use windows::Data::Pdf::{PdfDocument, PdfPage, PdfPageRenderOptions};
 use windows::Storage::FileAccessMode;
-use windows::Storage::StorageFile;
 use windows::Storage::Streams::{DataReader, IRandomAccessStream, InMemoryRandomAccessStream};
 use windows::Win32::System::WinRT::CreateRandomAccessStreamOnFile;
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::PCWSTR;
 
 /// 单页在 PDF 中的逻辑尺寸（Windows.Data.Pdf 以 DIP 计，已应用页面旋转）。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -37,6 +37,15 @@ const FALLBACK_PAGE: PdfPageSize = PdfPageSize {
     width: 794.0,
     height: 1123.0,
 };
+const MAX_PDF_PAGES: usize = 20_000;
+const MAX_META_SCAN_PAGES: usize = 2_000;
+const MAX_PAGE_SIDE_DIP: f32 = 20_000.0;
+const MAX_RENDER_HEIGHT: u32 = 4096;
+const MAX_RENDER_PIXELS: u64 = 16_000_000;
+const MAX_PNG_BYTES: u64 = 32 * 1024 * 1024;
+const S_OK: i32 = 0;
+const S_FALSE: i32 = 1;
+const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PdfPreviewError {
@@ -59,11 +68,32 @@ impl PdfPreviewError {
     }
 }
 
-/// WinRT 需要调用线程进入 COM apartment；PDF 线程可能还没有。
-fn ensure_apartment() {
-    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
-    // SAFETY: 仅在当前 PDF worker 线程初始化 COM MTA，S_FALSE / RPC_E_CHANGED_MODE 均安全忽略。
-    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+/// 当前线程的 COM MTA 生命周期守卫；若已在 STA 模式下则拒绝进入以避免阻塞 `.join()` 死锁。
+struct ComGuard(bool);
+
+impl ComGuard {
+    fn enter_mta() -> Result<Self, PdfPreviewError> {
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+        // SAFETY: 在当前线程初始化 COM MTA，返回 S_OK/S_FALSE 时由 Drop 配对 CoUninitialize。
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        match hr.0 {
+            S_OK | S_FALSE => Ok(Self(true)),
+            RPC_E_CHANGED_MODE => Err(PdfPreviewError::Unreadable),
+            _ => Err(PdfPreviewError::Unreadable),
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            use windows::Win32::System::Com::CoUninitialize;
+            // SAFETY: 与成功的 CoInitializeEx 配对，且声明顺序保证所有 WinRT 对象先于本守卫释放。
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
 }
 
 fn classify(error: &windows::core::Error) -> PdfPreviewError {
@@ -75,89 +105,118 @@ fn classify(error: &windows::core::Error) -> PdfPreviewError {
     }
 }
 
-/// 转成以 0 结尾的 UTF-16 路径；超过 MAX_PATH 时补 `\\?\` 前缀（用于流式打开）。
-fn wide_path(path: &Path) -> Vec<u16> {
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if wide.len() >= 260
-        && !wide.starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16])
-        && let Ok(absolute) = std::path::absolute(path)
-    {
-        let mut prefixed: Vec<u16> = "\\\\?\\".encode_utf16().collect();
-        prefixed.extend(absolute.as_os_str().encode_wide());
-        wide = prefixed;
-    }
-    wide.push(0);
-    wide
-}
-
-/// 打开 PDF。路径达到 MAX_PATH 时 `StorageFile` 会拒绝，改为把文件流交给引擎。
+/// 打开 PDF。统一使用 `CreateRandomAccessStreamOnFile` 与扩展长路径，
+/// 避免 `StorageFile::GetFileFromPathAsync` 拒绝 `\\?\` 前缀、相对路径与正斜杠路径。
+/// 调用方必须已持有 `ComGuard`。
 fn open_document(path: &Path) -> Result<PdfDocument, PdfPreviewError> {
-    ensure_apartment();
-    let opened = if path.as_os_str().encode_wide().count() >= 260 {
-        let wide = wide_path(path);
-        // SAFETY: wide 以 0 结尾，仅在本线程读取；`\\?\` 前缀允许超过 MAX_PATH 的路径。
-        let stream: IRandomAccessStream = unsafe {
-            CreateRandomAccessStreamOnFile(PCWSTR(wide.as_ptr()), FileAccessMode::Read.0 as u32)
-        }
-        .map_err(|error| classify(&error))?;
-        PdfDocument::LoadFromStreamAsync(&stream)
-    } else {
-        let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path.as_os_str()))
-            .and_then(|op| op.join())
-            .map_err(|error| classify(&error))?;
-        PdfDocument::LoadFromFileAsync(&file)
-    };
-    opened
+    let wide = crate::platform::extended_wide_path(path);
+    // SAFETY: wide 以 0 结尾，仅在本线程读取；扩展路径前缀兼容长路径、UNC 与常规绝对路径。
+    let stream: IRandomAccessStream = unsafe {
+        CreateRandomAccessStreamOnFile(PCWSTR(wide.as_ptr()), FileAccessMode::Read.0 as u32)
+    }
+    .map_err(|error| classify(&error))?;
+    PdfDocument::LoadFromStreamAsync(&stream)
         .and_then(|op| op.join())
         .map_err(|error| classify(&error))
 }
 
-/// 读取页数和每页尺寸；单页尺寸失败时用 A4 兜底，避免整份文档打不开。
-fn read_meta(doc: &PdfDocument) -> Result<PdfMeta, PdfPreviewError> {
-    let page_count = doc.PageCount().map_err(|error| classify(&error))? as usize;
-    if page_count == 0 {
+fn sanitize_page_size(width: f32, height: f32) -> PdfPageSize {
+    if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
+        PdfPageSize {
+            width: width.clamp(1.0, MAX_PAGE_SIDE_DIP),
+            height: height.clamp(1.0, MAX_PAGE_SIDE_DIP),
+        }
+    } else {
+        FALLBACK_PAGE
+    }
+}
+
+/// 读取页数和每页尺寸；限制最大页数与逐页探测数量，单页失败或异常尺寸时用兜底值。
+fn read_meta(doc: &PdfDocument, cancel: &AtomicBool) -> Result<PdfMeta, PdfPreviewError> {
+    let raw_count = doc.PageCount().map_err(|error| classify(&error))? as usize;
+    if raw_count == 0 {
         return Err(PdfPreviewError::Empty);
     }
+    let page_count = raw_count.min(MAX_PDF_PAGES);
+    let scan_count = page_count.min(MAX_META_SCAN_PAGES);
     let mut pages = Vec::with_capacity(page_count);
-    for index in 0..page_count {
-        let (width, height) = match doc.GetPage(index as u32).and_then(|page| page.Size()) {
-            Ok(size) => (size.Width, size.Height),
-            Err(_) => (FALLBACK_PAGE.width, FALLBACK_PAGE.height),
+    for index in 0..scan_count {
+        if index % 32 == 0 && cancel.load(Ordering::Relaxed) {
+            return Err(PdfPreviewError::Unreadable);
+        }
+        let page_size = match doc.GetPage(index as u32).and_then(|page| page.Size()) {
+            Ok(size) => sanitize_page_size(size.Width, size.Height),
+            Err(_) => FALLBACK_PAGE,
         };
-        pages.push(PdfPageSize {
-            width: width.max(1.0),
-            height: height.max(1.0),
-        });
+        pages.push(page_size);
     }
+    let filler = pages.first().copied().unwrap_or(FALLBACK_PAGE);
+    pages.resize(page_count, filler);
     Ok(PdfMeta { page_count, pages })
 }
 
 /// 打开 PDF 并读取元数据（不渲染任何页面）。
 pub(super) fn open_meta(path: &Path) -> Result<PdfMeta, PdfPreviewError> {
+    let _com = ComGuard::enter_mta()?;
     let doc = open_document(path)?;
-    read_meta(&doc)
+    read_meta(&doc, &AtomicBool::new(false))
+}
+
+fn clamp_render_size(page_size: PdfPageSize, width: u32) -> (u32, u32) {
+    let mut dest_w = f64::from(width.max(1));
+    let mut dest_h = (dest_w * f64::from(page_size.height) / f64::from(page_size.width))
+        .round()
+        .max(1.0);
+    if dest_h > f64::from(MAX_RENDER_HEIGHT) {
+        let scale = f64::from(MAX_RENDER_HEIGHT) / dest_h;
+        dest_w = (dest_w * scale).max(1.0);
+        dest_h = f64::from(MAX_RENDER_HEIGHT);
+    }
+    if dest_w * dest_h > MAX_RENDER_PIXELS as f64 {
+        let scale = (MAX_RENDER_PIXELS as f64 / (dest_w * dest_h)).sqrt();
+        dest_w = (dest_w * scale).max(1.0);
+        dest_h = (dest_h * scale).max(1.0);
+    }
+    (
+        dest_w.round().max(1.0) as u32,
+        (dest_h.round().max(1.0) as u32).clamp(1, MAX_RENDER_HEIGHT),
+    )
 }
 
 fn render_page(page: &PdfPage, width: u32) -> Result<Bitmap, String> {
+    let page_size = page
+        .Size()
+        .map(|s| sanitize_page_size(s.Width, s.Height))
+        .unwrap_or(FALLBACK_PAGE);
+    let (dest_w, dest_h) = clamp_render_size(page_size, width);
     let stream = InMemoryRandomAccessStream::new().map_err(|error| error.to_string())?;
     let options = PdfPageRenderOptions::new().map_err(|error| error.to_string())?;
     options
-        .SetDestinationWidth(width)
+        .SetDestinationWidth(dest_w)
+        .map_err(|error| error.to_string())?;
+    options
+        .SetDestinationHeight(dest_h)
         .map_err(|error| error.to_string())?;
     page.RenderWithOptionsToStreamAsync(&stream, &options)
         .and_then(|op| op.join())
         .map_err(|error| error.to_string())?;
-    let size = u32::try_from(stream.Size().map_err(|error| error.to_string())?)
-        .map_err(|_| "PDF 页面图像过大".to_string())?;
+    let stream_size = stream.Size().map_err(|error| error.to_string())?;
+    if stream_size == 0 || stream_size > MAX_PNG_BYTES {
+        return Err("PDF 页面图像过大".to_string());
+    }
+    let size = stream_size as u32;
     let input = stream
         .GetInputStreamAt(0)
         .map_err(|error| error.to_string())?;
     let reader = DataReader::CreateDataReader(&input).map_err(|error| error.to_string())?;
-    reader
+    let loaded = reader
         .LoadAsync(size)
         .map_err(|error| error.to_string())?
         .join()
         .map_err(|error| error.to_string())?;
+    if loaded != size {
+        return Err("PDF 页面图像读取不完整".to_string());
+    }
     let mut png = vec![0u8; size as usize];
     reader
         .ReadBytes(&mut png)
@@ -178,12 +237,16 @@ pub(super) enum PdfEvent {
         width: u32,
         result: Result<Bitmap, String>,
     },
+    /// 请求的宽度已过期，后台直接跳过以释放前端 pending 槽位。
+    Skipped { page: usize, width: u32 },
 }
 
 /// 一个打开的 PDF 会话：文档对象留在后台线程上，按请求逐页渲染。
 pub(super) struct PdfSession {
     requests: Sender<PdfRequest>,
     events: Receiver<PdfEvent>,
+    cancel: Arc<AtomicBool>,
+    latest_width: Arc<AtomicU32>,
 }
 
 impl PdfSession {
@@ -191,16 +254,27 @@ impl PdfSession {
     pub(super) fn spawn(path: PathBuf, waker: Waker) -> Self {
         let (request_tx, request_rx) = mpsc::channel::<PdfRequest>();
         let (event_tx, event_rx) = mpsc::channel::<PdfEvent>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let latest_width = Arc::new(AtomicU32::new(0));
+        let thread_cancel = cancel.clone();
+        let thread_width = latest_width.clone();
         let _ = thread::Builder::new()
             .name("rutools-pdf".into())
-            .spawn(move || run_session(path, request_rx, event_tx, waker));
+            .spawn(move || run_session(path, request_rx, event_tx, waker, thread_cancel, thread_width));
         Self {
             requests: request_tx,
             events: event_rx,
+            cancel,
+            latest_width,
         }
     }
 
-    /// 请求渲染某一页（宽度为像素）；结果以 `PdfEvent::Rendered` 返回。
+    /// 告知后台线程当前最新目标宽度，用于快速跳过排队中的旧宽度请求。
+    pub(super) fn set_target_width(&self, width: u32) {
+        self.latest_width.store(width, Ordering::Relaxed);
+    }
+
+    /// 请求渲染某一页（宽度为像素）；结果以 `PdfEvent::Rendered` 或 `Skipped` 返回。
     pub(super) fn request(&self, page: usize, width: u32) {
         let _ = self.requests.send(PdfRequest::Render { page, width });
     }
@@ -210,23 +284,53 @@ impl PdfSession {
     }
 }
 
+impl Drop for PdfSession {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
 fn run_session(
     path: PathBuf,
     requests: Receiver<PdfRequest>,
     events: Sender<PdfEvent>,
     waker: Waker,
+    cancel: Arc<AtomicBool>,
+    latest_width: Arc<AtomicU32>,
 ) {
-    let opened = open_document(&path).and_then(|doc| read_meta(&doc).map(|meta| (doc, meta)));
+    let Ok(_com) = ComGuard::enter_mta() else {
+        let _ = events.send(PdfEvent::Opened(Err(PdfPreviewError::Unreadable)));
+        waker.wake();
+        return;
+    };
+    let opened = open_document(&path).and_then(|doc| read_meta(&doc, &cancel).map(|meta| (doc, meta)));
     match opened {
         Ok((doc, meta)) => {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
             if events.send(PdfEvent::Opened(Ok(meta))).is_err() {
                 return;
             }
             waker.wake();
             while let Ok(PdfRequest::Render { page, width }) = requests.recv() {
-                let result = doc
-                    .GetPage(page as u32)
-                    .map_err(|error| format!("无法读取第 {} 页：{error}", page + 1))
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let latest = latest_width.load(Ordering::Relaxed);
+                if latest != 0 && width != latest {
+                    if events.send(PdfEvent::Skipped { page, width }).is_err() {
+                        break;
+                    }
+                    waker.wake();
+                    continue;
+                }
+                let result = u32::try_from(page)
+                    .map_err(|_| format!("页码超出范围：{}", page + 1))
+                    .and_then(|index| {
+                        doc.GetPage(index)
+                            .map_err(|error| format!("无法读取第 {} 页：{error}", page + 1))
+                    })
                     .and_then(|page| render_page(&page, width));
                 if events
                     .send(PdfEvent::Rendered {
@@ -242,8 +346,10 @@ fn run_session(
             }
         }
         Err(error) => {
-            let _ = events.send(PdfEvent::Opened(Err(error)));
-            waker.wake();
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = events.send(PdfEvent::Opened(Err(error)));
+                waker.wake();
+            }
         }
     }
 }
@@ -437,5 +543,39 @@ mod tests {
         let meta = open_meta(&long_path).unwrap();
         assert_eq!(meta.page_count, 1);
         let _ = std::fs::remove_dir_all(&long_dir);
+    }
+
+    #[test]
+    fn narrow_tall_page_clamps_render_height() {
+        let dir = std::env::temp_dir().join(format!("rt-pdf-tall-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tall.pdf");
+        write_pdf(&path, 1, 10, 20_000);
+        let session = PdfSession::spawn(path, Waker::new(|| {}));
+        let _ = wait_opened(&session).unwrap();
+        session.request(0, 640);
+        let (page, _, result) = wait_rendered(&session);
+        assert_eq!(page, 0);
+        let bitmap = result.unwrap();
+        let (_, h) = bitmap.size();
+        assert!(h <= MAX_RENDER_HEIGHT, "渲染高度应受上限限制，实际 {h}");
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extended_prefix_and_slash_paths_open_normally() {
+        let dir = std::env::temp_dir().join(format!("rt-pdf-paths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.pdf");
+        write_pdf(&path, 1, 200, 100);
+        let abs = std::path::absolute(&path).unwrap();
+        let prefixed = PathBuf::from(format!(r"\\?\{}", abs.display()));
+        assert_eq!(open_meta(&prefixed).unwrap().page_count, 1);
+        let slashed = PathBuf::from(abs.to_string_lossy().replace('\\', "/"));
+        assert_eq!(open_meta(&slashed).unwrap().page_count, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -229,13 +229,17 @@ fn query_translations(buffer: &[u32]) -> Vec<(u16, u16)> {
     let available = available_bytes(buffer, pointer);
     let bytes = (len as usize).min(available);
     let count = bytes / 4;
-    // SAFETY: pointer 指向 buffer 内至少 bytes 字节的数据（由 available 限制）。
-    let words = unsafe { std::slice::from_raw_parts(pointer.cast::<u16>(), count * 2) };
-    words
-        .as_chunks::<2>()
+    // SAFETY: pointer 指向 buffer 内至少 bytes 字节的数据（由 available 限制），按 u8 读取无对齐要求。
+    let raw = unsafe { std::slice::from_raw_parts(pointer, count * 4) };
+    raw.as_chunks::<4>()
         .0
         .iter()
-        .map(|pair| (pair[0], pair[1]))
+        .map(|chunk| {
+            (
+                u16::from_ne_bytes([chunk[0], chunk[1]]),
+                u16::from_ne_bytes([chunk[2], chunk[3]]),
+            )
+        })
         .collect()
 }
 
@@ -244,19 +248,28 @@ fn query_string(buffer: &[u32], sub: &str) -> Option<String> {
     let (pointer, _len) = query(buffer, sub)?;
     let available = available_bytes(buffer, pointer);
     let max_chars = (available / 2).min(1024);
-    // SAFETY: pointer 指向 buffer 内可读区域，max_chars 按剩余字节数截断。
-    let chars = unsafe { std::slice::from_raw_parts(pointer.cast::<u16>(), max_chars) };
-    let end = chars.iter().position(|&c| c == 0).unwrap_or(chars.len());
-    let text = String::from_utf16_lossy(&chars[..end]).trim().to_string();
+    // SAFETY: pointer 指向 buffer 内可读区域，max_chars 按剩余字节数截断，按 u8 读取无对齐要求。
+    let raw = unsafe { std::slice::from_raw_parts(pointer, max_chars * 2) };
+    let mut chars = Vec::with_capacity(max_chars);
+    for chunk in raw.as_chunks::<2>().0 {
+        let unit = u16::from_ne_bytes([chunk[0], chunk[1]]);
+        if unit == 0 {
+            break;
+        }
+        chars.push(unit);
+    }
+    let text = String::from_utf16_lossy(&chars).trim().to_string();
     (!text.is_empty()).then_some(text)
 }
 
 fn available_bytes(buffer: &[u32], pointer: *const u8) -> usize {
     let base = buffer.as_ptr() as usize;
     let at = pointer as usize;
+    if at < base {
+        return 0;
+    }
     let total = buffer.len().saturating_mul(4);
-    let offset = at.saturating_sub(base);
-    total.saturating_sub(offset)
+    total.saturating_sub(at - base)
 }
 
 /// 读取 VS_FIXEDFILEINFO 的四个版本字段（偏移见结构定义：FileVersionMS/LS、ProductVersionMS/LS）。
@@ -361,5 +374,16 @@ mod tests {
             || !info.product_name.is_empty()
             || !info.company.is_empty();
         assert!(has_text, "应能读到至少一个字符串字段");
+    }
+
+    #[test]
+    fn available_bytes_rejects_pointer_before_buffer() {
+        let buffer = [0u32; 8];
+        let before = (buffer.as_ptr() as usize - 4) as *const u8;
+        assert_eq!(available_bytes(&buffer, before), 0);
+        let inside = buffer.as_ptr().cast::<u8>().wrapping_add(8);
+        assert_eq!(available_bytes(&buffer, inside), 24);
+        let after = buffer.as_ptr().cast::<u8>().wrapping_add(64);
+        assert_eq!(available_bytes(&buffer, after), 0);
     }
 }

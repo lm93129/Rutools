@@ -88,13 +88,7 @@ fn wide_str(s: &str) -> Vec<u16> {
 }
 
 fn long_path(path: &Path) -> Vec<u16> {
-    let text = path.to_string_lossy();
-    if text.starts_with(r"\\?\") {
-        return wide(path.as_os_str());
-    }
-    let mut s = std::ffi::OsString::from(r"\\?\");
-    s.push(path.as_os_str());
-    wide(s.as_os_str())
+    crate::platform::extended_wide_path(path)
 }
 
 unsafe extern "system" fn overlay_proc(
@@ -155,6 +149,7 @@ struct Overlay {
     hwnd: Hwnd,
     owner: Hwnd,
     visible: bool,
+    last_rect: Option<(i32, i32, i32, i32)>,
 }
 
 impl Overlay {
@@ -187,21 +182,35 @@ impl Overlay {
             hwnd,
             owner,
             visible: false,
+            last_rect: None,
         })
     }
 
-    /// 把覆盖窗放到主窗口客户区的 `(x, y, w, h)`（物理像素）位置并显示。
-    fn place(&mut self, x: i32, y: i32, w: i32, h: i32) {
+    /// 把覆盖窗放到主窗口客户区的 `(x, y, w, h)`（物理像素）位置并显示；位置或可见性变化时返回 true。
+    fn place(&mut self, x: i32, y: i32, w: i32, h: i32) -> bool {
         let mut origin = Point { x: 0, y: 0 };
         // SAFETY: origin 是可写点；用主窗口客户区原点换算屏幕坐标。
         unsafe {
             let _ = ClientToScreen(self.owner, &mut origin);
-            if !self.visible {
+        }
+        let target = (origin.x + x, origin.y + y, w.max(1), h.max(1));
+        let was_visible = self.visible;
+        if !self.visible {
+            // SAFETY: 显示覆盖窗口且不抢焦点。
+            unsafe {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             }
-            let _ = MoveWindow(self.hwnd, origin.x + x, origin.y + y, w.max(1), h.max(1), 1);
+            self.visible = true;
         }
-        self.visible = true;
+        let moved = self.last_rect != Some(target);
+        if moved {
+            // SAFETY: 移动并调整自建覆盖窗口尺寸。
+            unsafe {
+                let _ = MoveWindow(self.hwnd, target.0, target.1, target.2, target.3, 1);
+            }
+            self.last_rect = Some(target);
+        }
+        !was_visible || moved
     }
 
     fn hide(&mut self) {
@@ -211,6 +220,7 @@ impl Overlay {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
             self.visible = false;
+            self.last_rect = None;
         }
     }
 }
@@ -394,7 +404,16 @@ impl MfPlay {
         set_waker(waker);
         let api = mf_api().ok_or_else(|| "系统缺少 Media Foundation".to_string())?;
         let overlay = Overlay::create(owner)?;
-        let long = path.as_os_str().encode_wide().count() >= 260;
+        let abs_len = std::path::absolute(path).map_or_else(
+            |_| path.as_os_str().encode_wide().count(),
+            |p| p.as_os_str().encode_wide().count(),
+        );
+        let has_extended = path
+            .as_os_str()
+            .encode_wide()
+            .take(4)
+            .eq([b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]);
+        let long = abs_len >= 260 || has_extended;
         let url = if long {
             Vec::new()
         } else {
@@ -612,7 +631,15 @@ impl MfPlay {
             overlay.hide();
             return;
         }
-        overlay.place(x, y, w, h);
+        if overlay.place(x, y, w, h)
+            && let Some(player) = &self.player
+        {
+            // SAFETY: IMFPMediaPlayer::UpdateVideo 位于虚表索引 32，位置或尺寸变化后刷新视频输出。
+            unsafe {
+                let update: PlayFn = slot(player.raw(), 32);
+                let _ = update(player.raw());
+            }
+        }
     }
 
     pub(super) fn shutdown(&mut self) {

@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use super::super::com::ComGuard;
 use super::audio_out::AudioSink;
 use super::clock::Clock;
 use super::source::{Frame, Media};
@@ -62,7 +63,7 @@ impl Player {
             .video
             .as_ref()
             .map(|v| v.frame_rate.as_f64())
-            .filter(|f| *f > 0.0)
+            .filter(|f| f.is_finite() && *f > 0.0)
             .unwrap_or(25.0);
         let shared = Arc::new(Shared {
             ctl: Mutex::new(Ctl {
@@ -146,9 +147,14 @@ impl Player {
 }
 
 impl Drop for Player {
-    /// 只设置停止标记，不 join 线程（大文件跳转可能长时间占用线程）；
-    /// 线程自行退出后释放资源。
+    /// 只设置停止与静音标记，不 join 线程（大文件跳转可能长时间占用线程）；
+    /// 立即静音可避免切歌时旧音频线程与新文件叠音。
     fn drop(&mut self) {
+        {
+            let mut c = lock(&self.shared.ctl);
+            c.playing = false;
+            c.muted = true;
+        }
         self.shared.stop.store(true, Ordering::Relaxed);
         self.threads.clear();
     }
@@ -173,12 +179,15 @@ fn video_loop(s: &Shared, media: &Media) {
             next = pos;
         }
         let full = lock(&s.queue).len() >= AHEAD;
-        if full || next >= s.duration {
+        if full || (s.duration > 0.0 && next >= s.duration) {
             std::thread::sleep(Duration::from_millis(if playing { 3 } else { 15 }));
             continue;
         }
         let idx = (next / fd + 1e-6).floor();
         let Ok(mut f) = media.frame_at((idx + 0.5) * fd) else {
+            if s.duration <= 0.0 {
+                std::thread::sleep(Duration::from_millis(15));
+            }
             next = (idx + 1.0) * fd;
             continue;
         };
@@ -241,6 +250,8 @@ fn map_channels(src: &[f32], from: usize, to: usize) -> Vec<f32> {
 }
 
 fn clock_loop(s: &Shared, media: &Media, mut sink: Box<dyn AudioSink>) {
+    // 独立时钟线程初始化 COM MTA，并确保 sink 在 CoUninitialize 前释放。
+    let _com = ComGuard::init_mta();
     let audio_channels = media.info().audio().map(|a| a.channels as usize);
     let rate = sink.sample_rate();
     let out_ch = sink.channels() as usize;
@@ -298,10 +309,10 @@ fn clock_loop(s: &Shared, media: &Media, mut sink: Box<dyn AudioSink>) {
             sink.pause(!want_play);
             playing = want_play;
         }
-        if playing && let Some(mc) = audio_channels {
+        if playing && out_ch > 0 && let Some(mc) = audio_channels {
             loop {
                 if pending.is_empty() {
-                    if next_sample as f64 / rate as f64 >= s.duration {
+                    if s.duration > 0.0 && next_sample as f64 / rate as f64 >= s.duration {
                         break;
                     }
                     match media.audio(next_sample, AUDIO_CHUNK, rate) {
@@ -316,7 +327,8 @@ fn clock_loop(s: &Shared, media: &Media, mut sink: Box<dyn AudioSink>) {
                     }
                 }
                 let w = sink.write(&pending);
-                pending.drain(..w * out_ch);
+                let consumed = w.saturating_mul(out_ch).min(pending.len());
+                pending.drain(..consumed);
                 if !pending.is_empty() {
                     break;
                 }
@@ -325,7 +337,7 @@ fn clock_loop(s: &Shared, media: &Media, mut sink: Box<dyn AudioSink>) {
         let mut pos = pos_now(&*sink, anchor_at, anchor, anchor_played).max(0.0);
         let mut c = lock(&s.ctl);
         if c.seek.is_none() {
-            if playing && pos >= s.duration {
+            if playing && s.duration > 0.0 && pos >= s.duration {
                 if looping {
                     c.seek = Some(0.0);
                     c.generation += 1;
@@ -347,4 +359,5 @@ fn clock_loop(s: &Shared, media: &Media, mut sink: Box<dyn AudioSink>) {
             20
         }));
     }
+    drop(sink);
 }

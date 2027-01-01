@@ -6,6 +6,9 @@ use std::path::Path;
 
 use flate2::read::ZlibDecoder;
 
+const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_ZIP_DECOMPRESS: usize = 256 * 1024 * 1024;
+
 pub(super) struct PsdImage {
     pub width: u32,
     pub height: u32,
@@ -55,7 +58,17 @@ impl<'a> Reader<'a> {
 }
 
 pub(super) fn decode(path: &Path, max_side: u32, max_pixels: u64) -> Result<PsdImage, String> {
-    let data = std::fs::read(path).map_err(|error| format!("无法读取 PSD 文件：{error}"))?;
+    let file =
+        std::fs::File::open(path).map_err(|error| format!("无法读取 PSD 文件：{error}"))?;
+    let mut data = Vec::new();
+    file.take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut data)
+        .map_err(|error| format!("无法读取 PSD 文件：{error}"))?;
+    if data.len() as u64 > MAX_FILE_BYTES {
+        return Err(
+            "图片文件超过 20 MB，已跳过解码以防卡顿；请按 Enter 用系统看图打开。".to_string(),
+        );
+    }
     decode_bytes(&data, max_side, max_pixels)
 }
 
@@ -101,9 +114,9 @@ fn decode_bytes(data: &[u8], max_side: u32, max_pixels: u64) -> Result<PsdImage,
     if channels < base {
         return Err("PSD 通道数不足".to_string());
     }
-    // 颜色模式数据：索引色的调色板在这里。
+    // 颜色模式数据：索引色的调色板在这里（零拷贝借用）。
     let color_len = reader.u32()? as usize;
-    let palette = reader.take(color_len)?.to_vec();
+    let palette = reader.take(color_len)?;
     // 图像资源（跳过）。
     let resources_len = reader.u32()?;
     reader.skip(resources_len as u64)?;
@@ -120,19 +133,29 @@ fn decode_bytes(data: &[u8], max_side: u32, max_pixels: u64) -> Result<PsdImage,
     let row_bytes = width
         .checked_mul(bytes_per_sample)
         .ok_or_else(|| "PSD 行宽溢出".to_string())?;
-    let planes = base + usize::from(channels > base);
+    let pixel_count = width
+        .checked_mul(height)
+        .ok_or_else(|| "PSD 图像像素数溢出".to_string())?;
+    let rgba_bytes = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| "PSD 图像数据过大".to_string())?;
+    // CMYK 渲染只使用前 4 通道，避免白白解码未使用的第 5 通道。
+    let planes = if mode == 4 {
+        4
+    } else {
+        base + usize::from(channels > base)
+    };
     let mut planes_data: Vec<Vec<u8>> = Vec::with_capacity(planes);
     match compression {
         0 => {
+            let plane_bytes = pixel_count
+                .checked_mul(bytes_per_sample)
+                .ok_or_else(|| "PSD 通道数据过大".to_string())?;
             for channel in 0..channels {
-                let plane_bytes = reader.take(
-                    (width * height)
-                        .checked_mul(bytes_per_sample)
-                        .ok_or_else(|| "PSD 通道数据过大".to_string())?,
-                )?;
+                let raw_plane = reader.take(plane_bytes)?;
                 if channel < planes {
-                    let mut plane = Vec::with_capacity(width * height);
-                    for sample in plane_bytes.chunks_exact(bytes_per_sample) {
+                    let mut plane = Vec::with_capacity(pixel_count);
+                    for sample in raw_plane.chunks_exact(bytes_per_sample) {
                         plane.push(sample[0]);
                     }
                     planes_data.push(plane);
@@ -151,8 +174,7 @@ fn decode_bytes(data: &[u8], max_side: u32, max_pixels: u64) -> Result<PsdImage,
             )?;
             let mut row = vec![0u8; row_bytes];
             for channel in 0..channels {
-                let mut plane =
-                    Vec::with_capacity(if channel < planes { width * height } else { 0 });
+                let mut plane = Vec::with_capacity(if channel < planes { pixel_count } else { 0 });
                 for y in 0..height {
                     let offset = (channel * height + y) * entry;
                     let compressed_len = if psb {
@@ -183,25 +205,28 @@ fn decode_bytes(data: &[u8], max_side: u32, max_pixels: u64) -> Result<PsdImage,
             let plane_bytes = row_bytes
                 .checked_mul(height)
                 .ok_or_else(|| "PSD 通道数据过大".to_string())?;
-            let expected = channels
+            let needed = planes
                 .checked_mul(plane_bytes)
                 .ok_or_else(|| "PSD 图像数据过大".to_string())?;
-            let remaining = &data[reader.pos..];
-            let mut decoder = ZlibDecoder::new(remaining);
-            let mut raw = Vec::with_capacity(expected.min(64 << 20));
-            decoder
-                .by_ref()
-                .take(expected as u64 + 1)
-                .read_to_end(&mut raw)
-                .map_err(|error| format!("PSD 解压失败：{error}"))?;
-            if raw.len() != expected {
-                return Err("PSD ZIP 数据长度不符".to_string());
+            if needed > MAX_ZIP_DECOMPRESS {
+                return Err("PSD ZIP 解压数据过大，已跳过解码以防内存溢出。".to_string());
             }
-            for channel in 0..planes {
-                let start = channel * plane_bytes;
-                let mut plane = Vec::with_capacity(width * height);
-                for sample in raw[start..start + plane_bytes].chunks_exact(bytes_per_sample) {
-                    plane.push(sample[0]);
+            let remaining = &data[reader.pos..];
+            let mut limited = ZlibDecoder::new(remaining).take(needed as u64);
+            let mut row_buf = vec![0u8; row_bytes];
+            for _ in 0..planes {
+                let mut plane = Vec::with_capacity(pixel_count);
+                for _ in 0..height {
+                    limited.read_exact(&mut row_buf).map_err(|error| {
+                        if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                            "PSD ZIP 数据长度不符".to_string()
+                        } else {
+                            format!("PSD 解压失败：{error}")
+                        }
+                    })?;
+                    for sample in row_buf.chunks_exact(bytes_per_sample) {
+                        plane.push(sample[0]);
+                    }
                 }
                 planes_data.push(plane);
             }
@@ -210,7 +235,7 @@ fn decode_bytes(data: &[u8], max_side: u32, max_pixels: u64) -> Result<PsdImage,
         other => return Err(format!("未知的 PSD 压缩方式 {other}")),
     }
 
-    let mut rgba = vec![255u8; width * height * 4];
+    let mut rgba = vec![255u8; rgba_bytes];
     match mode {
         1 => {
             let gray = &planes_data[0];
@@ -228,16 +253,15 @@ fn decode_bytes(data: &[u8], max_side: u32, max_pixels: u64) -> Result<PsdImage,
         }
         2 => {
             let indices = &planes_data[0];
-            if palette.len() < 3 {
-                return Err("索引色 PSD 缺少调色板".to_string());
+            // PSD 规范中索引色调色板采用非交错平面存储：256B R、256B G、256B B。
+            if palette.len() < 768 {
+                return Err("索引色 PSD 调色板不完整".to_string());
             }
             for (index, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let at = indices[index] as usize * 3;
-                if at + 2 < palette.len() {
-                    px[0] = palette[at];
-                    px[1] = palette[at + 1];
-                    px[2] = palette[at + 2];
-                }
+                let i = indices[index] as usize;
+                px[0] = palette[i];
+                px[1] = palette[256 + i];
+                px[2] = palette[512 + i];
             }
             if let Some(alpha) = planes_data.get(1) {
                 for (index, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -365,5 +389,54 @@ mod tests {
         let file = header(20_000, 1, 3, 8, 3);
         let error = decode_bytes(&file, 12_000, 48_000_000).err().unwrap();
         assert!(error.contains("分辨率过大"));
+    }
+
+    #[test]
+    fn indexed_psd_uses_planar_palette() {
+        let mut file = header(2, 1, 1, 8, 2);
+        let mut palette = vec![0u8; 768];
+        // 索引 0 = 红色，索引 1 = 绿色（平面存储：R[0..256], G[256..512], B[512..768]）
+        palette[0] = 255;
+        palette[256 + 1] = 255;
+        file.extend_from_slice(&(palette.len() as u32).to_be_bytes());
+        file.extend_from_slice(&palette);
+        file.extend_from_slice(&0u32.to_be_bytes()); // 图像资源
+        file.extend_from_slice(&0u32.to_be_bytes()); // 图层与蒙版
+        file.extend_from_slice(&0u16.to_be_bytes()); // 原始数据
+        file.extend_from_slice(&[0, 1]);
+        let image = decode_bytes(&file, 12_000, 48_000_000).unwrap();
+        assert_eq!(image.rgba, [255, 0, 0, 255, 0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn zip_psd_streams_needed_planes_and_rejects_truncated() {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+
+        let mut file = header(2, 1, 5, 16, 3);
+        file.extend_from_slice(&[0u8; 12]);
+        file.extend_from_slice(&2u16.to_be_bytes()); // ZIP
+        // 5 通道 × 2 像素 × 2 字节（只取高字节）；RGB + A 只读前 4 通道。
+        let mut raw = Vec::new();
+        for high in [255u8, 0, 0, 200, 128] {
+            raw.extend_from_slice(&[high, 0, 0, 0]);
+        }
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&raw).unwrap();
+        let compressed = enc.finish().unwrap();
+        file.extend_from_slice(&compressed);
+        let image = decode_bytes(&file, 12_000, 48_000_000).unwrap();
+        assert_eq!(image.rgba, [255, 0, 0, 200, 0, 0, 0, 0]);
+
+        // 截断的 ZIP 流应返回长度不符错误。
+        let mut bad = header(2, 1, 3, 8, 3);
+        bad.extend_from_slice(&[0u8; 12]);
+        bad.extend_from_slice(&2u16.to_be_bytes());
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&[1, 2]).unwrap();
+        bad.extend_from_slice(&enc.finish().unwrap());
+        let err = decode_bytes(&bad, 12_000, 48_000_000).err().unwrap();
+        assert!(err.contains("长度不符"), "实际错误：{err}");
     }
 }

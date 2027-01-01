@@ -123,16 +123,21 @@ pub(super) fn load(path: &Path, size_bytes: u64) -> PreviewBody {
             format!("{name}（{}）", format_file_size(part.decoded_len() as u64))
         })
         .collect();
+    let attachment_total = all.len();
     for item in all.iter().take(ATTACHMENT_MAX) {
         attachments.push(item.clone());
     }
-    if all.len() > ATTACHMENT_MAX {
-        attachments.push(format!("…… 另有 {} 个附件", all.len() - ATTACHMENT_MAX));
+    if attachment_total > ATTACHMENT_MAX {
+        attachments.push(format!(
+            "…… 另有 {} 个附件",
+            attachment_total - ATTACHMENT_MAX
+        ));
     }
     PreviewBody::Email {
         headers,
         body,
         attachments,
+        attachment_total,
         truncated,
     }
 }
@@ -142,6 +147,7 @@ pub(super) fn render(
     headers: &[(String, String)],
     body: &str,
     attachments: &[String],
+    attachment_total: usize,
     truncated: bool,
     t: &Tokens,
 ) {
@@ -175,7 +181,7 @@ pub(super) fn render(
                 .selectable();
             if !attachments.is_empty() {
                 ui.separator();
-                ui.text(format!("附件（{}）", attachments.len()))
+                ui.text(format!("附件（{attachment_total}）"))
                     .text_size(font_px(9.0))
                     .text_color(t.muted);
                 for item in attachments {
@@ -230,9 +236,11 @@ mod tests {
                 headers,
                 body,
                 attachments,
+                attachment_total,
                 truncated,
             } => {
                 assert!(!truncated);
+                assert_eq!(attachment_total, 1);
                 assert!(
                     headers
                         .iter()
@@ -270,6 +278,36 @@ mod tests {
             PreviewBody::Email { body, .. } => {
                 assert!(body.contains("标题") && body.contains("正文"));
                 assert!(!body.contains("evil"));
+            }
+            _ => panic!("应为邮件预览"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn email_attachment_total_excludes_overflow_notice_line() {
+        let dir = std::env::temp_dir().join(format!("rt-preview-eml-many-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("many.eml");
+        let mut content = String::from(
+            "From: a@example.com\r\nSubject: Many\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nhi\r\n",
+        );
+        for i in 0..105 {
+            content.push_str(&format!(
+                "--b\r\nContent-Type: application/octet-stream; name=\"f{i}.bin\"\r\nContent-Disposition: attachment; filename=\"f{i}.bin\"\r\nContent-Transfer-Encoding: base64\r\n\r\nAA==\r\n"
+            ));
+        }
+        content.push_str("--b--\r\n");
+        std::fs::write(&path, content).unwrap();
+        match load_state(&path).body {
+            PreviewBody::Email {
+                attachments,
+                attachment_total,
+                ..
+            } => {
+                assert_eq!(attachment_total, 105);
+                assert_eq!(attachments.len(), ATTACHMENT_MAX + 1);
             }
             _ => panic!("应为邮件预览"),
         }

@@ -8,6 +8,9 @@ use super::state::PreviewBody;
 
 const READ_LIMIT: u64 = 16 * 1024 * 1024;
 const OUTPUT_LIMIT: usize = 512 * 1024;
+const MAX_DEPTH: usize = 256;
+const PENDING_FLUSH_THRESHOLD: usize = 4096;
+const PENDING_HARD_LIMIT: usize = 64 * 1024;
 const SKIP_WORDS: &[&str] = &[
     "fonttbl",
     "colortbl",
@@ -213,6 +216,7 @@ fn parse_rtf(bytes: &[u8], mut truncated: bool) -> (Vec<MdBlock>, bool) {
     let mut blocks = Vec::new();
     let mut spans: Vec<MdSpan> = Vec::new();
     let mut stack = vec![State::default()];
+    let mut overflow_depth = 0usize;
     let mut pending: Vec<u8> = Vec::new();
     let mut skip_fallback = 0usize;
     let mut high_surrogate: Option<u32> = None;
@@ -229,13 +233,19 @@ fn parse_rtf(bytes: &[u8], mut truncated: bool) -> (Vec<MdBlock>, bool) {
             b'{' => {
                 let state = *stack.last().unwrap();
                 flush_pending(&mut pending, state, &mut spans, &mut budget, &mut truncated);
-                stack.push(state);
+                if stack.len() < MAX_DEPTH {
+                    stack.push(state);
+                } else {
+                    overflow_depth += 1;
+                }
                 i += 1;
             }
             b'}' => {
                 let state = *stack.last().unwrap();
                 flush_pending(&mut pending, state, &mut spans, &mut budget, &mut truncated);
-                if stack.len() > 1 {
+                if overflow_depth > 0 {
+                    overflow_depth -= 1;
+                } else if stack.len() > 1 {
                     stack.pop();
                 }
                 i += 1;
@@ -295,9 +305,36 @@ fn parse_rtf(bytes: &[u8], mut truncated: bool) -> (Vec<MdBlock>, bool) {
                             stack.last_mut().unwrap().codepage =
                                 param.unwrap_or(1252).max(0) as u32;
                         }
-                        "mac" => stack.last_mut().unwrap().codepage = 10000,
-                        "pc" => stack.last_mut().unwrap().codepage = 437,
-                        "pca" => stack.last_mut().unwrap().codepage = 850,
+                        "mac" => {
+                            flush_pending(
+                                &mut pending,
+                                state,
+                                &mut spans,
+                                &mut budget,
+                                &mut truncated,
+                            );
+                            stack.last_mut().unwrap().codepage = 10000;
+                        }
+                        "pc" => {
+                            flush_pending(
+                                &mut pending,
+                                state,
+                                &mut spans,
+                                &mut budget,
+                                &mut truncated,
+                            );
+                            stack.last_mut().unwrap().codepage = 437;
+                        }
+                        "pca" => {
+                            flush_pending(
+                                &mut pending,
+                                state,
+                                &mut spans,
+                                &mut budget,
+                                &mut truncated,
+                            );
+                            stack.last_mut().unwrap().codepage = 850;
+                        }
                         "uc" => {
                             stack.last_mut().unwrap().uc = param.unwrap_or(1).clamp(0, 10) as usize;
                         }
@@ -544,15 +581,30 @@ fn parse_rtf(bytes: &[u8], mut truncated: bool) -> (Vec<MdBlock>, bool) {
                 while i < n && !matches!(bytes[i], b'{' | b'}' | b'\\' | b'\r' | b'\n') {
                     i += 1;
                 }
-                let skipping = stack.last().unwrap().skip;
+                let state = *stack.last().unwrap();
                 for &byte in &bytes[start..i] {
-                    if skipping {
+                    if state.skip {
                         continue;
                     }
                     if skip_fallback > 0 {
                         skip_fallback -= 1;
                     } else {
                         pending.push(byte);
+                        if pending.len() >= PENDING_HARD_LIMIT
+                            || (pending.len() >= PENDING_FLUSH_THRESHOLD && byte < 0x80)
+                        {
+                            flush_pending(
+                                &mut pending,
+                                state,
+                                &mut spans,
+                                &mut budget,
+                                &mut truncated,
+                            );
+                            if budget == 0 {
+                                truncated = true;
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -639,5 +691,38 @@ mod tests {
             _ => panic!("应为文档预览"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deep_nesting_codepage_flush_and_large_plain_text_are_safe() {
+        let mut deep = b"{\\rtf1\\ansi ".to_vec();
+        deep.extend(std::iter::repeat_n(b'{', 500));
+        deep.extend_from_slice(b"inner");
+        deep.extend(std::iter::repeat_n(b'}', 500));
+        deep.push(b'}');
+        let (blocks, _) = parse_rtf(&deep, false);
+        assert!(format!("{blocks:?}").contains("inner"));
+
+        // 切换 \mac 前应先用 GBK（936）刷新前一段字节
+        let cp = b"{\\rtf1\\ansi\\ansicpg936 \\'c4\\'e3\\mac \\'61}";
+        let (blocks, _) = parse_rtf(cp, false);
+        let rendered = format!("{blocks:?}");
+        assert!(rendered.contains("你") && rendered.contains('a'), "{rendered}");
+
+        let mut big = b"{\\rtf1\\ansi ".to_vec();
+        big.extend(std::iter::repeat_n(b'A', 1024 * 1024 + 1024));
+        big.push(b'}');
+        let (blocks, truncated) = parse_rtf(&big, false);
+        assert!(truncated);
+        let total_chars: usize = blocks
+            .iter()
+            .map(|block| match block {
+                MdBlock::Paragraph(spans) => {
+                    spans.iter().map(|span| span.text.chars().count()).sum()
+                }
+                _ => 0,
+            })
+            .sum();
+        assert!(total_chars <= OUTPUT_LIMIT, "输出字符数超限：{total_chars}");
     }
 }

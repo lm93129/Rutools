@@ -3,7 +3,7 @@
 
 use std::ffi::c_void;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub(super) struct Guid {
     pub data1: u32,
@@ -24,6 +24,7 @@ pub(super) const fn guid(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> 
 #[link(name = "ole32")]
 unsafe extern "system" {
     fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
+    fn CoUninitialize();
     fn CoCreateInstance(
         rclsid: *const Guid,
         outer: *mut c_void,
@@ -36,12 +37,29 @@ unsafe extern "system" {
 
 pub(super) const COINIT_MULTITHREADED: u32 = 0;
 pub(super) const CLSCTX_ALL: u32 = 23;
+const S_OK: i32 = 0;
+const S_FALSE: i32 = 1;
 
-/// 初始化当前线程为 MTA；重复调用或已是其他模式均安全忽略。
-pub(super) fn init_mta() {
-    // SAFETY: 无参数约束的 COM 初始化，失败（例如已初始化）可忽略。
-    unsafe {
-        let _ = CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED);
+/// 当前线程的 COM MTA 生命周期守卫；仅在 `S_OK`/`S_FALSE` 时配对 `CoUninitialize`。
+pub(super) struct ComGuard(bool);
+
+impl ComGuard {
+    /// 初始化当前线程为 MTA；已在其他模式时返回空守卫（不调用 `CoUninitialize`）。
+    pub(super) fn init_mta() -> Self {
+        // SAFETY: 无参数约束的 COM 初始化，仅在 S_OK/S_FALSE 时由 Drop 配对 CoUninitialize。
+        let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED) };
+        Self(hr == S_OK || hr == S_FALSE)
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: 与成功的 CoInitializeEx 配对，调用方须确保 COM 对象先于守卫释放。
+            unsafe {
+                CoUninitialize();
+            }
+        }
     }
 }
 

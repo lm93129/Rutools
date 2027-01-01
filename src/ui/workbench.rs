@@ -359,6 +359,7 @@ impl State {
             self.flush_main_size();
             self.main_visible = false;
             self.action_panel = false;
+            self.reset_search_preview();
             ui.hide_window();
             self.restore_focus();
         }

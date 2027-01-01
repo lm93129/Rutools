@@ -155,6 +155,7 @@ pub fn render_preview_dialog(ui: &mut Ui<'_>, preview: &mut InlinePreview, t: &T
                                         headers,
                                         body,
                                         attachments,
+                                        attachment_total,
                                         truncated,
                                     } => {
                                         email::render(
@@ -162,6 +163,7 @@ pub fn render_preview_dialog(ui: &mut Ui<'_>, preview: &mut InlinePreview, t: &T
                                             headers,
                                             body,
                                             attachments,
+                                            *attachment_total,
                                             *truncated,
                                             t,
                                         );

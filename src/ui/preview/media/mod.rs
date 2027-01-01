@@ -62,16 +62,32 @@ const AUDIO_EXTS: &[&str] = &[
     "wav", "wave", "bwf", "aif", "aiff", "mp3", "mp2", "m4a", "aac", "flac", "ogg", "opus", "wma",
 ];
 
-/// 文件名是否为待播放的媒体（`.ts` 与 `.mod` 需要看内容，避免误吞 TypeScript / Go 的 mod 文件）。
-pub(super) fn is_media_path(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+/// 纯扩展名匹配（无磁盘 I/O）：确定的音视频扩展名（不含 `.ts`/`.mod`/`.tod`）。
+pub(super) fn is_definite_media_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
-    let ext = extension_lower(name);
-    match ext.as_str() {
+    let ext = ext.to_ascii_lowercase();
+    VIDEO_EXTS.contains(&ext.as_str()) || AUDIO_EXTS.contains(&ext.as_str())
+}
+
+/// 纯扩展名匹配（无磁盘 I/O）：可能与源代码/配置冲突、需在后台线程嗅探内容的扩展名。
+pub(super) fn is_ambiguous_media_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "ts" | "mod" | "tod"))
+}
+
+/// 文件名是否为待播放的媒体（`.ts` 与 `.mod`/`.tod` 需要看内容，避免误吞 TypeScript / Go 的 mod 文件）。
+/// 注意：含磁盘读取，仅供后台线程或测试调用。
+pub(super) fn is_media_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    match ext.to_ascii_lowercase().as_str() {
         "ts" => is_transport_stream(path),
         "mod" | "tod" => starts_mpeg_stream(path),
-        _ => VIDEO_EXTS.contains(&ext.as_str()) || AUDIO_EXTS.contains(&ext.as_str()),
+        _ => is_definite_media_path(path),
     }
 }
 
@@ -163,6 +179,7 @@ pub(super) struct MediaRuntime {
     mf_wait_started: Option<Instant>,
     mf_play_started: Option<Instant>,
     mf_ever_played: bool,
+    mf_user_paused: bool,
 }
 
 impl MediaRuntime {
@@ -188,6 +205,7 @@ impl MediaRuntime {
             mf_wait_started: None,
             mf_play_started: None,
             mf_ever_played: false,
+            mf_user_paused: false,
         }
     }
 
@@ -283,7 +301,7 @@ impl MediaRuntime {
         if mfplay::take_click()
             && let Some(mf) = &mut self.mf
         {
-            mf.toggle();
+            self.mf_user_paused = !mf.toggle();
         }
         let mf_info = self.mf.as_mut().map(|mf| {
             let became_ready = mf.poll();
@@ -323,10 +341,11 @@ impl MediaRuntime {
                 self.mf_ever_played = true;
             }
             if !self.mf_ever_played
+                && !self.mf_user_paused
                 && self.mf_ready
                 && self
                     .mf_play_started
-                    .is_some_and(|t| t.elapsed() > Duration::from_millis(1500))
+                    .is_some_and(|t| t.elapsed() > Duration::from_secs(4))
             {
                 self.fail_mf("Media Foundation 无法播放该编码".to_string(), &mut out);
                 return out;
@@ -436,6 +455,7 @@ impl MediaRuntime {
         }
         self.mf_ready = false;
         self.mf_ever_played = false;
+        self.mf_user_paused = false;
         self.mf_play_started = None;
         self.mf_wait_started = None;
         if self.allow_software_retry {
@@ -515,7 +535,7 @@ impl MediaRuntime {
             }
             Phase::MfRunning => {
                 if let Some(mf) = &mut self.mf {
-                    mf.toggle();
+                    self.mf_user_paused = !mf.toggle();
                 }
             }
             _ => {}
@@ -552,6 +572,7 @@ impl MediaRuntime {
                 self.mf_wait_started = Some(Instant::now());
                 self.mf_play_started = None;
                 self.mf_ever_played = false;
+                self.mf_user_paused = false;
                 true
             }
             Err(error) => {
@@ -648,6 +669,7 @@ fn run_filmcraft(
     controls: Receiver<Control>,
     waker: Waker,
 ) {
+    let _com = com::ComGuard::init_mta();
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -765,6 +787,7 @@ fn run_filmcraft(
         }
         std::thread::sleep(Duration::from_millis(if state.playing { 5 } else { 25 }));
     }
+    drop(player);
 }
 
 fn window_hwnd(ui: &Ui<'_>) -> Option<isize> {
@@ -891,9 +914,9 @@ pub(super) fn render(
         runtime.seek(secs);
         ui.request_repaint();
     }
-    // Media Foundation 没有帧回调：等待打开与播放期间定时重绘，驱动 poll 与进度刷新。
-    if runtime.mf.is_some() && !ended {
-        ui.request_repaint_after(Duration::from_millis(100));
+    // Media Foundation 没有帧回调：等待打开与播放期间定时重绘；视频结束后也低频同步覆盖窗位置。
+    if runtime.mf.is_some() && (!ended || has_video) {
+        ui.request_repaint_after(Duration::from_millis(if !ended { 100 } else { 250 }));
     }
 }
 
@@ -1172,5 +1195,43 @@ mod tests {
                 .iter()
                 .any(|(k, v)| k == "分辨率" && v == "1280 × 720")
         );
+    }
+
+    #[test]
+    fn mp4_covr_extracts_large_png_and_decodes_cover() {
+        // 构造大于 8 KiB 的 PNG，验证不会被旧版 4 KiB 窗口截断。
+        let mut pixels = Vec::with_capacity(64 * 64 * 4);
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                pixels.push(((x * 37) ^ (y * 17)) as u8);
+                pixels.push(((x * 13) + (y * 53)) as u8);
+                pixels.push(((x * 29) ^ (y * 41)) as u8);
+                pixels.push(255);
+            }
+        }
+        let img = image::RgbaImage::from_raw(64, 64, pixels).unwrap();
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        assert!(png.len() > 8192, "测试 PNG 需大于 8 KiB，实际 {}", png.len());
+
+        let data_size = (16 + png.len()) as u32;
+        let mut data_atom = Vec::with_capacity(data_size as usize);
+        data_atom.extend_from_slice(&data_size.to_be_bytes());
+        data_atom.extend_from_slice(b"data");
+        data_atom.extend_from_slice(&14u32.to_be_bytes()); // PNG type
+        data_atom.extend_from_slice(&0u32.to_be_bytes());
+        data_atom.extend_from_slice(&png);
+
+        let covr_size = (8 + data_atom.len()) as u32;
+        let mut box_bytes = Vec::with_capacity(covr_size as usize);
+        box_bytes.extend_from_slice(&covr_size.to_be_bytes());
+        box_bytes.extend_from_slice(b"covr");
+        box_bytes.extend_from_slice(&data_atom);
+
+        let extracted = meta::find_covr(&box_bytes).expect("应完整提取大于 8 KiB 的 covr PNG");
+        assert_eq!(extracted, png);
+        assert!(meta::decode_cover(&extracted).is_some(), "提取的封面应可解码");
     }
 }

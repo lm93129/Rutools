@@ -47,6 +47,7 @@ pub enum PreviewBody {
         headers: Vec<(String, String)>,
         body: String,
         attachments: Vec<String>,
+        attachment_total: usize,
         truncated: bool,
     },
     Font {
@@ -120,7 +121,12 @@ fn loading_state(hit: &Hit) -> PreviewState {
 }
 
 /// 按文件类型分派加载；所有磁盘读取都在预览 worker 线程（或 PDF 会话线程）上完成。
+#[cfg(test)]
 pub fn load(path: &Path) -> PreviewState {
+    load_with_cancel(path, &AtomicBool::new(false))
+}
+
+fn load_with_cancel(path: &Path, cancel: &AtomicBool) -> PreviewState {
     let meta = std::fs::metadata(path).ok();
     let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
     let name = path
@@ -162,7 +168,7 @@ pub fn load(path: &Path) -> PreviewState {
     } else if odf::is_odf(&name) {
         odf::load(path, size)
     } else if archive::is_archive(&name) {
-        archive::load(path, &name, size)
+        archive::load(path, &name, size, cancel)
     } else if text::is_text_like(&name) {
         text::load(path)
     } else if pe::is_pe_name(&name) {
@@ -212,10 +218,17 @@ struct PreviewJob {
     waker: Waker,
 }
 
+enum WorkerOutcome {
+    Ready(Box<PreviewState>),
+    /// `.ts`/`.mod`/`.tod` 经后台内容嗅探确认为真实音视频流，交由 UI 线程拉起播放会话。
+    Media(PathBuf),
+}
+
 struct PreviewResult {
     generation: u64,
     key: PreviewKey,
-    state: PreviewState,
+    outcome: WorkerOutcome,
+    waker: Waker,
 }
 
 struct WorkerShared {
@@ -255,17 +268,29 @@ impl PreviewWorker {
                     if job.cancel.load(Ordering::Relaxed) {
                         continue;
                     }
-                    let title = job.key.title.clone();
-                    let subtitle = job.key.subtitle.clone();
-                    let state =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load(&job.path)))
-                            .unwrap_or_else(|_| PreviewState {
-                                title,
-                                subtitle,
-                                body: PreviewBody::Message(
-                                    "预览失败：处理该文件时出错。".to_string(),
-                                ),
-                            });
+                    // 对可能为 TypeScript / go.mod 的扩展名在后台线程嗅探，避免阻塞主 UI 线程。
+                    let is_media = media::is_ambiguous_media_path(&job.path)
+                        && media::is_media_path(&job.path);
+                    if job.cancel.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let outcome = if is_media {
+                        WorkerOutcome::Media(job.path)
+                    } else {
+                        let title = job.key.title.clone();
+                        let subtitle = job.key.subtitle.clone();
+                        let state = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            load_with_cancel(&job.path, &job.cancel)
+                        }))
+                        .unwrap_or_else(|_| PreviewState {
+                            title,
+                            subtitle,
+                            body: PreviewBody::Message(
+                                "预览失败：处理该文件时出错。".to_string(),
+                            ),
+                        });
+                        WorkerOutcome::Ready(Box::new(state))
+                    };
                     if job.cancel.load(Ordering::Relaxed) {
                         continue;
                     }
@@ -273,7 +298,8 @@ impl PreviewWorker {
                     let result = PreviewResult {
                         generation: job.generation,
                         key: job.key,
-                        state,
+                        outcome,
+                        waker: waker.clone(),
                     };
                     if tx.send(result).is_err() {
                         break;
@@ -398,8 +424,8 @@ impl InlinePreview {
             Target::File { path, .. } => {
                 self.loading = true;
                 self.state = Some(loading_state(hit));
-                if media::is_media_path(path) {
-                    // 音视频走独立播放会话：纯 Rust 解码优先，MFPlay 兜底。
+                if media::is_definite_media_path(path) {
+                    // 确定音视频扩展名直接走独立播放会话；.ts/.mod/.tod 交给后台 worker 嗅探。
                     self.cancel = None;
                     self.pdf.reset();
                     self.media.start(path.clone(), waker);
@@ -442,8 +468,17 @@ impl InlinePreview {
                         && result.generation == self.generation
                         && self.target.as_ref() == Some(&result.key)
                     {
-                        self.state = Some(result.state);
-                        self.loading = false;
+                        match result.outcome {
+                            WorkerOutcome::Ready(state) => {
+                                self.state = Some(*state);
+                                self.loading = false;
+                            }
+                            WorkerOutcome::Media(path) => {
+                                self.cancel = None;
+                                self.pdf.reset();
+                                self.media.start(path, result.waker);
+                            }
+                        }
                         changed = true;
                     }
                 }

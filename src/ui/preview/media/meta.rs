@@ -88,13 +88,31 @@ pub(super) fn format_duration(secs: f64) -> String {
     }
 }
 
-/// 把封面图解码成最长边不超过 180 px 的缩略位图。
+/// 把封面图解码成最长边不超过 180 px 的缩略位图，并限制原图分辨率与分配上限以防 OOM。
 pub(super) fn decode_cover(bytes: &[u8]) -> Option<Bitmap> {
-    let img = image::load_from_memory(bytes).ok()?;
-    let (w, h) = (img.width(), img.height());
-    if w == 0 || h == 0 {
+    use image::ImageDecoder;
+    const MAX_COVER_SIDE: u32 = 8192;
+    const MAX_COVER_PIXELS: u64 = 16_000_000;
+    const MAX_COVER_ALLOC: u64 = 64 * 1024 * 1024;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_COVER_SIDE);
+    limits.max_image_height = Some(MAX_COVER_SIDE);
+    limits.max_alloc = Some(MAX_COVER_ALLOC);
+    reader.limits(limits);
+    let decoder = reader.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    if w == 0
+        || h == 0
+        || w > MAX_COVER_SIDE
+        || h > MAX_COVER_SIDE
+        || u64::from(w).saturating_mul(u64::from(h)) > MAX_COVER_PIXELS
+    {
         return None;
     }
+    let img = image::DynamicImage::from_decoder(decoder).ok()?;
     let scaled = if w > 180 || h > 180 {
         img.thumbnail(180, 180)
     } else {
@@ -348,23 +366,24 @@ fn parse_vorbis_comment(block: &[u8]) -> Option<(Option<String>, Option<String>)
     let mut at = 0usize;
     let len = block.get(0..4)?;
     let vendor_len = u32::from_le_bytes([len[0], len[1], len[2], len[3]]) as usize;
-    at += 4 + vendor_len;
-    let count_bytes = block.get(at..at + 4)?;
+    at = at.checked_add(4)?.checked_add(vendor_len)?;
+    let count_bytes = block.get(at..at.checked_add(4)?)?;
     let count = u32::from_le_bytes([
         count_bytes[0],
         count_bytes[1],
         count_bytes[2],
         count_bytes[3],
     ]);
-    at += 4;
+    at = at.checked_add(4)?;
     let mut title = None;
     let mut artist = None;
     for _ in 0..count.min(256) {
-        let l = block.get(at..at + 4)?;
+        let l = block.get(at..at.checked_add(4)?)?;
         let n = u32::from_le_bytes([l[0], l[1], l[2], l[3]]) as usize;
-        at += 4;
-        let s = block.get(at..at + n)?;
-        at += n;
+        at = at.checked_add(4)?;
+        let end = at.checked_add(n)?;
+        let s = block.get(at..end)?;
+        at = end;
         let text = String::from_utf8_lossy(s);
         if let Some((k, v)) = text.split_once('=') {
             if k.eq_ignore_ascii_case("title") && title.is_none() {
@@ -379,7 +398,7 @@ fn parse_vorbis_comment(block: &[u8]) -> Option<(Option<String>, Option<String>)
 }
 
 fn read_mp4_covr(path: &Path) -> (Option<Vec<u8>>, Option<String>, Option<String>) {
-    let (head, _, tail) = read_head_tail(path, 8 << 20, 8 << 20);
+    let (head, _, tail) = read_head_tail(path, 4 << 20, 4 << 20);
     for buf in [&head, &tail] {
         if let Some(img) = find_covr(buf) {
             return (Some(img), None, None);
@@ -388,19 +407,64 @@ fn read_mp4_covr(path: &Path) -> (Option<Vec<u8>>, Option<String>, Option<String
     (None, None, None)
 }
 
-fn find_covr(bytes: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn find_covr(bytes: &[u8]) -> Option<Vec<u8>> {
+    const MAX_COVR_WINDOW: usize = 4 << 20;
+    const MAX_COVR_BOX: usize = 8 << 20;
     let mut at = 0;
     while let Some(i) = find_bytes(&bytes[at..], b"covr") {
         let start = at + i;
-        let window = bytes.get(start..(start + 4096).min(bytes.len()))?;
+        // 优先按标准 MP4 box 解析 `covr` -> `data`（8B box 头 + 4B type + 4B locale）。
+        if start >= 4 {
+            let box_size = u32::from_be_bytes([
+                bytes[start - 4],
+                bytes[start - 3],
+                bytes[start - 2],
+                bytes[start - 1],
+            ]) as usize;
+            if (16..=MAX_COVR_BOX).contains(&box_size)
+                && let Some(covr_end) = (start - 4).checked_add(box_size)
+                && covr_end <= bytes.len()
+            {
+                let covr_body = &bytes[start + 4..covr_end];
+                if let Some(dpos) = find_bytes(covr_body, b"data")
+                    && dpos >= 4
+                {
+                    let sub_start = dpos - 4;
+                    let data_size = u32::from_be_bytes([
+                        covr_body[sub_start],
+                        covr_body[sub_start + 1],
+                        covr_body[sub_start + 2],
+                        covr_body[sub_start + 3],
+                    ]) as usize;
+                    if data_size >= 16
+                        && let Some(sub_end) = sub_start.checked_add(data_size)
+                        && sub_end <= covr_body.len()
+                    {
+                        let img = &covr_body[sub_start + 16..sub_end];
+                        if !img.is_empty() {
+                            return Some(img.to_vec());
+                        }
+                    }
+                }
+            }
+        }
+        // 非标准布局兜底：在最多 4 MiB 窗口内查找完整 JPEG 或 PNG。
+        let window_end = start.saturating_add(MAX_COVR_WINDOW).min(bytes.len());
+        let window = &bytes[start..window_end];
         if let Some(j) = find_bytes(window, &[0xFF, 0xD8, 0xFF]) {
-            let img = window.get(j..)?;
-            if let Some(end) = find_bytes(&img[2..], &[0xFF, 0xD9]) {
+            let img = &window[j..];
+            if img.len() > 2
+                && let Some(end) = find_bytes(&img[2..], &[0xFF, 0xD9])
+            {
                 return Some(img[..end + 4].to_vec());
             }
         }
         if let Some(j) = find_bytes(window, b"\x89PNG\r\n\x1a\n") {
-            return Some(window[j..].to_vec());
+            let img = &window[j..];
+            if let Some(iend) = find_bytes(img, b"IEND") {
+                let end = iend.saturating_add(8).min(img.len());
+                return Some(img[..end].to_vec());
+            }
         }
         at = start + 4;
         if at >= bytes.len() {

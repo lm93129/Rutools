@@ -13,6 +13,8 @@ const ROW_LIMIT: usize = 2000;
 const COL_LIMIT: usize = 64;
 const COL_MIN: f32 = 84.0;
 const COL_MAX: f32 = 260.0;
+/// 单行固定高度：容纳 9pt 单行文本、上下 4px 内边距与 1px 分隔线。
+const ROW_HEIGHT: f32 = 26.0;
 
 pub(super) fn is_table(name: &str) -> bool {
     matches!(
@@ -182,6 +184,72 @@ fn column_widths(headers: &[String], rows: &[Vec<String>]) -> Vec<f32> {
         .collect()
 }
 
+/// 截断读取后避免把尾部多字节 UTF-8 字符切碎。
+fn trim_incomplete_utf8_tail(bytes: &mut Vec<u8>) {
+    let len = bytes.len();
+    let check_start = len.saturating_sub(4);
+    for tail in 1..=len.saturating_sub(check_start) {
+        let idx = len - tail;
+        let b = bytes[idx];
+        if b < 0x80 {
+            return;
+        }
+        if (b & 0xC0) != 0x80 {
+            let expected = if (b & 0xE0) == 0xC0 {
+                2
+            } else if (b & 0xF0) == 0xE0 {
+                3
+            } else if (b & 0xF8) == 0xF0 {
+                4
+            } else {
+                return;
+            };
+            if tail < expected {
+                bytes.truncate(idx);
+            }
+            return;
+        }
+    }
+}
+
+/// 按 BOM（UTF-16LE/BE、UTF-8）→ UTF-8 → GB18030 的顺序解码表格字节，避免 Windows 常见编码乱码或误判为二进制。
+fn decode_table_bytes(bytes: &mut Vec<u8>, truncated: bool) -> Result<String, &'static str> {
+    let text = if let Some((encoding, bom_len)) = encoding_rs::Encoding::for_bom(bytes) {
+        if encoding == encoding_rs::UTF_16LE || encoding == encoding_rs::UTF_16BE {
+            let mut body = &bytes[bom_len..];
+            if !body.len().is_multiple_of(2) {
+                body = &body[..body.len() - 1];
+            }
+            let (decoded, _, _) = encoding.decode(body);
+            decoded.into_owned()
+        } else {
+            bytes.drain(..bom_len);
+            if bytes.contains(&0) {
+                return Err("看起来是二进制文件，无法按表格预览。");
+            }
+            if truncated {
+                trim_incomplete_utf8_tail(bytes);
+            }
+            match std::str::from_utf8(bytes) {
+                Ok(text) => text.to_string(),
+                Err(_) => encoding_rs::GB18030.decode(bytes).0.into_owned(),
+            }
+        }
+    } else {
+        if bytes.contains(&0) {
+            return Err("看起来是二进制文件，无法按表格预览。");
+        }
+        if truncated {
+            trim_incomplete_utf8_tail(bytes);
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(text) => text.to_string(),
+            Err(_) => encoding_rs::GB18030.decode(bytes).0.into_owned(),
+        }
+    };
+    Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
+}
+
 pub(super) fn load(path: &Path, size_bytes: u64) -> PreviewBody {
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
@@ -194,17 +262,14 @@ pub(super) fn load(path: &Path, size_bytes: u64) -> PreviewBody {
     if bytes.is_empty() {
         return PreviewBody::Message("（空文件）".to_string());
     }
-    if bytes.contains(&0) {
-        return PreviewBody::Message("看起来是二进制文件，无法按表格预览。".to_string());
-    }
     let truncated_file = bytes.len() as u64 > READ_LIMIT;
     if truncated_file {
         bytes.truncate(READ_LIMIT as usize);
     }
-    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        bytes.drain(..3);
-    }
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let text = match decode_table_bytes(&mut bytes, truncated_file) {
+        Ok(text) => text,
+        Err(message) => return PreviewBody::Message(message.to_string()),
+    };
     if text.trim().is_empty() {
         return PreviewBody::Message("（空文件）".to_string());
     }
@@ -295,17 +360,25 @@ pub(super) fn render(
 ) {
     ui.text(caption).text_size(font_px(9.0)).text_color(t.muted);
     let total_width: f32 = widths.iter().sum::<f32>() + widths.len().saturating_sub(1) as f32;
-    ui.scroll().both_axes().w_fill().h_fill().children(|ui| {
+    // 外层水平滚动 + 内层固定表头与虚拟化行列表，避免大表格一次性创建十余万个节点；
+    // 不使用 cpui::Ui::table，以免劫持预览弹窗的 ↑↓ / Enter 快捷键。
+    ui.scroll().flex_row().w_fill().h_fill().children(|ui| {
         ui.column()
             .w(total_width.max(1.0))
+            .h_fill()
             .border(1.0, t.line)
             .rounded(t.radius_sm)
             .children(|ui| {
                 render_row(ui, headers, widths, true, t);
-                for row in rows {
-                    ui.separator();
-                    render_row(ui, row, widths, false, t);
-                }
+                ui.list(rows.len())
+                    .row_height(ROW_HEIGHT)
+                    .fill()
+                    .show(|ui, index| {
+                        ui.column().w_fill().children(|ui| {
+                            ui.separator();
+                            render_row(ui, &rows[index], widths, false, t);
+                        });
+                    });
             });
     });
 }
@@ -393,5 +466,82 @@ mod tests {
             _ => panic!("应为表格预览"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gbk_and_utf16le_bom_csv_decode_correctly() {
+        let dir = std::env::temp_dir().join(format!("rt-preview-csv-enc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let gbk_path = dir.join("gbk.csv");
+        let (encoded, _, _) = encoding_rs::GB18030.encode("名称,城市\n苹果,北京\n");
+        std::fs::write(&gbk_path, encoded.as_ref()).unwrap();
+        match load_state(&gbk_path).body {
+            PreviewBody::Table { headers, rows, .. } => {
+                assert_eq!(headers, vec!["名称", "城市"]);
+                assert_eq!(rows[0], vec!["苹果", "北京"]);
+            }
+            _ => panic!("GBK CSV 应解码为表格预览"),
+        }
+
+        let utf16_path = dir.join("utf16.csv");
+        let mut bytes = vec![0xFFu8, 0xFE];
+        for unit in "项目,数量\n梨,5\n".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(&utf16_path, &bytes).unwrap();
+        match load_state(&utf16_path).body {
+            PreviewBody::Table { headers, rows, .. } => {
+                assert_eq!(headers, vec!["项目", "数量"]);
+                assert_eq!(rows[0], vec!["梨", "5"]);
+            }
+            _ => panic!("UTF-16LE BOM CSV 应解码为表格预览"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_table_renders_offscreen_with_virtual_list() {
+        use crate::theme::DEFAULT_THEME;
+        use cpui::{App, Context, Offscreen};
+        use std::time::Instant;
+
+        struct Harness {
+            headers: Vec<String>,
+            rows: Vec<Vec<String>>,
+            widths: Vec<f32>,
+        }
+        impl App for Harness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let tokens = crate::theme::at(DEFAULT_THEME).tokens;
+                ui.column().w_fill().h_fill().children(|ui| {
+                    render(
+                        ui,
+                        &self.headers,
+                        &self.rows,
+                        &self.widths,
+                        "逗号分隔 · 64 列 × 2000 行",
+                        &tokens,
+                    );
+                });
+            }
+        }
+        let headers: Vec<String> = (0..COL_LIMIT).map(|c| format!("列{c}")).collect();
+        let rows: Vec<Vec<String>> = (0..ROW_LIMIT)
+            .map(|r| (0..COL_LIMIT).map(|c| format!("r{r}c{c}")).collect())
+            .collect();
+        let widths = vec![96.0; COL_LIMIT];
+        let mut app = Harness {
+            headers,
+            rows,
+            widths,
+        };
+        let mut target = Offscreen::new(760.0, 560.0, 1.0).unwrap();
+        let mut ctx = Context::new(crate::theme::at(DEFAULT_THEME).tokens.cpui());
+        ctx.input.time = Some(Instant::now());
+        let _ = ctx.frame(&mut target, &mut app);
+        ctx.input.time = Some(Instant::now());
+        let _ = ctx.frame(&mut target, &mut app);
     }
 }

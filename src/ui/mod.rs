@@ -1972,6 +1972,7 @@ impl App for State {
                 self.palette_visible = false;
                 self.action_panel = false;
                 self.context_menu_open = false;
+                self.reset_search_preview();
             } else if window == plugins::media::color::loupe_window() && self.color.picking {
                 self.color.cancel_external();
                 self.want_main = true;
@@ -1980,6 +1981,7 @@ impl App for State {
         }
         if self.store.toggles.tray && self.store.toggles.minimize_to_tray && self.tray.is_some() {
             self.flush_main_size();
+            self.reset_search_preview();
             self.hide_main = true;
             return false;
         }
@@ -1988,6 +1990,7 @@ impl App for State {
             return false;
         }
         self.flush_main_size();
+        self.reset_search_preview();
         self.quit_requested = true;
         false
     }

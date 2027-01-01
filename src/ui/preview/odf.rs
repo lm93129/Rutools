@@ -92,6 +92,8 @@ struct OdfBuilder {
     tables_kept: usize,
     cell: Option<String>,
     cell_repeat: usize,
+    row_over_limit: bool,
+    drop_cell: bool,
     skip_depth: usize,
     budget: usize,
     truncated: bool,
@@ -109,6 +111,8 @@ impl OdfBuilder {
             tables_kept: 0,
             cell: None,
             cell_repeat: 1,
+            row_over_limit: false,
+            drop_cell: false,
             skip_depth: 0,
             budget: OUTPUT_LIMIT,
             truncated: input_truncated,
@@ -126,6 +130,12 @@ impl OdfBuilder {
 
     fn append_text(&mut self, text: &str) {
         if text.is_empty() {
+            return;
+        }
+        if self.drop_cell || self.row_over_limit || (self.table_depth > 0 && self.table.is_none()) {
+            if !text.trim().is_empty() {
+                self.truncated = true;
+            }
             return;
         }
         if self.budget == 0 {
@@ -228,17 +238,34 @@ impl OdfBuilder {
             }
             "table-row" if self.table_depth == 1 && self.table.is_some() => {
                 if let Some(table) = &mut self.table {
-                    table.row.clear();
+                    if table.rows.len() >= ROWS_MAX {
+                        self.row_over_limit = true;
+                        self.truncated = true;
+                    } else {
+                        self.row_over_limit = false;
+                        table.row.clear();
+                    }
                 }
             }
             "table-cell" | "covered-table-cell"
                 if self.table_depth == 1 && self.table.is_some() =>
             {
-                self.cell = Some(String::new());
-                self.cell_repeat = attr(start, "number-columns-repeated")
-                    .and_then(|value| value.parse::<usize>().ok())
-                    .unwrap_or(1)
-                    .clamp(1, COLS_MAX);
+                let col_over = self
+                    .table
+                    .as_ref()
+                    .is_some_and(|table| table.row.len() >= COLS_MAX);
+                if self.row_over_limit || col_over {
+                    self.drop_cell = true;
+                    self.cell = None;
+                    self.cell_repeat = 1;
+                } else {
+                    self.drop_cell = false;
+                    self.cell = Some(String::new());
+                    self.cell_repeat = attr(start, "number-columns-repeated")
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .unwrap_or(1)
+                        .clamp(1, COLS_MAX);
+                }
             }
             "s" => {
                 let count = attr(start, "c")
@@ -270,6 +297,12 @@ impl OdfBuilder {
                 }
             }
             "table-cell" | "covered-table-cell" if self.table_depth == 1 => {
+                if self.drop_cell {
+                    self.drop_cell = false;
+                    self.cell = None;
+                    self.cell_repeat = 1;
+                    return;
+                }
                 if let Some(table) = &mut self.table {
                     let text = self.cell.take().unwrap_or_default().trim().to_string();
                     for _ in 0..self.cell_repeat.max(1) {
@@ -288,6 +321,11 @@ impl OdfBuilder {
                 self.cell_repeat = 1;
             }
             "table-row" if self.table_depth == 1 => {
+                if self.row_over_limit {
+                    self.row_over_limit = false;
+                    self.drop_cell = false;
+                    return;
+                }
                 if let Some(table) = &mut self.table
                     && !table.row.is_empty()
                 {
@@ -309,10 +347,12 @@ impl OdfBuilder {
                     return;
                 }
                 self.table_depth -= 1;
-                if self.table_depth == 0
-                    && let Some(table) = self.table.take()
-                {
-                    self.finish_table(table);
+                if self.table_depth == 0 {
+                    self.row_over_limit = false;
+                    self.drop_cell = false;
+                    if let Some(table) = self.table.take() {
+                        self.finish_table(table);
+                    }
                 }
             }
             _ => {}
@@ -561,5 +601,33 @@ mod tests {
             _ => panic!("应为文档预览"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discarded_rows_do_not_exhaust_budget_for_later_sheets() {
+        let mut xml = String::from(
+            r#"<office:document-content xmlns:office="urn:oasis" xmlns:text="urn:text" xmlns:table="urn:table"><office:body><office:spreadsheet>"#,
+        );
+        xml.push_str(r#"<table:table table:name="表1">"#);
+        for i in 0..500 {
+            xml.push_str(&format!(
+                r#"<table:table-row><table:table-cell><text:p>r{i}</text:p></table:table-cell></table:table-row>"#
+            ));
+        }
+        let filler = "x".repeat(2000);
+        for _ in 0..300 {
+            xml.push_str(&format!(
+                r#"<table:table-row><table:table-cell><text:p>{filler}</text:p></table:table-cell></table:table-row>"#
+            ));
+        }
+        xml.push_str("</table:table>");
+        xml.push_str(
+            r#"<table:table table:name="表2"><table:table-row><table:table-cell><text:p>第二表内容</text:p></table:table-cell></table:table-row></table:table>"#,
+        );
+        xml.push_str("</office:spreadsheet></office:body></office:document-content>");
+        let (blocks, truncated) = parse_content_xml(&xml, false, true).unwrap();
+        assert!(truncated);
+        let debug = format!("{blocks:?}");
+        assert!(debug.contains("表2") && debug.contains("第二表内容"), "{debug}");
     }
 }

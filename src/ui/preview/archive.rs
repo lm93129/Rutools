@@ -7,6 +7,8 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cpui::Ui;
@@ -18,6 +20,7 @@ use crate::theme::{Tokens, font_px};
 const MAX_ENTRIES: usize = 5000;
 const MAX_ROWS: usize = 4000;
 const MAX_DEPTH: usize = 64;
+const MAX_TAR_DECOMPRESS_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -246,14 +249,86 @@ fn load_7z(path: &Path) -> Result<(Vec<EntryInfo>, bool, Vec<String>), String> {
     Ok((infos, total > MAX_ENTRIES, notes))
 }
 
-fn load_tar(path: &Path, kind: Kind) -> Result<(Vec<EntryInfo>, bool), String> {
+struct CancelReader<'a, R> {
+    inner: R,
+    cancel: &'a AtomicBool,
+    hit_cancel: Arc<AtomicBool>,
+}
+
+impl<R: Read> Read for CancelReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            self.hit_cancel.store(true, Ordering::Relaxed);
+            // 不能使用 ErrorKind::Interrupted，否则标准库/解压器会将其视作 EINTR 无限重试。
+            return Err(std::io::Error::other("cancelled"));
+        }
+        self.inner.read(buf)
+    }
+}
+
+struct TarStreamGuard<'a, R> {
+    inner: R,
+    cancel: &'a AtomicBool,
+    read: u64,
+    limit: u64,
+    hit_limit: Arc<AtomicBool>,
+    hit_cancel: Arc<AtomicBool>,
+}
+
+impl<R: Read> Read for TarStreamGuard<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            self.hit_cancel.store(true, Ordering::Relaxed);
+            return Err(std::io::Error::other("cancelled"));
+        }
+        if self.read >= self.limit {
+            self.hit_limit.store(true, Ordering::Relaxed);
+            return Err(std::io::Error::other("tar-decompress-limit"));
+        }
+        let remaining = (self.limit - self.read) as usize;
+        let max_len = buf.len().min(remaining);
+        let n = self.inner.read(&mut buf[..max_len])?;
+        self.read = self.read.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+fn load_tar(
+    path: &Path,
+    kind: Kind,
+    cancel: &AtomicBool,
+) -> Result<(Vec<EntryInfo>, bool, Vec<String>), String> {
+    load_tar_with_limit(path, kind, cancel, MAX_TAR_DECOMPRESS_BYTES)
+}
+
+fn load_tar_with_limit(
+    path: &Path,
+    kind: Kind,
+    cancel: &AtomicBool,
+    limit: u64,
+) -> Result<(Vec<EntryInfo>, bool, Vec<String>), String> {
     let file = std::fs::File::open(path).map_err(|error| format!("无法打开压缩包：{error}"))?;
-    let reader: Box<dyn Read> = match kind {
-        Kind::Tar => Box::new(file),
-        Kind::TarGz => Box::new(flate2::read::GzDecoder::new(file)),
-        Kind::TarXz => Box::new(lzma_rust2::XzReader::new(file, true)),
-        Kind::TarBz2 => Box::new(bzip2::read::BzDecoder::new(file)),
+    let hit_cancel = Arc::new(AtomicBool::new(false));
+    let hit_limit = Arc::new(AtomicBool::new(false));
+    let guarded_file = CancelReader {
+        inner: file,
+        cancel,
+        hit_cancel: hit_cancel.clone(),
+    };
+    let decoded: Box<dyn Read + '_> = match kind {
+        Kind::Tar => Box::new(guarded_file),
+        Kind::TarGz => Box::new(flate2::read::GzDecoder::new(guarded_file)),
+        Kind::TarXz => Box::new(lzma_rust2::XzReader::new(guarded_file, true)),
+        Kind::TarBz2 => Box::new(bzip2::read::BzDecoder::new(guarded_file)),
         _ => return Err("不是 tar 压缩包。".to_string()),
+    };
+    let reader = TarStreamGuard {
+        inner: decoded,
+        cancel,
+        read: 0,
+        limit,
+        hit_limit: hit_limit.clone(),
+        hit_cancel: hit_cancel.clone(),
     };
     let mut archive = tar::Archive::new(reader);
     let entries = archive
@@ -261,8 +336,31 @@ fn load_tar(path: &Path, kind: Kind) -> Result<(Vec<EntryInfo>, bool), String> {
         .map_err(|error| format!("无法读取压缩包：{error}"))?;
     let mut infos = Vec::new();
     let mut truncated = false;
+    let mut notes = Vec::new();
     for next in entries {
-        let entry = next.map_err(|error| format!("无法读取压缩包：{error}"))?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err("已取消预览。".to_string());
+        }
+        let entry = match next {
+            Ok(entry) => entry,
+            Err(error) => {
+                if hit_cancel.load(Ordering::Relaxed) {
+                    return Err("已取消预览。".to_string());
+                }
+                if hit_limit.load(Ordering::Relaxed) {
+                    if infos.is_empty() {
+                        return Err("压缩流过大，已跳过扫描以防卡顿。".to_string());
+                    }
+                    truncated = true;
+                    notes.push(format!(
+                        "压缩流较大，仅扫描前 {} 内容。",
+                        format_file_size(limit)
+                    ));
+                    break;
+                }
+                return Err(format!("无法读取压缩包：{error}"));
+            }
+        };
         if infos.len() >= MAX_ENTRIES {
             truncated = true;
             break;
@@ -290,7 +388,7 @@ fn load_tar(path: &Path, kind: Kind) -> Result<(Vec<EntryInfo>, bool), String> {
             modified,
         });
     }
-    Ok((infos, truncated))
+    Ok((infos, truncated, notes))
 }
 
 #[derive(Default)]
@@ -433,7 +531,43 @@ fn build_preview(
     }
 }
 
+fn check_single_stream_magic(path: &Path, kind: Kind) -> Result<u64, String> {
+    let mut file = std::fs::File::open(path).map_err(|error| format!("无法打开压缩文件：{error}"))?;
+    let length = file
+        .metadata()
+        .map_err(|error| format!("无法读取压缩文件信息：{error}"))?
+        .len();
+    let mut magic = [0u8; 6];
+    let n = file
+        .read(&mut magic)
+        .map_err(|error| format!("无法读取压缩文件头：{error}"))?;
+    match kind {
+        Kind::Gz => {
+            if length < 18 || n < 2 || magic[..2] != [0x1f, 0x8b] {
+                return Err("无法识别该 GZ 压缩文件（文件可能损坏）。".to_string());
+            }
+        }
+        Kind::Xz => {
+            if n < 6 || magic != [0xfd, b'7', b'z', b'X', b'Z', 0x00] {
+                return Err("无法识别该 XZ 压缩文件（文件可能损坏）。".to_string());
+            }
+        }
+        Kind::Bz2 => {
+            if n < 3 || &magic[..3] != b"BZh" {
+                return Err("无法识别该 BZ2 压缩文件（文件可能损坏）。".to_string());
+            }
+        }
+        _ => return Err("不是支持的单文件压缩格式。".to_string()),
+    }
+    Ok(length)
+}
+
 fn load_single_stream(path: &Path, name: &str, kind: Kind, size_bytes: u64) -> PreviewBody {
+    let actual_size = match check_single_stream_magic(path, kind) {
+        Ok(len) => len,
+        Err(message) => return PreviewBody::Message(message),
+    };
+    let size_bytes = actual_size.max(size_bytes);
     let suffix = match kind {
         Kind::Gz => ".gz",
         Kind::Xz => ".xz",
@@ -445,8 +579,18 @@ fn load_single_stream(path: &Path, name: &str, kind: Kind, size_bytes: u64) -> P
     } else {
         name.to_string()
     };
+    let mut notes = vec!["单文件压缩流，仅显示其概要。".to_string()];
     let unpacked = if kind == Kind::Gz {
-        gzip_unpacked_size(path)
+        if size_bytes >= (1u64 << 32) {
+            notes.push("超过 4 GiB 的 GZ 文件无法仅凭尾标确定解压后大小。".to_string());
+            None
+        } else {
+            let size = gzip_unpacked_size(path);
+            if size.is_some() {
+                notes.push("解压后大小按 GZ 尾标 32 位记录估算（超过 4 GiB 时会回绕）。".to_string());
+            }
+            size
+        }
     } else {
         None
     };
@@ -471,14 +615,14 @@ fn load_single_stream(path: &Path, name: &str, kind: Kind, size_bytes: u64) -> P
             size: size_text,
             modified,
         }],
-        notes: vec!["单文件压缩流，仅显示其概要。".to_string()],
+        notes,
     }
 }
 
 fn gzip_unpacked_size(path: &Path) -> Option<u64> {
     let mut file = std::fs::File::open(path).ok()?;
     let length = file.metadata().ok()?.len();
-    if length < 4 {
+    if length < 18 {
         return None;
     }
     file.seek(SeekFrom::Start(length - 4)).ok()?;
@@ -487,7 +631,7 @@ fn gzip_unpacked_size(path: &Path) -> Option<u64> {
     Some(u64::from(u32::from_le_bytes(trailer)))
 }
 
-pub(super) fn load(path: &Path, name: &str, size_bytes: u64) -> PreviewBody {
+pub(super) fn load(path: &Path, name: &str, size_bytes: u64, cancel: &AtomicBool) -> PreviewBody {
     let Some(kind) = kind_of(name) else {
         return PreviewBody::Message("不是支持的压缩包格式。".to_string());
     };
@@ -510,8 +654,10 @@ pub(super) fn load(path: &Path, name: &str, size_bytes: u64) -> PreviewBody {
             }
             Err(message) => PreviewBody::Message(message),
         },
-        Kind::Tar | Kind::TarGz | Kind::TarXz | Kind::TarBz2 => match load_tar(path, kind) {
-            Ok((infos, truncated)) => build_preview(label_of(kind), &infos, truncated, Vec::new()),
+        Kind::Tar | Kind::TarGz | Kind::TarXz | Kind::TarBz2 => match load_tar(path, kind, cancel) {
+            Ok((infos, truncated, notes)) => {
+                build_preview(label_of(kind), &infos, truncated, notes)
+            }
             Err(message) => PreviewBody::Message(message),
         },
         Kind::Gz | Kind::Xz | Kind::Bz2 => load_single_stream(path, name, kind, size_bytes),
@@ -783,6 +929,66 @@ mod tests {
             }
             _ => panic!("应为压缩包预览"),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tar_gz_respects_decompress_limit_and_cancel() {
+        let dir = std::env::temp_dir().join(format!("rt-preview-tarlimit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.tar.gz");
+        let file = std::fs::File::create(&path).unwrap();
+        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+        let payload = vec![0u8; 64 * 1024];
+        let mut header = tar::Header::new_gnu();
+        header.set_size(payload.len() as u64);
+        header.set_mode(0o644);
+        header.set_mtime(0);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "zeros.bin", &payload[..])
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let (infos, truncated, notes) =
+            load_tar_with_limit(&path, Kind::TarGz, &cancel, 4096).unwrap();
+        assert_eq!(infos.len(), 1);
+        assert!(truncated, "超出解压字节上限时应标记截断");
+        assert!(
+            notes.iter().any(|n| n.contains("仅扫描前")),
+            "应附注截断说明：{notes:?}"
+        );
+
+        let cancelled = AtomicBool::new(true);
+        let err = load_tar_with_limit(&path, Kind::TarGz, &cancelled, MAX_TAR_DECOMPRESS_BYTES)
+            .err()
+            .unwrap();
+        assert!(err.contains("取消"), "实际错误：{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forged_single_stream_files_return_message() {
+        let dir = std::env::temp_dir().join(format!("rt-preview-single-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["fake.gz", "fake.xz", "fake.bz2"] {
+            let path = dir.join(name);
+            std::fs::write(&path, b"not really compressed data at all").unwrap();
+            assert!(
+                matches!(load_state(&path).body, PreviewBody::Message(_)),
+                "{name} 应拒绝伪造魔数"
+            );
+        }
+        let short_gz = dir.join("short.gz");
+        std::fs::write(&short_gz, b"\x1f\x8b\x08\x00").unwrap();
+        assert!(matches!(
+            load_state(&short_gz).body,
+            PreviewBody::Message(_)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

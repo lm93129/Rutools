@@ -8,6 +8,7 @@ use super::state::PreviewBody;
 
 const READ_LIMIT: u64 = 4 * 1024 * 1024;
 const OUTPUT_LIMIT: usize = 512 * 1024;
+const BLOCKS_MAX: usize = 4000;
 const SKIP_TAGS: &[&str] = &["script", "style", "noscript", "template", "svg", "iframe"];
 
 pub(super) fn is_html(name: &str) -> bool {
@@ -145,6 +146,30 @@ fn parse_tag(raw: &str, is_end: bool) -> Option<Token> {
     })
 }
 
+fn find_raw_text_end(tail: &str, tag: &str) -> usize {
+    let bytes = tail.as_bytes();
+    let tag_bytes = tag.as_bytes();
+    let mut i = 0;
+    while i + 2 + tag_bytes.len() <= bytes.len() {
+        if bytes[i] == b'<'
+            && bytes[i + 1] == b'/'
+            && bytes[i + 2..i + 2 + tag_bytes.len()].eq_ignore_ascii_case(tag_bytes)
+        {
+            let mut j = i + 2 + tag_bytes.len();
+            if j < bytes.len()
+                && (bytes[j].is_ascii_whitespace() || bytes[j] == b'>' || bytes[j] == b'/')
+            {
+                while j < bytes.len() && bytes[j] != b'>' {
+                    j += 1;
+                }
+                return if j < bytes.len() { j + 1 } else { bytes.len() };
+            }
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
 fn tokenize(html: &str) -> Vec<Token> {
     let mut tokens = Vec::new();
     let mut pos = 0usize;
@@ -166,14 +191,14 @@ fn tokenize(html: &str) -> Vec<Token> {
                 .map_or(html.len(), |index| start + index + 3);
             continue;
         }
-        if tail.starts_with("<![CDATA[") {
-            let end = tail
-                .find("]]>")
-                .map_or(html.len(), |index| start + index + 3);
-            let content_start = (start + 9).min(end);
-            let content_end = end.saturating_sub(3).max(content_start);
+        if let Some(body) = tail.strip_prefix("<![CDATA[") {
+            let content_start = start + 9;
+            let (content_end, next_pos) = match body.find("]]>") {
+                Some(rel_end) => (content_start + rel_end, content_start + rel_end + 3),
+                None => (html.len(), html.len()),
+            };
             tokens.push(Token::Text(html[content_start..content_end].to_string()));
-            pos = end;
+            pos = next_pos;
             continue;
         }
         if tail.starts_with("<!") || tail.starts_with("<?") {
@@ -206,6 +231,17 @@ fn tokenize(html: &str) -> Vec<Token> {
         let is_end = raw.starts_with('/');
         let raw = if is_end { &raw[1..] } else { raw };
         if let Some(token) = parse_tag(raw, is_end) {
+            if let Token::Start {
+                ref name,
+                self_closing: false,
+                ..
+            } = token
+                && (name == "script" || name == "style")
+            {
+                let content_start = end + 1;
+                pos = content_start + find_raw_text_end(&html[content_start..], name);
+                continue;
+            }
             tokens.push(token);
         }
         pos = end + 1;
@@ -336,6 +372,14 @@ impl Builder {
         self.push_text("\n");
     }
 
+    fn push_block(&mut self, block: MdBlock) {
+        if self.blocks.len() >= BLOCKS_MAX {
+            self.truncated = true;
+        } else {
+            self.blocks.push(block);
+        }
+    }
+
     fn flush(&mut self) {
         if self.table.is_some() {
             return;
@@ -345,9 +389,9 @@ impl Builder {
             return;
         }
         if let Some(level) = self.heading {
-            self.blocks.push(MdBlock::Heading { level, spans });
+            self.push_block(MdBlock::Heading { level, spans });
         } else {
-            self.blocks.push(MdBlock::Paragraph(spans));
+            self.push_block(MdBlock::Paragraph(spans));
         }
     }
 
@@ -378,7 +422,7 @@ impl Builder {
         let text = std::mem::take(&mut self.pre_text);
         let text = text.trim_end_matches(['\r', '\n']).to_string();
         if !text.trim().is_empty() {
-            self.blocks.push(MdBlock::Code {
+            self.push_block(MdBlock::Code {
                 language: String::new(),
                 text,
             });
@@ -417,7 +461,7 @@ impl Builder {
         }
         if table.rows.len() > 1 || table.rows.first().is_some_and(|row| row.len() > 1) {
             let headers = table.rows.remove(0);
-            self.blocks.push(MdBlock::Table {
+            self.push_block(MdBlock::Table {
                 headers,
                 rows: table.rows,
             });
@@ -506,7 +550,7 @@ fn parse_html(html: &str, input_truncated: bool) -> (Vec<MdBlock>, bool) {
     let mut b = Builder::new(input_truncated);
     let mut skip: Option<(String, usize)> = None;
     for token in tokenize(html) {
-        if b.budget == 0 {
+        if b.budget == 0 || b.blocks.len() >= BLOCKS_MAX {
             b.truncated = true;
             break;
         }
@@ -555,7 +599,7 @@ fn parse_html(html: &str, input_truncated: bool) -> (Vec<MdBlock>, bool) {
                 } else if name == "hr" {
                     b.flush();
                     if b.table.is_none() {
-                        b.blocks.push(MdBlock::Rule);
+                        b.push_block(MdBlock::Rule);
                     }
                 } else if name == "pre" {
                     b.flush();
@@ -581,7 +625,7 @@ fn parse_html(html: &str, input_truncated: bool) -> (Vec<MdBlock>, bool) {
                     let marker = match b.lists.last_mut() {
                         Some(list) if list.ordered => {
                             let marker = format!("{}. ", list.next);
-                            list.next += 1;
+                            list.next = list.next.saturating_add(1);
                             marker
                         }
                         _ => "• ".to_string(),
@@ -827,5 +871,35 @@ mod tests {
         let text = plain_text("<h1>标题</h1><p>正文<script>x()</script></p><ul><li>项</li></ul>");
         assert!(text.contains("标题") && text.contains("正文") && text.contains("项"));
         assert!(!text.contains("x()"));
+    }
+
+    #[test]
+    fn unclosed_cdata_with_multibyte_utf8_does_not_panic() {
+        let text1 = plain_text("<![CDATA[中a");
+        assert_eq!(text1, "中a");
+        let text2 = plain_text("<html><![CDATA[中文");
+        assert_eq!(text2, "中文");
+        let text3 = plain_text("a<![CDATA[内容]]>b");
+        assert_eq!(text3, "a内容b");
+    }
+
+    #[test]
+    fn script_with_stray_quote_and_lt_preserves_following_body() {
+        let html = r#"<script type="text/javascript">const s = 'unclosed; if (a < b) { console.log(1); }</script><p>后续正文</p>"#;
+        let text = plain_text(html);
+        assert!(text.contains("后续正文"), "实际输出：{text}");
+        assert!(!text.contains("console.log"), "脚本不应泄漏：{text}");
+    }
+
+    #[test]
+    fn many_rules_and_max_ol_start_are_bounded() {
+        let hrs = "<hr>".repeat(BLOCKS_MAX + 1000);
+        let (blocks, truncated) = parse_html(&hrs, false);
+        assert!(truncated);
+        assert_eq!(blocks.len(), BLOCKS_MAX);
+
+        let ol = r#"<ol start="18446744073709551615"><li>a</li><li>b</li></ol>"#;
+        let text = plain_text(ol);
+        assert!(text.contains('a') && text.contains('b'));
     }
 }

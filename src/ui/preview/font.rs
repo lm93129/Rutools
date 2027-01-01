@@ -150,18 +150,17 @@ fn render_sample(face: &Face<'_>, text: &str, size: u32) -> Option<Bitmap> {
             None => {}
         }
     }
-    if let Some(path) = builder.finish() {
-        let mut paint = Paint::default();
-        paint.set_color_rgba8(24, 24, 27, 255);
-        paint.anti_alias = true;
-        pixmap.fill_path(
-            &path,
-            &paint,
-            FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
-    }
+    let path = builder.finish()?;
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(24, 24, 27, 255);
+    paint.anti_alias = true;
+    pixmap.fill_path(
+        &path,
+        &paint,
+        FillRule::Winding,
+        Transform::identity(),
+        None,
+    );
     Bitmap::from_rgba(SAMPLE_WIDTH, height, pixmap.data().to_vec())
 }
 
@@ -181,10 +180,22 @@ pub(super) fn load(path: &Path, size_bytes: u64) -> PreviewBody {
             "字体文件超过 64 MB，已跳过预览；请按 Enter 用系统应用打开。".to_string(),
         );
     }
-    let data = match std::fs::read(path) {
-        Ok(data) => data,
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
         Err(error) => return PreviewBody::Message(format!("读取失败：{error}")),
     };
+    let mut data = Vec::new();
+    if let Err(error) = std::io::Read::read_to_end(
+        &mut std::io::Read::take(file, MAX_FONT_BYTES + 1),
+        &mut data,
+    ) {
+        return PreviewBody::Message(format!("读取失败：{error}"));
+    }
+    if data.len() as u64 > MAX_FONT_BYTES {
+        return PreviewBody::Message(
+            "字体文件超过 64 MB，已跳过预览；请按 Enter 用系统应用打开。".to_string(),
+        );
+    }
     let face = match Face::parse(&data, 0) {
         Ok(face) => face,
         Err(error) => return PreviewBody::Message(format!("无法解析字体：{error}")),
@@ -316,5 +327,24 @@ mod tests {
             }
             _ => panic!("系统字体应能生成字体预览"),
         }
+    }
+
+    #[test]
+    fn empty_outline_sample_returns_none() {
+        let Some(windir) = std::env::var_os("WINDIR") else {
+            return;
+        };
+        let fonts = Path::new(&windir).join("Fonts");
+        let Some(path) = ["arial.ttf", "segoeui.ttf", "msyh.ttc"]
+            .into_iter()
+            .map(|name| fonts.join(name))
+            .find(|path| path.is_file())
+        else {
+            return;
+        };
+        let data = std::fs::read(&path).unwrap();
+        let face = Face::parse(&data, 0).unwrap();
+        assert!(render_sample(&face, "\u{E000}", 24).is_none());
+        assert!(render_sample(&face, "   ", 24).is_none());
     }
 }

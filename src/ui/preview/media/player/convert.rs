@@ -84,6 +84,8 @@ impl Plane for P16<'_> {
     }
 }
 
+const MAX_CONVERT_PIXELS: u64 = 33_177_600;
+
 #[allow(clippy::too_many_arguments)]
 fn yuv<P: Plane>(
     frame: &Frame,
@@ -97,9 +99,31 @@ fn yuv<P: Plane>(
 ) -> Vec<u8> {
     let (fw, fh) = (frame.width as usize, frame.height as usize);
     let (sx, sy) = shifts;
-    let (cw, ch) = ((fw + (1 << sx) - 1) >> sx, (fh + (1 << sy) - 1) >> sy);
-    let mut out = vec![0u8; (w * h * 4) as usize];
-    if fw == 0 || fh == 0 || y.len() < fw * fh || u.len() < cw * ch || v.len() < cw * ch {
+    let cw = (fw.saturating_add((1usize << sx.min(16)) - 1)) >> sx.min(16);
+    let ch = (fh.saturating_add((1usize << sy.min(16)) - 1)) >> sy.min(16);
+    let Some(out_len) = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return Vec::new();
+    };
+    let mut out = vec![0u8; out_len];
+    let Some(y_need) = fw.checked_mul(fh) else {
+        return out;
+    };
+    let Some(c_need) = cw.checked_mul(ch) else {
+        return out;
+    };
+    if fw == 0
+        || fh == 0
+        || cw == 0
+        || ch == 0
+        || w == 0
+        || h == 0
+        || y.len() < y_need
+        || u.len() < c_need
+        || v.len() < c_need
+    {
         return out;
     }
     let (kx, ky) = (fw as f32 / w as f32, fh as f32 / h as f32);
@@ -137,9 +161,15 @@ fn yuv<P: Plane>(
 /// 把 `frame` 缩放转换为 `w`×`h` RGBA8（宽高比由调用方保证）。
 pub fn to_rgba(frame: &Frame, w: u32, h: u32) -> Vec<u8> {
     let (w, h) = (w.max(1), h.max(1));
-    // 缩小先在本尺寸转换再重采样，避免只读最近邻导致细线闪烁。
+    if frame.width == 0 || frame.height == 0 {
+        let len = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        return vec![0u8; len];
+    }
+    // 缩小先在本尺寸转换再重采样，避免只读最近邻导致细线闪烁；超大帧跳过中间缓冲。
     let (iw, ih) = (frame.width.max(w), frame.height.max(h));
+    let inter_pixels = u64::from(iw).saturating_mul(u64::from(ih));
     if (iw, ih) != (w, h)
+        && inter_pixels <= MAX_CONVERT_PIXELS
         && let Some(small) = shrink(&convert(frame, iw, ih), (iw, ih), (w, h))
     {
         return small;
@@ -193,14 +223,14 @@ fn convert(frame: &Frame, w: u32, h: u32) -> Vec<u8> {
                 h,
             )
         }
-        Planes::Rgba8(d) => rgba(frame, w, h, |i| {
+        Planes::Rgba8(d) => rgba(frame, w, h, d.len(), |i| {
             [
                 d[i] as f32 / 255.0,
                 d[i + 1] as f32 / 255.0,
                 d[i + 2] as f32 / 255.0,
             ]
         }),
-        Planes::RgbaF32(d) => rgba(frame, w, h, |i| {
+        Planes::RgbaF32(d) => rgba(frame, w, h, d.len(), |i| {
             let a = d[i + 3].max(1e-5);
             [
                 (d[i] / a).max(0.0).powf(1.0 / 2.2),
@@ -211,9 +241,27 @@ fn convert(frame: &Frame, w: u32, h: u32) -> Vec<u8> {
     }
 }
 
-fn rgba(frame: &Frame, w: u32, h: u32, at: impl Fn(usize) -> [f32; 3] + Sync) -> Vec<u8> {
+fn rgba(
+    frame: &Frame,
+    w: u32,
+    h: u32,
+    src_len: usize,
+    at: impl Fn(usize) -> [f32; 3] + Sync,
+) -> Vec<u8> {
     let (fw, fh) = (frame.width as usize, frame.height as usize);
-    let mut out = vec![0u8; (w * h * 4) as usize];
+    let Some(out_len) = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return Vec::new();
+    };
+    let mut out = vec![0u8; out_len];
+    let Some(src_need) = fw.checked_mul(fh).and_then(|n| n.checked_mul(4)) else {
+        return out;
+    };
+    if fw == 0 || fh == 0 || w == 0 || h == 0 || src_len < src_need {
+        return out;
+    }
     out.par_chunks_mut((w * 4) as usize)
         .enumerate()
         .for_each(|(oy, row)| {
@@ -229,4 +277,39 @@ fn rgba(frame: &Frame, w: u32, h: u32, at: impl Fn(usize) -> [f32; 3] + Sync) ->
             }
         });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_frames_do_not_panic() {
+        let zero = Frame {
+            width: 0,
+            height: 0,
+            planes: Planes::Rgba8(Vec::new().into()),
+            color: filmcraft_color::ColorInfo::default(),
+            pts: 0.0,
+        };
+        assert_eq!(to_rgba(&zero, 2, 2).len(), 16);
+
+        let truncated8 = Frame {
+            width: 4,
+            height: 4,
+            planes: Planes::Rgba8(vec![1, 2, 3].into()),
+            color: filmcraft_color::ColorInfo::default(),
+            pts: 0.0,
+        };
+        assert_eq!(to_rgba(&truncated8, 2, 2).len(), 16);
+
+        let truncated_f32 = Frame {
+            width: 4,
+            height: 4,
+            planes: Planes::RgbaF32(vec![1.0, 2.0].into()),
+            color: filmcraft_color::ColorInfo::default(),
+            pts: 0.0,
+        };
+        assert_eq!(to_rgba(&truncated_f32, 2, 2).len(), 16);
+    }
 }

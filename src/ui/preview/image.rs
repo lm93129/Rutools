@@ -92,21 +92,28 @@ pub(super) fn load(path: &Path, size_bytes: u64) -> PreviewBody {
 }
 
 fn load_with_image_crate(path: &Path) -> PreviewBody {
-    use image::GenericImageView;
-    let reader = match image::ImageReader::open(path) {
+    use image::{GenericImageView, ImageDecoder};
+    let mut reader = match image::ImageReader::open(path) {
         Ok(r) => match r.with_guessed_format() {
             Ok(r) => r,
             Err(error) => return PreviewBody::Message(format!("无法识别图片格式：{error}")),
         },
         Err(error) => return PreviewBody::Message(format!("无法打开图片：{error}")),
     };
-    let (width, height) = match reader.into_dimensions() {
-        Ok(dims) => dims,
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_SIDE);
+    limits.max_image_height = Some(MAX_IMAGE_SIDE);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    let decoder = match reader.into_decoder() {
+        Ok(decoder) => decoder,
         Err(error) => return PreviewBody::Message(format!("图片头解析失败：{error}")),
     };
-    if width == 0
-        || height == 0
-        || width > MAX_IMAGE_SIDE
+    let (width, height) = decoder.dimensions();
+    if width == 0 || height == 0 {
+        return PreviewBody::Message("图片解码失败：图片尺寸为 0".to_string());
+    }
+    if width > MAX_IMAGE_SIDE
         || height > MAX_IMAGE_SIDE
         || (width as u64).saturating_mul(height as u64) > MAX_IMAGE_PIXELS
     {
@@ -114,11 +121,7 @@ fn load_with_image_crate(path: &Path) -> PreviewBody {
             "图片分辨率过大（{width} × {height}），已跳过解码以防内存溢出；请按 Enter 用系统看图打开。"
         ));
     }
-    let img = match image::ImageReader::open(path)
-        .and_then(|r| r.with_guessed_format())
-        .map_err(image::ImageError::IoError)
-        .and_then(|r| r.decode())
-    {
+    let img = match image::DynamicImage::from_decoder(decoder) {
         Ok(img) => img,
         Err(error) => return PreviewBody::Message(format!("图片解码失败：{error}")),
     };
@@ -170,24 +173,22 @@ fn bitmap_from_rgba(
 
 /// 通过 Windows Imaging Component 解码 HEIC / AVIF（依赖系统安装的 HEIF/HEVC、AVIF 图像扩展）。
 fn decode_wic(path: &Path) -> Result<PreviewImage, String> {
-    let decoded = crate::platform::wic::decode_rgba(path, PREVIEW_MAX_W, PREVIEW_MAX_H)
-        .map_err(|error| {
+    let decoded = crate::platform::wic::decode_rgba(
+        path,
+        PREVIEW_MAX_W,
+        PREVIEW_MAX_H,
+        MAX_IMAGE_SIDE,
+        MAX_IMAGE_PIXELS,
+    )
+    .map_err(|error| {
+        if error.contains("图片分辨率过大") || error.contains("图片尺寸为 0") {
+            error
+        } else {
             format!(
                 "图片解码失败：系统 WIC 无法打开该图片（可能缺少 HEIF/HEVC 或 AVIF 图像扩展，或文件已损坏：{error}）；请按 Enter 用系统看图打开。"
             )
-        })?;
-    if decoded.width == 0 || decoded.height == 0 {
-        return Err("图片解码失败：图片尺寸为 0".to_string());
-    }
-    if decoded.width > MAX_IMAGE_SIDE
-        || decoded.height > MAX_IMAGE_SIDE
-        || (decoded.width as u64).saturating_mul(decoded.height as u64) > MAX_IMAGE_PIXELS
-    {
-        return Err(format!(
-            "图片分辨率过大（{} × {}），已跳过解码以防内存溢出；请按 Enter 用系统看图打开。",
-            decoded.width, decoded.height
-        ));
-    }
+        }
+    })?;
     Ok(PreviewImage {
         width: decoded.width,
         height: decoded.height,

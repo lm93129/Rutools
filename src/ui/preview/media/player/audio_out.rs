@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use anyhow::{anyhow, bail};
 
-use super::super::com::{CLSCTX_ALL, ComPtr, create_instance, guid, init_mta, vtable};
+use super::super::com::{CLSCTX_ALL, ComPtr, create_instance, guid, vtable};
 
 pub trait AudioSink: Send {
     fn sample_rate(&self) -> u32;
@@ -146,6 +146,12 @@ const IID_IAUDIO_CLOCK: Guid = guid(
     [0x81, 0x2C, 0xEF, 0x96, 0x35, 0x87, 0x28, 0xE7],
 );
 
+const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: Guid = guid(
+    0x0000_0003,
+    0x0000,
+    0x0010,
+    [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
+);
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 const SHAREMODE_SHARED: i32 = 0;
@@ -153,6 +159,20 @@ const STREAMFLAGS_AUTOCONVERT: u32 = 0x8000_0000;
 const STREAMFLAGS_SRC_DEFAULT_QUALITY: u32 = 0x0800_0000;
 /// 共享模式缓冲时长（100 纳秒单位）：100 ms。
 const BUFFER_HNS: i64 = 1_000_000;
+
+/// 自动释放 `CoTaskMem` 分配的混音格式指针，防止重试分支提前返回时泄漏。
+struct CoTaskMem(*mut WaveFormatEx);
+
+impl Drop for CoTaskMem {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: 指针由 GetMixFormat 返回，交由 CoTaskMemFree 释放。
+            unsafe {
+                super::super::com::CoTaskMemFree(self.0.cast::<c_void>());
+            }
+        }
+    }
+}
 
 /// 从虚表取第 `index` 项并转换为函数指针类型。
 ///
@@ -207,8 +227,8 @@ type GetFrequencyFn = unsafe extern "system" fn(*mut c_void, *mut u64) -> i32;
 type GetPositionFn = unsafe extern "system" fn(*mut c_void, *mut u64, *mut u64) -> i32;
 
 /// 打开默认扬声器的共享模式输出（设备混音采样率与声道数，32 位浮点）。
+/// 调用方所在线程需已初始化 COM MTA（由 `ComGuard` 管理生命周期）。
 pub fn wasapi_sink() -> anyhow::Result<Box<dyn AudioSink>> {
-    init_mta();
     let enumerator = ComPtr::new(
         create_instance(&CLSID_MM_DEVICE_ENUMERATOR, &IID_IMM_DEVICE_ENUMERATOR)
             .map_err(|hr| anyhow!("无法创建 MMDeviceEnumerator：0x{:08X}", hr as u32))?,
@@ -251,23 +271,30 @@ pub fn wasapi_sink() -> anyhow::Result<Box<dyn AudioSink>> {
     if hr < 0 || mix.is_null() {
         bail!("读取音频混音格式失败：0x{:08X}", hr as u32);
     }
-    // SAFETY: mix 指向系统分配的 WAVEFORMATEX，读取字段期间有效。
+    let mix_guard = CoTaskMem(mix);
+    // SAFETY: mix 指向系统分配的 WAVEFORMATEX，读取字段期间有效；读 extensible 子格式前校验 cb_size >= 22。
     let (rate, mut channels, float_mix) = unsafe {
-        let format = &*mix;
+        let format = &*mix_guard.0;
         let rate = format.samples_per_sec;
         let channels = format.channels;
-        let float_mix = format.bits_per_sample == 32
-            && (format.format_tag == WAVE_FORMAT_IEEE_FLOAT
-                || (format.format_tag == WAVE_FORMAT_EXTENSIBLE
-                    && (*(mix as *const WaveFormatExtensible)).sub_format.data1 == 3));
+        let is_ext_float = format.format_tag == WAVE_FORMAT_EXTENSIBLE
+            && format.cb_size >= 22
+            && std::ptr::read_unaligned(
+                std::ptr::addr_of!((*(mix_guard.0 as *const WaveFormatExtensible)).sub_format),
+            ) == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+        let float_mix =
+            format.bits_per_sample == 32 && (format.format_tag == WAVE_FORMAT_IEEE_FLOAT || is_ext_float);
         (rate, channels, float_mix)
     };
+    if rate == 0 || channels == 0 {
+        bail!("音频设备混音格式无效：{rate} Hz / {channels} 声道");
+    }
     let plain = |ch: u16| WaveFormatEx {
         format_tag: WAVE_FORMAT_IEEE_FLOAT,
         channels: ch,
         samples_per_sec: rate,
-        avg_bytes_per_sec: rate * u32::from(ch) * 4,
-        block_align: ch * 4,
+        avg_bytes_per_sec: rate.saturating_mul(u32::from(ch)).saturating_mul(4),
+        block_align: ch.saturating_mul(4),
         bits_per_sample: 32,
         cb_size: 0,
     };
@@ -288,7 +315,7 @@ pub fn wasapi_sink() -> anyhow::Result<Box<dyn AudioSink>> {
         }
     };
     let mut result = if float_mix {
-        initialize(&client, 0, mix)
+        initialize(&client, 0, mix_guard.0)
     } else {
         initialize(&client, convert, &plain(channels))
     };
@@ -301,10 +328,7 @@ pub fn wasapi_sink() -> anyhow::Result<Box<dyn AudioSink>> {
         channels = 2;
         result = initialize(&client, convert, &plain(2));
     }
-    // SAFETY: 释放 CoTaskMem 分配的混音格式。
-    unsafe {
-        super::super::com::CoTaskMemFree(mix as *mut c_void);
-    }
+    drop(mix_guard);
     if result < 0 {
         bail!("初始化音频流失败：0x{:08X}", result as u32);
     }
@@ -317,15 +341,17 @@ pub fn wasapi_sink() -> anyhow::Result<Box<dyn AudioSink>> {
     if hr < 0 {
         bail!("读取音频缓冲区大小失败：0x{:08X}", hr as u32);
     }
-    let mut render: *mut c_void = std::ptr::null_mut();
+    let mut render_raw: *mut c_void = std::ptr::null_mut();
     // SAFETY: client 有效，请求 IAudioRenderClient 服务。
     let hr = unsafe {
         let f: GetServiceFn = slot(client.raw(), 14);
-        f(client.raw(), &IID_IAUDIO_RENDER_CLIENT, &mut render)
+        f(client.raw(), &IID_IAUDIO_RENDER_CLIENT, &mut render_raw)
     };
-    if hr < 0 || render.is_null() {
+    if hr < 0 || render_raw.is_null() {
         bail!("获取音频渲染接口失败：0x{:08X}", hr as u32);
     }
+    // 立即交由 ComPtr 托管，防止后续获取 clock 或 frequency 失败时泄漏 COM 引用。
+    let render = ComPtr::new(render_raw);
     let mut clock: *mut c_void = std::ptr::null_mut();
     // SAFETY: client 有效，请求 IAudioClock 服务。
     let hr = unsafe {
@@ -347,7 +373,7 @@ pub fn wasapi_sink() -> anyhow::Result<Box<dyn AudioSink>> {
     }
     Ok(Box::new(Wasapi {
         client,
-        render: ComPtr::new(render),
+        render,
         clock,
         clock_freq,
         buffer_frames,
@@ -410,6 +436,9 @@ impl AudioSink for Wasapi {
 
     fn write(&mut self, interleaved: &[f32]) -> usize {
         let ch = self.channels as usize;
+        if ch == 0 {
+            return 0;
+        }
         let mut padding = self.buffer_frames;
         // SAFETY: client 有效，输出指针可写；失败时按满缓冲处理。
         let hr = unsafe {
@@ -424,6 +453,9 @@ impl AudioSink for Wasapi {
         if n == 0 {
             return 0;
         }
+        let Some(sample_count) = n.checked_mul(ch) else {
+            return 0;
+        };
         let mut ptr: *mut u8 = std::ptr::null_mut();
         // SAFETY: render 有效，GetBuffer 返回可写缓冲区指针，使用后 ReleaseBuffer。
         unsafe {
@@ -431,9 +463,16 @@ impl AudioSink for Wasapi {
             if get(self.render.raw(), n as u32, &mut ptr) < 0 || ptr.is_null() {
                 return 0;
             }
-            let out = std::slice::from_raw_parts_mut(ptr as *mut f32, n * ch);
-            for (o, i) in out.iter_mut().zip(interleaved) {
-                *o = i * self.volume;
+            if (ptr as usize).is_multiple_of(std::mem::align_of::<f32>()) {
+                let out = std::slice::from_raw_parts_mut(ptr as *mut f32, sample_count);
+                for (o, i) in out.iter_mut().zip(interleaved) {
+                    *o = i * self.volume;
+                }
+            } else {
+                let out = ptr as *mut f32;
+                for (idx, i) in interleaved.iter().take(sample_count).enumerate() {
+                    std::ptr::write_unaligned(out.add(idx), i * self.volume);
+                }
             }
             let release: ReleaseBufferFn = slot(self.render.raw(), 4);
             let _ = release(self.render.raw(), n as u32, 0);

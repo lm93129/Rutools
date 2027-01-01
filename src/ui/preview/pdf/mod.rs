@@ -29,9 +29,9 @@ pub(super) fn is_pdf(name: &str) -> bool {
 }
 
 pub(super) fn is_pdf_path(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(is_pdf)
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
 }
 
 pub(super) fn load(path: &Path) -> PreviewBody {
@@ -75,6 +75,8 @@ pub(super) struct PdfRuntime {
     range: Option<(usize, usize)>,
     /// 最近一次布局的顶部页索引，用于状态栏显示“第 x / N 页”。
     top_page: usize,
+    /// 后台 PDF 会话线程是否已异常退出。
+    disconnected: bool,
 }
 
 impl PdfRuntime {
@@ -88,6 +90,7 @@ impl PdfRuntime {
             width: None,
             range: None,
             top_page: 0,
+            disconnected: false,
         }
     }
 
@@ -118,9 +121,14 @@ impl PdfRuntime {
                 }
                 Some(PdfEventKind::Rendered)
             }
+            Ok(engine::PdfEvent::Skipped { page, width }) => {
+                self.pending.retain(|&(p, w)| !(p == page && w == width));
+                Some(PdfEventKind::Rendered)
+            }
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.session = None;
+                self.disconnected = true;
                 let pending = std::mem::take(&mut self.pending);
                 for (page, width) in pending {
                     self.fail(page, width, "PDF 预览线程不可用".to_string());
@@ -149,7 +157,7 @@ impl PdfRuntime {
 
     fn store(&mut self, page: usize, width: u32, bitmap: Bitmap) {
         let (w, h) = bitmap.size();
-        let bytes = w as usize * h as usize * 4;
+        let bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
         self.clock = self.clock.wrapping_add(1);
         let used = self.clock;
         self.cache
@@ -163,7 +171,7 @@ impl PdfRuntime {
         });
         self.failures
             .retain(|(p, w, _)| !(*p == page && *w == width));
-        self.evict();
+        self.evict(Some((page, width)));
     }
 
     fn fail(&mut self, page: usize, width: u32, message: String) {
@@ -172,22 +180,45 @@ impl PdfRuntime {
         self.failures.push((page, width, message));
     }
 
-    /// 把缓存限制在页数与字节预算内：先淘汰旧宽度的图，再淘汰视口外、最久未用的页。
-    fn evict(&mut self) {
+    /// 把缓存限制在页数与字节预算内：先淘汰旧宽度的图，再优先淘汰视口外最久未用的页；
+    /// 避免淘汰当前视口内条目导致 `store -> evict -> 重绘 -> sync` 的无限重渲染死循环。
+    fn evict(&mut self, keep: Option<(usize, u32)>) {
         if let Some(width) = self.width {
             self.cache.retain(|entry| entry.width == width);
         }
         let wanted = self.range;
-        while self.cache.len() > PDF_CACHE_MAX_PAGES
-            || self.cache.iter().map(|entry| entry.bytes).sum::<usize>() > PDF_CACHE_MAX_BYTES
-        {
-            let Some((victim, _)) = self.cache.iter().enumerate().min_by_key(|(_, entry)| {
-                let inside = wanted.is_some_and(|(a, b)| entry.page >= a && entry.page <= b);
-                (inside, entry.used)
-            }) else {
+        let hard_bytes = PDF_CACHE_MAX_BYTES.saturating_mul(2);
+        loop {
+            let total_bytes: usize = self.cache.iter().map(|entry| entry.bytes).sum();
+            let over_soft =
+                self.cache.len() > PDF_CACHE_MAX_PAGES || total_bytes > PDF_CACHE_MAX_BYTES;
+            if !over_soft {
                 break;
-            };
-            self.cache.remove(victim);
+            }
+            let outside_victim = self
+                .cache
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| !wanted.is_some_and(|(a, b)| entry.page >= a && entry.page <= b))
+                .min_by_key(|(_, entry)| entry.used)
+                .map(|(idx, _)| idx);
+            if let Some(victim) = outside_victim {
+                self.cache.remove(victim);
+                continue;
+            }
+            if total_bytes > hard_bytes
+                && self.cache.len() > 1
+                && let Some((victim, _)) = self
+                    .cache
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| keep != Some((entry.page, entry.width)))
+                    .min_by_key(|(_, entry)| entry.used)
+            {
+                self.cache.remove(victim);
+                continue;
+            }
+            break;
         }
     }
 
@@ -196,18 +227,40 @@ impl PdfRuntime {
         self.top_page = top_page.min(page_count.saturating_sub(1));
         self.width = Some(width);
         self.failures.retain(|(_, w, _)| *w == width);
-        self.pending.retain(|&(_, w)| w == width);
         if page_count == 0 {
             self.range = None;
             return;
         }
-        // 虚拟列表只构建可见行（另带少量余量）；上下各多预取一页，滚动时更跟手。
+        // 告知后台最新目标宽度以快速跳过过期请求，同时保留在途 pending 计数以维持背压。
+        if let Some(session) = &self.session {
+            session.set_target_width(width);
+        }
+        // 虚拟列表只构建可见行（另带少量余量）；上下各多预取一页，但总范围不超过缓存页上限。
         let (first, last) = match (built.iter().min().copied(), built.iter().max().copied()) {
-            (Some(first), Some(last)) => (first.saturating_sub(1), (last + 1).min(page_count - 1)),
+            (Some(bmin), Some(bmax)) => {
+                let bmax = bmax.min(page_count - 1);
+                let bmin = bmin.min(bmax);
+                if bmax - bmin + 1 >= PDF_CACHE_MAX_PAGES {
+                    let mid = (bmin + bmax) / 2;
+                    let half = PDF_CACHE_MAX_PAGES / 2;
+                    let start = mid
+                        .saturating_sub(half)
+                        .min(page_count.saturating_sub(PDF_CACHE_MAX_PAGES));
+                    let end = (start + PDF_CACHE_MAX_PAGES - 1).min(page_count - 1);
+                    (start, end)
+                } else {
+                    let expanded = (bmin.saturating_sub(1), (bmax + 1).min(page_count - 1));
+                    if expanded.1 - expanded.0 < PDF_CACHE_MAX_PAGES {
+                        expanded
+                    } else {
+                        (bmin, bmax)
+                    }
+                }
+            }
             _ => (0, (page_count - 1).min(1)),
         };
         self.range = Some((first, last));
-        self.evict();
+        self.evict(None);
         let Some(session) = &self.session else {
             return;
         };
@@ -298,9 +351,10 @@ pub(super) fn render(
                 .show(|ui, index| {
                     built.push(index);
                     let size = sizes[index];
-                    let page_h = (page_w * size.height / size.width.max(1.0)).max(1.0);
+                    let page_h = (page_w * size.height / size.width.max(1.0)).clamp(1.0, page_w * 8.0);
                     let bitmap = pdf.bitmap(index, render_width);
-                    let failed = bitmap.is_none() && pdf.failed(index, render_width);
+                    let failed =
+                        bitmap.is_none() && (pdf.failed(index, render_width) || pdf.disconnected);
                     ui.column()
                         .w_fill()
                         .items_center()
@@ -340,7 +394,7 @@ pub(super) fn render(
                             }
                         });
                 });
-            let top_page = ui.top_row(&list).0;
+            let top_page = ui.top_row(&list).0.min(sizes.len().saturating_sub(1));
             if top_page != pdf.top_page {
                 // 顶部页码在列表绘制前已画完，换页后补一帧让状态栏与滚动位置同步。
                 ui.request_repaint();
@@ -548,6 +602,51 @@ mod tests {
         app.preview.close();
         assert!(app.preview.pdf.cache.is_empty());
         assert!(app.preview.pdf.session.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pdf_runtime_caps_range_and_does_not_thrash_cache() {
+        let mut runtime = PdfRuntime::new();
+        let built: Vec<usize> = (0..12).collect();
+        runtime.sync(&built, 20, 640, 0);
+        let (first, last) = runtime.range.expect("range");
+        assert!(
+            last - first < PDF_CACHE_MAX_PAGES,
+            "预取范围不应超过缓存页上限：{first}..={last}"
+        );
+        // 即使视口内某页位图超过软上限，也不得在 store 时将自身淘汰造成死循环。
+        let big = Bitmap::from_rgba(2, 2, vec![255; 16]).unwrap();
+        runtime.cache.push(PdfCachedPage {
+            page: first,
+            width: 640,
+            bitmap: big.clone(),
+            bytes: PDF_CACHE_MAX_BYTES + 1024,
+            used: 1,
+        });
+        runtime.evict(Some((first, 640)));
+        assert!(
+            runtime.cache.iter().any(|entry| entry.page == first),
+            "视口内唯一条目不应被自身淘汰"
+        );
+    }
+
+    #[test]
+    fn pdf_runtime_marks_disconnected_after_session_exits() {
+        let dir = std::env::temp_dir().join(format!("rt-pdf-disc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bad.pdf");
+        std::fs::write(&path, b"%PDF-1.4 broken").unwrap();
+        let mut runtime = PdfRuntime::new();
+        runtime.start(path, Waker::new(|| {}));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !runtime.disconnected && Instant::now() < deadline {
+            if runtime.poll().is_none() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(runtime.disconnected, "损坏 PDF 的后台线程退出后应标记 disconnected");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

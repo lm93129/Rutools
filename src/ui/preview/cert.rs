@@ -2,12 +2,16 @@
 //!
 //! 只读取证书本身的公开字段，不校验证书链或签名。
 
+use std::io::Read;
 use std::path::Path;
 
 use base64::Engine as _;
 use chrono::{Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 
 use super::state::PreviewBody;
+
+/// 证书文件读取上限，避免畸形大文件占用内存。
+const MAX_CERT_BYTES: u64 = 1024 * 1024;
 
 /// 以信息卡展示的证书文件扩展名。
 pub(super) const EXTENSIONS: &[&str] = &["cer", "crt", "der", "pem"];
@@ -21,10 +25,21 @@ pub(super) fn load(path: &Path) -> PreviewBody {
         ("类型".to_string(), "证书".to_string()),
         ("路径".to_string(), path.to_string_lossy().into_owned()),
     ];
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
         Err(error) => return PreviewBody::Message(format!("读取失败：{error}")),
     };
+    let mut bytes = Vec::new();
+    if let Err(error) = file.take(MAX_CERT_BYTES + 1).read_to_end(&mut bytes) {
+        return PreviewBody::Message(format!("读取失败：{error}"));
+    }
+    if bytes.len() as u64 > MAX_CERT_BYTES {
+        rows.push((
+            "说明".to_string(),
+            "证书文件过大（超过 1 MB），已跳过解析；按 Enter 用默认应用打开。".to_string(),
+        ));
+        return PreviewBody::Info { rows };
+    }
     match parse_certificate(&bytes) {
         Some(cert) => {
             rows.push(("主题".to_string(), cert.subject));
@@ -270,7 +285,8 @@ fn oid_label(oid: &str) -> String {
 
 fn decode_string(tag: u8, bytes: &[u8]) -> String {
     match tag {
-        0x0c | 0x13 | 0x16 | 0x12 | 0x1a | 0x14 => bytes.iter().map(|&b| b as char).collect(),
+        0x0c => String::from_utf8_lossy(bytes).into_owned(),
+        0x13 | 0x16 | 0x12 | 0x1a | 0x14 => bytes.iter().map(|&b| b as char).collect(),
         0x1e => {
             let units: Vec<u16> = bytes
                 .as_chunks::<2>()
@@ -354,7 +370,7 @@ fn parse_time(tag: u8, bytes: &[u8]) -> Option<NaiveDateTime> {
     let day = value(2) * 10 + value(3);
     let hour = value(4) * 10 + value(5);
     let minute = value(6) * 10 + value(7);
-    let second = if digits.len() > offset + 8 {
+    let second = if digits.len() >= offset + 10 {
         value(8) * 10 + value(9)
     } else {
         0
@@ -464,5 +480,33 @@ mod tests {
         assert!(is_cert_name("root.crt"));
         assert!(is_cert_name("cert.der"));
         assert!(!is_cert_name("note.txt"));
+    }
+
+    #[test]
+    fn decodes_utf8_subject_and_handles_odd_generalized_time() {
+        let version = tlv(0xa0, &tlv(0x02, &[2]));
+        let serial = tlv(0x02, &[0x01]);
+        let alg = seq(&tlv(
+            0x06,
+            &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b],
+        ));
+        let issuer = name("测试颁发者", "示例机构");
+        let validity = seq(&[tlv(0x18, b"20250101000000Z"), tlv(0x18, b"20261231235959Z")].concat());
+        let subject = name("测试证书", "示例组织");
+        let tbs = seq(&[version, serial, alg.clone(), issuer, validity, subject].concat());
+        let der = seq(&[tbs, alg, tlv(0x03, &[0x00])].concat());
+        let cert = parse_certificate(&der).expect("含中文 UTF8String 证书应可解析");
+        assert_eq!(cert.subject, "CN=测试证书, O=示例组织");
+        assert_eq!(cert.issuer, "CN=测试颁发者, O=示例机构");
+
+        // 13 位数字的 GeneralizedTime 不得越界 panic。
+        let parsed = parse_time(0x18, b"2025010100001Z").expect("13 位 GeneralizedTime 应安全解析");
+        assert_eq!(
+            parsed,
+            NaiveDate::from_ymd_opt(2025, 1, 1)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+        );
     }
 }
