@@ -11,7 +11,9 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use cpui::{Bitmap, Waker};
 
-use super::{cert, hex, image, info, markdown, pdf, pe, text};
+use super::{
+    archive, cert, email, font, hex, html, image, info, markdown, odf, pdf, pe, rtf, table, text,
+};
 use crate::search::finder::FileKind;
 use crate::search::launcher::{Hit, Target};
 
@@ -33,6 +35,33 @@ pub enum PreviewBody {
         bitmap: Bitmap,
         width: u32,
         height: u32,
+    },
+    Table {
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+        widths: Vec<f32>,
+        caption: String,
+    },
+    Email {
+        headers: Vec<(String, String)>,
+        body: String,
+        attachments: Vec<String>,
+        truncated: bool,
+    },
+    Font {
+        info: Vec<(String, String)>,
+        samples: Vec<(u32, Bitmap)>,
+    },
+    /// HTML / RTF / OpenDocument 清洗后提取出的 Markdown 结构块。
+    Document {
+        blocks: Vec<markdown::MdBlock>,
+        truncated: bool,
+        notice: &'static str,
+    },
+    Archive {
+        summary: String,
+        rows: Vec<archive::ArchiveRow>,
+        notes: Vec<String>,
     },
     /// 未知二进制的十六进制转储（文件开头若干字节）。
     Hex {
@@ -115,6 +144,20 @@ pub fn load(path: &Path) -> PreviewState {
         markdown::load(path)
     } else if pdf::is_pdf(&name) {
         pdf::load(path)
+    } else if font::is_font(&name) {
+        font::load(path, size)
+    } else if email::is_email(&name) {
+        email::load(path, size)
+    } else if table::is_table(&name) {
+        table::load(path, size)
+    } else if html::is_html(&name) {
+        html::load(path, size)
+    } else if rtf::is_rtf(&name) {
+        rtf::load(path, size)
+    } else if odf::is_odf(&name) {
+        odf::load(path, size)
+    } else if archive::is_archive(&name) {
+        archive::load(path, &name, size)
     } else if text::is_text_like(&name) {
         text::load(path)
     } else if pe::is_pe_name(&name) {
@@ -455,7 +498,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rt-preview-unknown-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("archive.zip");
+        let path = dir.join("data.bin");
         std::fs::write(&path, b"PK\x03\x04\x14\x00\x00\x00\x08\x00").unwrap();
         let state = load(&path);
         assert!(

@@ -128,7 +128,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rt-preview-hex-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("archive.zip");
+        let path = dir.join("data.bin");
         let mut bytes = vec![0u8; (HEX_LIMIT + 16) as usize];
         bytes[..4].copy_from_slice(b"PK\x03\x04");
         std::fs::write(&path, &bytes).unwrap();

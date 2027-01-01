@@ -3,7 +3,7 @@
 use cpui::{Key, Place, Ui};
 
 use super::state::{InlinePreview, PreviewBody, PreviewState};
-use super::{hex, image, info, markdown, pdf, text};
+use super::{archive, document, email, font, hex, image, info, markdown, pdf, table, text};
 use crate::theme::{Tokens, font_px};
 
 /// 预览弹窗：同窗口内遮罩 + 居中面板的模态层。
@@ -142,6 +142,46 @@ pub fn render_preview_dialog(ui: &mut Ui<'_>, preview: &mut InlinePreview, t: &T
                                             t,
                                         );
                                     }
+                                    PreviewBody::Table {
+                                        headers,
+                                        rows,
+                                        widths,
+                                        caption,
+                                    } => {
+                                        table::render(ui, headers, rows, widths, caption, t);
+                                    }
+                                    PreviewBody::Email {
+                                        headers,
+                                        body,
+                                        attachments,
+                                        truncated,
+                                    } => {
+                                        email::render(
+                                            ui,
+                                            headers,
+                                            body,
+                                            attachments,
+                                            *truncated,
+                                            t,
+                                        );
+                                    }
+                                    PreviewBody::Font { info, samples } => {
+                                        font::render(ui, info, samples, t);
+                                    }
+                                    PreviewBody::Document {
+                                        blocks,
+                                        truncated,
+                                        notice,
+                                    } => {
+                                        document::render(ui, blocks, *truncated, notice, t);
+                                    }
+                                    PreviewBody::Archive {
+                                        summary,
+                                        rows,
+                                        notes,
+                                    } => {
+                                        archive::render(ui, summary, rows, notes, t);
+                                    }
                                     PreviewBody::Hex {
                                         text,
                                         total_size,
@@ -184,6 +224,11 @@ fn preview_kind_label(state: Option<&PreviewState>) -> &'static str {
         Some(PreviewBody::Pdf { .. }) => "PDF 预览",
         Some(PreviewBody::Text { .. }) => "文本预览",
         Some(PreviewBody::Image { .. }) => "图片预览",
+        Some(PreviewBody::Table { .. }) => "表格预览",
+        Some(PreviewBody::Email { .. }) => "邮件预览",
+        Some(PreviewBody::Font { .. }) => "字体预览",
+        Some(PreviewBody::Document { .. }) => "文档预览",
+        Some(PreviewBody::Archive { .. }) => "压缩包预览",
         Some(PreviewBody::Hex { .. }) => "十六进制预览",
         Some(PreviewBody::Info { .. }) => "信息卡",
         _ => "",
@@ -301,6 +346,88 @@ mod tests {
                 state.body,
                 PreviewBody::Hex { .. } | PreviewBody::Info { .. }
             ));
+            let mut app = PreviewDialogHarness {
+                preview,
+                dismissed: false,
+            };
+            let mut target = Offscreen::new(760.0, 560.0, 1.0).unwrap();
+            let mut ctx = Context::new(crate::theme::at(DEFAULT_THEME).tokens.cpui());
+            ctx.input.time = Some(Instant::now());
+            let _ = ctx.frame(&mut target, &mut app);
+            assert!(!app.dismissed);
+            assert!(app.preview.is_open());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_dialog_renders_new_file_types() {
+        use crate::ui::preview::test_util::stored_zip;
+
+        let dir =
+            std::env::temp_dir().join(format!("rt-preview-render-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut files = Vec::new();
+        let csv = dir.join("data.csv");
+        std::fs::write(&csv, "名称,数量\n苹果,3\n").unwrap();
+        files.push(csv);
+        let eml = dir.join("mail.eml");
+        std::fs::write(
+            &eml,
+            "From: a@example.com\r\nSubject: 测试\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n正文\r\n",
+        )
+        .unwrap();
+        files.push(eml);
+        let html = dir.join("page.html");
+        std::fs::write(&html, "<html><body><h1>标题</h1><p>正文</p></body></html>").unwrap();
+        files.push(html);
+        let rtf = dir.join("doc.rtf");
+        std::fs::write(&rtf, b"{\\rtf1\\ansi Hello \\b world\\b0\\par}").unwrap();
+        files.push(rtf);
+        let odt = dir.join("doc.odt");
+        let xml = r#"<office:document-content xmlns:office="urn:oasis" xmlns:text="urn:text"><office:body><office:text><text:h text:outline-level="1">标题</text:h><text:p>正文</text:p></office:text></office:body></office:document-content>"#;
+        stored_zip(
+            &odt,
+            &[
+                ("mimetype", b"application/vnd.oasis.opendocument.text"),
+                ("content.xml", xml.as_bytes()),
+            ],
+        );
+        files.push(odt);
+        let zip = dir.join("sample.zip");
+        stored_zip(
+            &zip,
+            &[("docs/readme.txt", b"hello"), ("root.txt", b"root")],
+        );
+        files.push(zip);
+        if let Some(windir) = std::env::var_os("WINDIR") {
+            let fonts = std::path::Path::new(&windir).join("Fonts");
+            if let Some(font) = ["arial.ttf", "segoeui.ttf", "msyh.ttc"]
+                .into_iter()
+                .map(|name| fonts.join(name))
+                .find(|path| path.is_file())
+            {
+                files.push(font);
+            }
+        }
+        for path in files {
+            let mut preview = InlinePreview::new();
+            preview.toggle_hit(&sample_file_hit(&path), Waker::new(|| {}));
+            wait_for_preview(&mut preview);
+            let state = preview.state().expect("preview state");
+            assert!(
+                matches!(
+                    state.body,
+                    PreviewBody::Table { .. }
+                        | PreviewBody::Email { .. }
+                        | PreviewBody::Document { .. }
+                        | PreviewBody::Archive { .. }
+                        | PreviewBody::Font { .. }
+                ),
+                "{} 应命中新预览类型",
+                path.display()
+            );
             let mut app = PreviewDialogHarness {
                 preview,
                 dismissed: false,

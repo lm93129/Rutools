@@ -12,14 +12,19 @@ astro-float = { version = "0.9.6", default-features = false, features = ["std"] 
 base64 = "0.22"
 bcrypt = "0.17"
 bip39 = "2"
+bzip2 = "0.6"
 cbc = "0.1"
 chrono = "0.4"
 cpui = "0.4.0"
 cpui-desktop = "0.4.0"
 des = "0.8"
 ed25519-dalek = { version = "2", default-features = false, features = ["fast", "zeroize"] }
+encoding_rs = "0.8"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 hmac = "0.12"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "ico"] }
+lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "xz"] }
+mail-parser = { version = "1.1", default-features = false, features = ["full_encoding"] }
 md-5 = "0.10"
 nokhwa = { version = "0.10", default-features = false, features = ["input-native"] }
 phonenumber = "0.3"
@@ -28,6 +33,7 @@ pulldown-cmark = "0.12"
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 quick-xml = "0.37"
 rand = "0.8"
+rarchive = "0.1"
 rc4 = "0.1"
 regex = "1"
 ripemd = "0.1"
@@ -40,7 +46,10 @@ sha1 = "0.10"
 sha2 = "0.10"
 sha3 = "0.10"
 similar = "2"
+tar = { version = "0.4", default-features = false }
+tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
 toml = "0.8"
+ttf-parser = "0.25"
 ulid = "1"
 unicode-normalization = "0.1"
 ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default", "gzip"] }
@@ -54,6 +63,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",
     "Win32_System_WinRT",
 ] }
+zstd = { version = "0.14", default-features = false }
 
 [profile.release]
 opt-level = 3
