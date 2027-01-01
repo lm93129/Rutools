@@ -40,6 +40,7 @@ pulldown-cmark = "0.12"
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 quick-xml = "0.37"
 rand = "0.8"
+rarchive = { path = "vendor/rarchive" }
 rayon = "1"
 rc4 = "0.1"
 regex = "1"

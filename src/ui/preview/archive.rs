@@ -1,7 +1,8 @@
 //! 压缩包预览：把压缩包内容展示成树形列表，显示类型、大小与修改时间。
 //!
-//! zip 经纯 Rust 的 `zip` 读取，7z 经纯 Rust 的 `sevenz-rust2` 读取（不使用 C 压缩库）；
-//! tar 及其 gz / xz / bz2 压缩流经 `tar` 与对应解码器读取，不在此处解压条目。
+//! zip 经纯 Rust 的 `zip` 读取，7z 经纯 Rust 的 `sevenz-rust2` 读取，rar 经 vendored `rarchive`
+//! 读取（已移除其 zstd 依赖，不使用 C 压缩库）；tar 及其 gz / xz / bz2 压缩流经 `tar`
+//! 与对应解码器读取，不在此处解压条目。
 
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -21,6 +22,7 @@ const MAX_DEPTH: usize = 64;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Zip,
+    Rar,
     SevenZ,
     Tar,
     TarGz,
@@ -43,6 +45,7 @@ fn kind_of(name: &str) -> Option<Kind> {
         (".tbz", Kind::TarBz2),
         (".tar", Kind::Tar),
         (".zip", Kind::Zip),
+        (".rar", Kind::Rar),
         (".7z", Kind::SevenZ),
         (".gz", Kind::Gz),
         (".xz", Kind::Xz),
@@ -62,6 +65,7 @@ pub(super) fn is_archive(name: &str) -> bool {
 fn label_of(kind: Kind) -> &'static str {
     match kind {
         Kind::Zip => "ZIP",
+        Kind::Rar => "RAR",
         Kind::SevenZ => "7Z",
         Kind::Tar => "TAR",
         Kind::TarGz => "TAR.GZ",
@@ -126,6 +130,43 @@ fn zip_error(error: zip::result::ZipError) -> String {
         }
         other => format!("无法读取压缩包：{other}"),
     }
+}
+
+fn rarchive_error(error: rarchive::Error) -> String {
+    match error {
+        rarchive::Error::NeedPassword => {
+            "压缩包已加密，需要密码才能查看目录；请按 Enter 用系统应用打开。".to_string()
+        }
+        rarchive::Error::BadPassword => "压缩包密码不正确。".to_string(),
+        rarchive::Error::OldFormat => "暂不支持 RAR 1.3 / 1.4 压缩包。".to_string(),
+        rarchive::Error::NotArchive => "无法识别该 RAR 压缩包（文件可能损坏）。".to_string(),
+        rarchive::Error::Corrupt(what) => format!("RAR 压缩包已损坏：{what}"),
+        rarchive::Error::Unsupported(what) => format!("暂不支持该 RAR 压缩包：{what}"),
+        rarchive::Error::Io(error) => format!("无法读取 RAR 压缩包：{error}"),
+        rarchive::Error::BadChecksum(name) => format!("RAR 压缩包校验失败：{name}"),
+    }
+}
+
+fn load_rar(path: &Path) -> Result<(Vec<EntryInfo>, bool, Vec<String>), String> {
+    let archive = rarchive::Archive::open(path).map_err(rarchive_error)?;
+    let entries = archive.entries();
+    let total = entries.len();
+    let mut infos = Vec::with_capacity(total.min(MAX_ENTRIES));
+    for entry in entries.iter().take(MAX_ENTRIES) {
+        let modified = entry.mtime.map(system_time_text).unwrap_or_default();
+        infos.push(EntryInfo {
+            name: entry.name.clone(),
+            is_dir: entry.is_dir,
+            size: entry.size,
+            packed: entry.packed_size,
+            modified,
+        });
+    }
+    let mut notes = Vec::new();
+    if archive.needs_password() {
+        notes.push("压缩包含加密条目，目录仍可查看。".to_string());
+    }
+    Ok((infos, total > MAX_ENTRIES, notes))
 }
 
 fn sevenz_error(error: sevenz_rust2::Error) -> String {
@@ -457,6 +498,12 @@ pub(super) fn load(path: &Path, name: &str, size_bytes: u64) -> PreviewBody {
             }
             Err(message) => PreviewBody::Message(message),
         },
+        Kind::Rar => match load_rar(path) {
+            Ok((infos, truncated, notes)) => {
+                build_preview(label_of(kind), &infos, truncated, notes)
+            }
+            Err(message) => PreviewBody::Message(message),
+        },
         Kind::SevenZ => match load_7z(path) {
             Ok((infos, truncated, notes)) => {
                 build_preview(label_of(kind), &infos, truncated, notes)
@@ -532,7 +579,7 @@ mod tests {
         assert!(is_archive("a.tar.gz"));
         assert!(is_archive("a.tgz"));
         assert!(is_archive("a.7z"));
-        assert!(!is_archive("a.rar"));
+        assert!(is_archive("a.rar"));
         assert!(!is_archive("a.tar.zst"));
         assert!(!is_archive("a.zst"));
         assert!(!is_archive("a.txt"));
@@ -561,6 +608,34 @@ mod tests {
                 let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
                 assert_eq!(names[0], "docs");
                 assert_eq!(rows[0].depth, 0);
+                assert!(
+                    rows.iter()
+                        .any(|row| row.name == "note.txt" && row.depth == 2)
+                );
+                assert!(
+                    rows.iter()
+                        .any(|row| row.name == "root.txt" && row.depth == 0)
+                );
+            }
+            _ => panic!("应为压缩包预览"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rar_preview_builds_tree_and_summary() {
+        let dir = std::env::temp_dir().join(format!("rt-preview-rar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.rar");
+        let fixture = include_bytes!("../../../tests/fixtures/preview-sample.rar");
+        std::fs::write(&path, fixture).unwrap();
+        match load_state(&path).body {
+            PreviewBody::Archive { summary, rows, .. } => {
+                assert!(summary.contains("RAR 压缩包"));
+                assert!(summary.contains("2 个文件夹"), "摘要：{summary}");
+                assert!(summary.contains("3 个文件"), "摘要：{summary}");
+                assert!(rows.iter().any(|row| row.name == "docs" && row.is_dir));
                 assert!(
                     rows.iter()
                         .any(|row| row.name == "note.txt" && row.depth == 2)

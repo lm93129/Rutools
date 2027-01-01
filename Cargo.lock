@@ -1165,6 +1165,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "deflate64"
+version = "0.1.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac6b926516df9c60bfa16e107b21086399f8285a44ca9711344b9e553c5146e2"
+
+[[package]]
 name = "der"
 version = "0.7.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3557,6 +3563,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "ppmd-rust"
+version = "1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4edb17caef3dff99bf51ec861740f49c9f101414b977badc7799eaa8e3f5784c"
+
+[[package]]
 name = "ppv-lite86"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3735,6 +3747,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76afc826de14238e6e8c374ddcc1fa19e374fd8dd986b0d2af0d02377261d83c"
 dependencies = [
  "getrandom 0.3.4",
+]
+
+[[package]]
+name = "rarchive"
+version = "0.1.2"
+dependencies = [
+ "aes",
+ "bzip2",
+ "crc32fast",
+ "deflate64",
+ "flate2",
+ "hmac",
+ "lzma-rust2",
+ "ppmd-rust",
+ "sha1",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -3982,6 +4010,7 @@ dependencies = [
  "qrcode",
  "quick-xml 0.37.5",
  "rand 0.8.8",
+ "rarchive",
  "rayon",
  "rc4",
  "regex",
