@@ -16,7 +16,7 @@ use cpui::{Bitmap, Ui, Waker};
 
 use self::meta::MediaMeta;
 use self::player::{
-    AudioSink, NullSink, Player, PlayerState, open_abortable, to_rgba, wasapi_sink,
+    NullSink, Player, PlayerState, open_abortable, to_rgba, wasapi_sink,
 };
 use super::extension_lower;
 use crate::theme::{Tokens, font_px};
@@ -56,7 +56,7 @@ pub(super) enum MediaPoll {
 /// 纯 Rust 路线识别的扩展名（ts、mod 另外按内容嗅探）。
 const VIDEO_EXTS: &[&str] = &[
     "mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "mxf", "mts", "m2ts", "m2t", "mpg", "mpeg",
-    "vob", "tod", "m2v", "m1v", "mpv", "3gp", "y4m", "apv", "flv", "asf",
+    "vob", "m2v", "m1v", "mpv", "3gp", "y4m", "apv", "flv", "asf",
 ];
 const AUDIO_EXTS: &[&str] = &[
     "wav", "wave", "bwf", "aif", "aiff", "mp3", "mp2", "m4a", "aac", "flac", "ogg", "opus", "wma",
@@ -669,7 +669,6 @@ fn run_filmcraft(
     controls: Receiver<Control>,
     waker: Waker,
 ) {
-    let _com = com::ComGuard::init_mta();
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -734,11 +733,9 @@ fn run_filmcraft(
         return;
     }
     waker.wake();
-    let sink: Box<dyn AudioSink> = match wasapi_sink() {
-        Ok(sink) => sink,
-        Err(_) => Box::new(NullSink::new(48_000, 2)),
-    };
-    let mut player = Player::new(media, sink);
+    let mut player = Player::new(media, || {
+        wasapi_sink().unwrap_or_else(|_| Box::new(NullSink::new(48_000, 2)))
+    });
     player.play();
     let mut last_pts = f64::NAN;
     let mut last_status = Instant::now() - Duration::from_secs(1);
@@ -1233,5 +1230,22 @@ mod tests {
         let extracted = meta::find_covr(&box_bytes).expect("应完整提取大于 8 KiB 的 covr PNG");
         assert_eq!(extracted, png);
         assert!(meta::decode_cover(&extracted).is_some(), "提取的封面应可解码");
+    }
+
+    #[test]
+    fn tod_requires_content_sniffing() {
+        let dir = temp_dir("tod-sniff");
+        let text_tod = dir.join("note.tod");
+        std::fs::write(&text_tod, b"plain text not mpeg").unwrap();
+        assert!(!is_definite_media_path(&text_tod));
+        assert!(is_ambiguous_media_path(&text_tod));
+        assert!(!is_media_path(&text_tod));
+
+        let mpeg_tod = dir.join("clip.tod");
+        std::fs::write(&mpeg_tod, b"\x00\x00\x01\xba\x44\x00").unwrap();
+        assert!(!is_definite_media_path(&mpeg_tod));
+        assert!(is_ambiguous_media_path(&mpeg_tod));
+        assert!(is_media_path(&mpeg_tod));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

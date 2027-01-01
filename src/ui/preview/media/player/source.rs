@@ -64,10 +64,8 @@ impl filmcraft_media::ByteReader for Abortable {
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
         if self.abort.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "the file is no longer wanted",
-            ));
+            // 不能使用 ErrorKind::Interrupted，否则标准库/解码器会视作 EINTR 重试。
+            return Err(std::io::Error::other("the file is no longer wanted"));
         }
         self.inner.read_at(offset, buf)
     }
@@ -119,13 +117,45 @@ impl Media {
             .audio(start_sample, frames, rate)
             .map_err(|e| anyhow!("{e}"))?;
         let ch = buf.channel_count();
-        let n = buf.frames();
-        let mut out = Vec::with_capacity(n * ch);
+        let n = buf
+            .channels
+            .iter()
+            .map(Vec::len)
+            .min()
+            .unwrap_or(0)
+            .min(buf.frames());
+        let cap = n
+            .checked_mul(ch)
+            .ok_or_else(|| anyhow!("audio buffer overflow"))?;
+        let mut out = Vec::with_capacity(cap);
         for i in 0..n {
             for c in &buf.channels {
                 out.push(c[i]);
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use filmcraft_media::ByteReader;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn abortable_read_returns_other_error_when_cancelled() {
+        let dir = std::env::temp_dir().join(format!("rt-media-abort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.bin");
+        std::fs::write(&path, b"abcdef").unwrap();
+        let inner = FileReader::open(&path).unwrap();
+        let abort = Arc::new(AtomicBool::new(true));
+        let reader = Abortable { inner, abort };
+        let mut buf = [0u8; 4];
+        let err = reader.read_at(0, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

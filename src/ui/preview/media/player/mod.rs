@@ -7,7 +7,7 @@ mod convert;
 mod playback;
 mod source;
 
-pub use audio_out::{AudioSink, NullSink, wasapi_sink};
+pub use audio_out::{NullSink, wasapi_sink};
 pub use convert::to_rgba;
 pub use playback::{Player, PlayerState};
 pub use source::open_abortable;

@@ -4,10 +4,12 @@
 
 use std::ffi::c_void;
 use std::io::{Read, Seek, SeekFrom};
-use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
 use super::state::PreviewBody;
+
+const MAX_VERSION_INFO_BYTES: u32 = 4 * 1024 * 1024;
+const MAX_TRANSLATIONS: usize = 32;
 
 // 仓库守卫只允许 PDF 引擎引入 windows crate；这里直接链接 version.dll，保持轻量 FFI。
 #[link(name = "version")]
@@ -140,15 +142,11 @@ const STRING_KEYS: &[&str] = &[
 
 /// 读取 VS_VERSIONINFO：优先字符串表，缺失时退回 VS_FIXEDFILEINFO 的数字版本。
 fn version_info(path: &Path) -> Option<VersionInfo> {
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide = crate::platform::extended_wide_path(path);
     let mut handle = 0u32;
     // SAFETY: wide 是以 NUL 结尾的 UTF-16 路径，handle 是可写的局部变量。
     let size = unsafe { GetFileVersionInfoSizeW(wide.as_ptr(), &mut handle) };
-    if size == 0 {
+    if size == 0 || size > MAX_VERSION_INFO_BYTES {
         return None;
     }
     // 用 u32 分配以保证 VS_FIXEDFILEINFO 指针所需的 4 字节对齐。
@@ -166,12 +164,21 @@ fn version_info(path: &Path) -> Option<VersionInfo> {
         translations.push((0x0409, 0x04b0));
     }
     let mut info = VersionInfo::default();
-    for (lang, codepage) in translations {
+    for (lang, codepage) in translations.into_iter().take(MAX_TRANSLATIONS) {
         for key in STRING_KEYS {
             let sub = format!("\\StringFileInfo\\{lang:04x}{codepage:04x}\\{key}");
             if let Some(value) = query_string(&buffer, &sub) {
                 set_field(&mut info, key, value);
             }
+        }
+        if !info.description.is_empty()
+            && !info.product_name.is_empty()
+            && !info.file_version.is_empty()
+            && !info.product_version.is_empty()
+            && !info.company.is_empty()
+            && !info.copyright.is_empty()
+        {
+            break;
         }
     }
     if let Some((major, minor, patch, build)) = fixed_version(&buffer) {
@@ -228,7 +235,10 @@ fn query_translations(buffer: &[u32]) -> Vec<(u16, u16)> {
     };
     let available = available_bytes(buffer, pointer);
     let bytes = (len as usize).min(available);
-    let count = bytes / 4;
+    let count = (bytes / 4).min(MAX_TRANSLATIONS);
+    if count == 0 {
+        return Vec::new();
+    }
     // SAFETY: pointer 指向 buffer 内至少 bytes 字节的数据（由 available 限制），按 u8 读取无对齐要求。
     let raw = unsafe { std::slice::from_raw_parts(pointer, count * 4) };
     raw.as_chunks::<4>()
@@ -243,11 +253,14 @@ fn query_translations(buffer: &[u32]) -> Vec<(u16, u16)> {
         .collect()
 }
 
-/// 读取字符串表项；VerQueryValue 返回的字符串长度按字符计，这里直接扫描到 NUL。
+/// 读取字符串表项；VerQueryValue 返回的字符串长度按字符计，按 len 与剩余字节数双重截断并扫描到 NUL。
 fn query_string(buffer: &[u32], sub: &str) -> Option<String> {
-    let (pointer, _len) = query(buffer, sub)?;
+    let (pointer, len) = query(buffer, sub)?;
     let available = available_bytes(buffer, pointer);
-    let max_chars = (available / 2).min(1024);
+    let max_chars = (len as usize).min(available / 2).min(1024);
+    if max_chars == 0 {
+        return None;
+    }
     // SAFETY: pointer 指向 buffer 内可读区域，max_chars 按剩余字节数截断，按 u8 读取无对齐要求。
     let raw = unsafe { std::slice::from_raw_parts(pointer, max_chars * 2) };
     let mut chars = Vec::with_capacity(max_chars);
@@ -385,5 +398,15 @@ mod tests {
         assert_eq!(available_bytes(&buffer, inside), 24);
         let after = buffer.as_ptr().cast::<u8>().wrapping_add(64);
         assert_eq!(available_bytes(&buffer, after), 0);
+    }
+
+    #[test]
+    fn version_info_reads_extended_prefix_system_library() {
+        let dll = Path::new(r"\\?\C:\Windows\System32\kernel32.dll");
+        if !dll.exists() {
+            return;
+        }
+        let info = version_info(dll).expect("扩展路径 kernel32.dll 应带版本资源");
+        assert!(!info.file_version.is_empty() || !info.product_version.is_empty());
     }
 }

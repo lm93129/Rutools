@@ -117,6 +117,10 @@ fn decode_bytes(data: &[u8], max_side: u32, max_pixels: u64) -> Result<PsdImage,
     // 颜色模式数据：索引色的调色板在这里（零拷贝借用）。
     let color_len = reader.u32()? as usize;
     let palette = reader.take(color_len)?;
+    // PSD 规范中索引色调色板采用非交错平面存储：256B R、256B G、256B B。
+    if mode == 2 && palette.len() < 768 {
+        return Err("索引色 PSD 调色板不完整".to_string());
+    }
     // 图像资源（跳过）。
     let resources_len = reader.u32()?;
     reader.skip(resources_len as u64)?;
@@ -145,20 +149,17 @@ fn decode_bytes(data: &[u8], max_side: u32, max_pixels: u64) -> Result<PsdImage,
     } else {
         base + usize::from(channels > base)
     };
-    let mut planes_data: Vec<Vec<u8>> = Vec::with_capacity(planes);
+    // 逐平面直接写入目标 RGBA 缓冲，避免额外持有完整多通道 planes_data 造成双倍峰值内存。
+    let mut rgba = vec![255u8; rgba_bytes];
     match compression {
         0 => {
             let plane_bytes = pixel_count
                 .checked_mul(bytes_per_sample)
                 .ok_or_else(|| "PSD 通道数据过大".to_string())?;
-            for channel in 0..channels {
+            for channel in 0..planes {
                 let raw_plane = reader.take(plane_bytes)?;
-                if channel < planes {
-                    let mut plane = Vec::with_capacity(pixel_count);
-                    for sample in raw_plane.chunks_exact(bytes_per_sample) {
-                        plane.push(sample[0]);
-                    }
-                    planes_data.push(plane);
+                for (pixel_index, sample) in raw_plane.chunks_exact(bytes_per_sample).enumerate() {
+                    write_plane_sample(mode, channel, palette, &mut rgba, pixel_index, sample[0]);
                 }
             }
         }
@@ -173,8 +174,7 @@ fn decode_bytes(data: &[u8], max_side: u32, max_pixels: u64) -> Result<PsdImage,
                     .ok_or_else(|| "PSD 行表过大".to_string())?,
             )?;
             let mut row = vec![0u8; row_bytes];
-            for channel in 0..channels {
-                let mut plane = Vec::with_capacity(if channel < planes { pixel_count } else { 0 });
+            for channel in 0..planes {
                 for y in 0..height {
                     let offset = (channel * height + y) * entry;
                     let compressed_len = if psb {
@@ -188,16 +188,19 @@ fn decode_bytes(data: &[u8], max_side: u32, max_pixels: u64) -> Result<PsdImage,
                         u16::from_be_bytes([table[offset], table[offset + 1]]) as usize
                     };
                     let packed = reader.take(compressed_len)?;
-                    if channel < planes {
-                        row.fill(0);
-                        unpack_bits(packed, &mut row)?;
-                        for sample in row.chunks_exact(bytes_per_sample) {
-                            plane.push(sample[0]);
-                        }
+                    row.fill(0);
+                    unpack_bits(packed, &mut row)?;
+                    let row_start = y * width;
+                    for (x, sample) in row.chunks_exact(bytes_per_sample).enumerate() {
+                        write_plane_sample(
+                            mode,
+                            channel,
+                            palette,
+                            &mut rgba,
+                            row_start + x,
+                            sample[0],
+                        );
                     }
-                }
-                if channel < planes {
-                    planes_data.push(plane);
                 }
             }
         }
@@ -214,9 +217,8 @@ fn decode_bytes(data: &[u8], max_side: u32, max_pixels: u64) -> Result<PsdImage,
             let remaining = &data[reader.pos..];
             let mut limited = ZlibDecoder::new(remaining).take(needed as u64);
             let mut row_buf = vec![0u8; row_bytes];
-            for _ in 0..planes {
-                let mut plane = Vec::with_capacity(pixel_count);
-                for _ in 0..height {
+            for channel in 0..planes {
+                for y in 0..height {
                     limited.read_exact(&mut row_buf).map_err(|error| {
                         if error.kind() == std::io::ErrorKind::UnexpectedEof {
                             "PSD ZIP 数据长度不符".to_string()
@@ -224,85 +226,79 @@ fn decode_bytes(data: &[u8], max_side: u32, max_pixels: u64) -> Result<PsdImage,
                             format!("PSD 解压失败：{error}")
                         }
                     })?;
-                    for sample in row_buf.chunks_exact(bytes_per_sample) {
-                        plane.push(sample[0]);
+                    let row_start = y * width;
+                    for (x, sample) in row_buf.chunks_exact(bytes_per_sample).enumerate() {
+                        write_plane_sample(
+                            mode,
+                            channel,
+                            palette,
+                            &mut rgba,
+                            row_start + x,
+                            sample[0],
+                        );
                     }
                 }
-                planes_data.push(plane);
             }
         }
         3 => return Err("暂不支持带预测的 ZIP 压缩 PSD".to_string()),
         other => return Err(format!("未知的 PSD 压缩方式 {other}")),
     }
 
-    let mut rgba = vec![255u8; rgba_bytes];
-    match mode {
-        1 => {
-            let gray = &planes_data[0];
-            for (index, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let value = gray[index];
-                px[0] = value;
-                px[1] = value;
-                px[2] = value;
-            }
-            if let Some(alpha) = planes_data.get(1) {
-                for (index, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                    px[3] = alpha[index];
-                }
-            }
-        }
-        2 => {
-            let indices = &planes_data[0];
-            // PSD 规范中索引色调色板采用非交错平面存储：256B R、256B G、256B B。
-            if palette.len() < 768 {
-                return Err("索引色 PSD 调色板不完整".to_string());
-            }
-            for (index, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let i = indices[index] as usize;
-                px[0] = palette[i];
-                px[1] = palette[256 + i];
-                px[2] = palette[512 + i];
-            }
-            if let Some(alpha) = planes_data.get(1) {
-                for (index, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                    px[3] = alpha[index];
-                }
-            }
-        }
-        3 => {
-            let (red, green, blue) = (&planes_data[0], &planes_data[1], &planes_data[2]);
-            let alpha = planes_data.get(3);
-            for (index, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                px[0] = red[index];
-                px[1] = green[index];
-                px[2] = blue[index];
-                if let Some(alpha) = alpha {
-                    px[3] = alpha[index];
-                }
-            }
-        }
-        4 => {
-            let (cyan, magenta, yellow, black) = (
-                &planes_data[0],
-                &planes_data[1],
-                &planes_data[2],
-                &planes_data[3],
-            );
-            // PSD 的 CMYK 数据是反相存储的（255 表示无油墨），按乘以 K 的近似换算成 RGB。
-            for (index, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let k = black[index] as u32;
-                px[0] = (cyan[index] as u32 * k / 255) as u8;
-                px[1] = (magenta[index] as u32 * k / 255) as u8;
-                px[2] = (yellow[index] as u32 * k / 255) as u8;
-            }
-        }
-        _ => unreachable!(),
-    }
     Ok(PsdImage {
         width: width as u32,
         height: height as u32,
         rgba,
     })
+}
+
+/// 将单通道样本就地写入 RGBA 缓冲；调用前已保证索引色调色板长度 >= 768 且 pixel_index 在界内。
+fn write_plane_sample(
+    mode: u16,
+    channel: usize,
+    palette: &[u8],
+    rgba: &mut [u8],
+    pixel_index: usize,
+    value: u8,
+) {
+    let offset = pixel_index * 4;
+    match mode {
+        1 => {
+            if channel == 0 {
+                rgba[offset] = value;
+                rgba[offset + 1] = value;
+                rgba[offset + 2] = value;
+            } else if channel == 1 {
+                rgba[offset + 3] = value;
+            }
+        }
+        2 => {
+            if channel == 0 {
+                let i = value as usize;
+                rgba[offset] = palette[i];
+                rgba[offset + 1] = palette[256 + i];
+                rgba[offset + 2] = palette[512 + i];
+            } else if channel == 1 {
+                rgba[offset + 3] = value;
+            }
+        }
+        3 => {
+            if channel < 4 {
+                rgba[offset + channel] = value;
+            }
+        }
+        4 => {
+            // PSD 的 CMYK 数据是反相存储的（255 表示无油墨），前 3 通道暂存 C/M/Y，第 4 通道按 K 换算。
+            if channel < 3 {
+                rgba[offset + channel] = value;
+            } else if channel == 3 {
+                let k = value as u32;
+                rgba[offset] = (rgba[offset] as u32 * k / 255) as u8;
+                rgba[offset + 1] = (rgba[offset + 1] as u32 * k / 255) as u8;
+                rgba[offset + 2] = (rgba[offset + 2] as u32 * k / 255) as u8;
+            }
+        }
+        _ => {}
+    }
 }
 
 /// PackBits 解压：长度字节 n 大于等于 0 表示随后 n+1 个原始字节，
@@ -438,5 +434,35 @@ mod tests {
         bad.extend_from_slice(&enc.finish().unwrap());
         let err = decode_bytes(&bad, 12_000, 48_000_000).err().unwrap();
         assert!(err.contains("长度不符"), "实际错误：{err}");
+    }
+
+    #[test]
+    fn cmyk_and_grayscale_alpha_psd_decode_in_place() {
+        let mut cmyk = header(2, 1, 4, 8, 4);
+        cmyk.extend_from_slice(&[0u8; 12]);
+        cmyk.extend_from_slice(&0u16.to_be_bytes()); // raw
+        // C, M, Y, K（各 2 像素）
+        cmyk.extend_from_slice(&[255, 100, 200, 255, 0, 255, 255, 127]);
+        let img = decode_bytes(&cmyk, 12_000, 48_000_000).unwrap();
+        assert_eq!(
+            img.rgba,
+            [
+                255,
+                200,
+                0,
+                255,
+                (100u32 * 127 / 255) as u8,
+                (255u32 * 127 / 255) as u8,
+                (255u32 * 127 / 255) as u8,
+                255,
+            ]
+        );
+
+        let mut ga = header(2, 1, 2, 8, 1);
+        ga.extend_from_slice(&[0u8; 12]);
+        ga.extend_from_slice(&0u16.to_be_bytes()); // raw
+        ga.extend_from_slice(&[10, 200, 128, 64]);
+        let img = decode_bytes(&ga, 12_000, 48_000_000).unwrap();
+        assert_eq!(img.rgba, [10, 10, 10, 128, 200, 200, 200, 64]);
     }
 }

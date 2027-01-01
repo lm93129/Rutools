@@ -98,9 +98,9 @@ fn yuv<P: Plane>(
     h: u32,
 ) -> Vec<u8> {
     let (fw, fh) = (frame.width as usize, frame.height as usize);
-    let (sx, sy) = shifts;
-    let cw = (fw.saturating_add((1usize << sx.min(16)) - 1)) >> sx.min(16);
-    let ch = (fh.saturating_add((1usize << sy.min(16)) - 1)) >> sy.min(16);
+    let (sx, sy) = (shifts.0.min(16), shifts.1.min(16));
+    let cw = (fw.saturating_add((1usize << sx) - 1)) >> sx;
+    let ch = (fh.saturating_add((1usize << sy) - 1)) >> sy;
     let Some(out_len) = (w as usize)
         .checked_mul(h as usize)
         .and_then(|n| n.checked_mul(4))
@@ -130,16 +130,16 @@ fn yuv<P: Plane>(
     let cols: Vec<(usize, usize, f32, usize)> = (0..w as usize)
         .map(|ox| {
             let fx = ((ox as f32 + 0.5) * kx - 0.5).clamp(0.0, (fw - 1) as f32);
-            let x0 = fx as usize;
+            let x0 = (fx as usize).min(fw - 1);
             let cx = ((((ox as f32 + 0.5) * kx) as usize).min(fw - 1)) >> sx;
             (x0, (x0 + 1).min(fw - 1), fx - x0 as f32, cx.min(cw - 1))
         })
         .collect();
-    out.par_chunks_mut((w * 4) as usize)
+    out.par_chunks_mut((w as usize) * 4)
         .enumerate()
         .for_each(|(oy, row)| {
             let fy = ((oy as f32 + 0.5) * ky - 0.5).clamp(0.0, (fh - 1) as f32);
-            let y0 = fy as usize;
+            let y0 = (fy as usize).min(fh - 1);
             let (r0, r1) = (y0 * fw, (y0 + 1).min(fh - 1) * fw);
             let ty = fy - y0 as f32;
             let crow = (((((oy as f32 + 0.5) * ky) as usize).min(fh - 1)) >> sy).min(ch - 1) * cw;
@@ -262,7 +262,7 @@ fn rgba(
     if fw == 0 || fh == 0 || w == 0 || h == 0 || src_len < src_need {
         return out;
     }
-    out.par_chunks_mut((w * 4) as usize)
+    out.par_chunks_mut((w as usize) * 4)
         .enumerate()
         .for_each(|(oy, row)| {
             let sy = (((oy as f32 + 0.5) * fh as f32 / h as f32) as usize).min(fh - 1);
@@ -311,5 +311,48 @@ mod tests {
             pts: 0.0,
         };
         assert_eq!(to_rgba(&truncated_f32, 2, 2).len(), 16);
+    }
+
+    #[test]
+    fn yuv_handles_large_shifts_scaling_and_truncated_planes() {
+        let frame = Frame {
+            width: 4,
+            height: 4,
+            planes: Planes::Rgba8(Vec::new().into()),
+            color: filmcraft_color::ColorInfo::default(),
+            pts: 0.0,
+        };
+        let c8 = coeffs(&frame, 8);
+        let y8 = vec![128u8; 16];
+        let u8p = vec![128u8; 16];
+        let v8p = vec![128u8; 16];
+        // 超大 shift 必须安全夹紧而不发生移位溢出或越界。
+        let big_shift = yuv(&frame, &P8(&y8), &P8(&u8p), &P8(&v8p), (100, 100), &c8, 3, 2);
+        assert_eq!(big_shift.len(), 3 * 2 * 4);
+        // 正常 YUV8 缩放。
+        let scaled8 = yuv(&frame, &P8(&y8), &P8(&u8p), &P8(&v8p), (1, 1), &c8, 6, 3);
+        assert_eq!(scaled8.len(), 6 * 3 * 4);
+        assert!(scaled8.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+        // YUV16 缩放。
+        let c16 = coeffs(&frame, 10);
+        let k = 1.0 / 1023.0;
+        let y16 = vec![512u16; 16];
+        let u16p = vec![512u16; 4];
+        let v16p = vec![512u16; 4];
+        let scaled16 = yuv(
+            &frame,
+            &P16(&y16, k),
+            &P16(&u16p, k),
+            &P16(&v16p, k),
+            (1, 1),
+            &c16,
+            2,
+            2,
+        );
+        assert_eq!(scaled16.len(), 2 * 2 * 4);
+        assert!(scaled16.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+        // 截断平面应返回全零缓冲而不越界。
+        let short = yuv(&frame, &P8(&[1, 2]), &P8(&[1]), &P8(&[1]), (1, 1), &c8, 2, 2);
+        assert_eq!(short, vec![0u8; 16]);
     }
 }

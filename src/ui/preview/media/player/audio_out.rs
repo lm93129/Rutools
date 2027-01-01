@@ -184,9 +184,9 @@ unsafe fn slot<F: Copy>(ptr: *mut c_void, index: usize) -> F {
 }
 
 struct Wasapi {
-    client: ComPtr,
     render: ComPtr,
     clock: ComPtr,
+    client: ComPtr,
     clock_freq: u64,
     buffer_frames: u32,
     rate: u32,

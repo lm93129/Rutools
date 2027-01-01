@@ -343,8 +343,9 @@ fn read_flac(path: &Path) -> (Option<Vec<u8>>, Option<String>, Option<String>) {
 
 fn parse_flac_picture(block: &[u8]) -> Option<Vec<u8>> {
     let take_u32 = |at: &mut usize| -> Option<u32> {
-        let v = block.get(*at..*at + 4)?;
-        *at += 4;
+        let end = at.checked_add(4)?;
+        let v = block.get(*at..end)?;
+        *at = end;
         Some(u32::from_be_bytes([v[0], v[1], v[2], v[3]]))
     };
     let mut at = 0;
@@ -410,8 +411,15 @@ fn read_mp4_covr(path: &Path) -> (Option<Vec<u8>>, Option<String>, Option<String
 pub(super) fn find_covr(bytes: &[u8]) -> Option<Vec<u8>> {
     const MAX_COVR_WINDOW: usize = 4 << 20;
     const MAX_COVR_BOX: usize = 8 << 20;
+    const MAX_COVR_CANDIDATES: usize = 32;
     let mut at = 0;
+    let mut attempts = 0usize;
+    let mut fallback_exhausted = false;
     while let Some(i) = find_bytes(&bytes[at..], b"covr") {
+        if attempts >= MAX_COVR_CANDIDATES {
+            break;
+        }
+        attempts += 1;
         let start = at + i;
         // 优先按标准 MP4 box 解析 `covr` -> `data`（8B box 头 + 4B type + 4B locale）。
         if start >= 4 {
@@ -448,22 +456,27 @@ pub(super) fn find_covr(bytes: &[u8]) -> Option<Vec<u8>> {
                 }
             }
         }
-        // 非标准布局兜底：在最多 4 MiB 窗口内查找完整 JPEG 或 PNG。
-        let window_end = start.saturating_add(MAX_COVR_WINDOW).min(bytes.len());
-        let window = &bytes[start..window_end];
-        if let Some(j) = find_bytes(window, &[0xFF, 0xD8, 0xFF]) {
-            let img = &window[j..];
-            if img.len() > 2
-                && let Some(end) = find_bytes(&img[2..], &[0xFF, 0xD9])
-            {
-                return Some(img[..end + 4].to_vec());
+        // 非标准布局兜底：在最多 4 MiB 窗口内查找完整 JPEG 或 PNG；覆盖到末尾仍未找到则不再重复扫描。
+        if !fallback_exhausted {
+            let window_end = start.saturating_add(MAX_COVR_WINDOW).min(bytes.len());
+            let window = &bytes[start..window_end];
+            if let Some(j) = find_bytes(window, &[0xFF, 0xD8, 0xFF]) {
+                let img = &window[j..];
+                if img.len() > 2
+                    && let Some(end) = find_bytes(&img[2..], &[0xFF, 0xD9])
+                {
+                    return Some(img[..end + 4].to_vec());
+                }
             }
-        }
-        if let Some(j) = find_bytes(window, b"\x89PNG\r\n\x1a\n") {
-            let img = &window[j..];
-            if let Some(iend) = find_bytes(img, b"IEND") {
-                let end = iend.saturating_add(8).min(img.len());
-                return Some(img[..end].to_vec());
+            if let Some(j) = find_bytes(window, b"\x89PNG\r\n\x1a\n") {
+                let img = &window[j..];
+                if let Some(iend) = find_bytes(img, b"IEND") {
+                    let end = iend.saturating_add(8).min(img.len());
+                    return Some(img[..end].to_vec());
+                }
+            }
+            if window_end == bytes.len() {
+                fallback_exhausted = true;
             }
         }
         at = start + 4;
@@ -479,4 +492,31 @@ fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
         return None;
     }
     hay.windows(needle.len()).position(|w| w == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn repeated_covr_without_image_finishes_quickly() {
+        let data = b"covr".repeat(256 * 1024); // 1 MiB
+        let start = Instant::now();
+        assert!(find_covr(&data).is_none());
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "find_covr 耗时过长：{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn malformed_flac_picture_with_max_mime_len_returns_none() {
+        let mut block = Vec::new();
+        block.extend_from_slice(&3u32.to_be_bytes()); // picture type
+        block.extend_from_slice(&u32::MAX.to_be_bytes()); // mime_len
+        block.extend_from_slice(&[0u8; 32]);
+        assert!(parse_flac_picture(&block).is_none());
+    }
 }

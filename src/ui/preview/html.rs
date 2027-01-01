@@ -9,6 +9,8 @@ use super::state::PreviewBody;
 const READ_LIMIT: u64 = 4 * 1024 * 1024;
 const OUTPUT_LIMIT: usize = 512 * 1024;
 const BLOCKS_MAX: usize = 4000;
+const TABLE_ROWS_MAX: usize = 500;
+const TABLE_COLS_MAX: usize = 40;
 const SKIP_TAGS: &[&str] = &["script", "style", "noscript", "template", "svg", "iframe"];
 
 pub(super) fn is_html(name: &str) -> bool {
@@ -314,27 +316,43 @@ impl Builder {
             .unwrap_or_default()
     }
 
-    fn push_text(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
+    fn table_over_limit(&self) -> bool {
+        self.table
+            .as_ref()
+            .is_some_and(|t| t.rows.len() >= TABLE_ROWS_MAX || t.current_row.len() >= TABLE_COLS_MAX)
+    }
+
+    fn consume_budget<'a>(&mut self, text: &'a str) -> Option<&'a str> {
         if self.budget == 0 {
             self.truncated = true;
-            return;
+            return None;
         }
-        let (text, clipped) = if text.chars().count() > self.budget {
+        let count = text.chars().count();
+        if count > self.budget {
             let end = text
                 .char_indices()
                 .nth(self.budget)
                 .map_or(text.len(), |(index, _)| index);
-            (&text[..end], true)
-        } else {
-            (text, false)
-        };
-        self.budget -= text.chars().count();
-        if clipped {
+            self.budget = 0;
             self.truncated = true;
+            Some(&text[..end])
+        } else {
+            self.budget -= count;
+            Some(text)
         }
+    }
+
+    fn push_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if self.table_over_limit() {
+            self.truncated = true;
+            return;
+        }
+        let Some(text) = self.consume_budget(text) else {
+            return;
+        };
         if self.in_pre {
             self.pre_text.push_str(text);
             return;
@@ -356,6 +374,13 @@ impl Builder {
         if text.is_empty() {
             return;
         }
+        if self.table_over_limit() {
+            self.truncated = true;
+            return;
+        }
+        let Some(text) = self.consume_budget(text) else {
+            return;
+        };
         if let Some(last) = self.spans.last_mut()
             && last.style == style
         {
@@ -433,8 +458,16 @@ impl Builder {
         if let Some(table) = &mut self.table
             && !table.current_row.is_empty()
         {
-            let row = std::mem::take(&mut table.current_row);
-            table.rows.push(row);
+            let mut row = std::mem::take(&mut table.current_row);
+            if table.rows.len() >= TABLE_ROWS_MAX {
+                self.truncated = true;
+            } else {
+                if row.len() > TABLE_COLS_MAX {
+                    row.truncate(TABLE_COLS_MAX);
+                    self.truncated = true;
+                }
+                table.rows.push(row);
+            }
         }
     }
 
@@ -446,8 +479,13 @@ impl Builder {
 
     fn end_cell(&mut self) {
         if let Some(table) = &mut self.table {
-            let cell = trim_spans(std::mem::take(&mut self.spans));
-            table.current_row.push(cell);
+            if table.rows.len() >= TABLE_ROWS_MAX || table.current_row.len() >= TABLE_COLS_MAX {
+                self.spans.clear();
+                self.truncated = true;
+            } else {
+                let cell = trim_spans(std::mem::take(&mut self.spans));
+                table.current_row.push(cell);
+            }
         }
     }
 
@@ -456,8 +494,16 @@ impl Builder {
             return;
         };
         if !table.current_row.is_empty() {
-            let row = std::mem::take(&mut table.current_row);
-            table.rows.push(row);
+            let mut row = std::mem::take(&mut table.current_row);
+            if table.rows.len() >= TABLE_ROWS_MAX {
+                self.truncated = true;
+            } else {
+                if row.len() > TABLE_COLS_MAX {
+                    row.truncate(TABLE_COLS_MAX);
+                    self.truncated = true;
+                }
+                table.rows.push(row);
+            }
         }
         if table.rows.len() > 1 || table.rows.first().is_some_and(|row| row.len() > 1) {
             let headers = table.rows.remove(0);
@@ -901,5 +947,34 @@ mod tests {
         let ol = r#"<ol start="18446744073709551615"><li>a</li><li>b</li></ol>"#;
         let text = plain_text(ol);
         assert!(text.contains('a') && text.contains('b'));
+    }
+
+    #[test]
+    fn oversized_table_and_nested_list_items_are_bounded() {
+        let row = format!("<tr>{}</tr>", "<td></td>".repeat(60));
+        let html = format!("<table>{}</table>", row.repeat(1000));
+        let (blocks, truncated) = parse_html(&html, false);
+        assert!(truncated);
+        let table = blocks.iter().find_map(|block| match block {
+            MdBlock::Table { headers, rows } => Some((headers, rows)),
+            _ => None,
+        });
+        let (headers, rows) = table.expect("应生成受限表格");
+        assert!(headers.len() <= TABLE_COLS_MAX);
+        assert!(rows.len() < TABLE_ROWS_MAX);
+        assert!(rows.iter().all(|r| r.len() <= TABLE_COLS_MAX));
+
+        // <table><tr><td> 内大量空 <li>（纯靠 push_text_styled 追加 "• "）必须受 OUTPUT_LIMIT 预算约束。
+        let items = "<li></li>".repeat(OUTPUT_LIMIT / 2 + 10);
+        let html_list = format!("<table><tr><td><ul>{items}</ul></td><td>b</td></tr></table>");
+        let (blocks, truncated) = parse_html(&html_list, false);
+        assert!(truncated);
+        let mut flat = String::new();
+        flatten(&blocks, &mut flat);
+        assert!(
+            flat.chars().count() <= OUTPUT_LIMIT + 16,
+            "输出长度超限：{}",
+            flat.chars().count()
+        );
     }
 }

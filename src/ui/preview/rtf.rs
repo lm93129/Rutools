@@ -8,6 +8,7 @@ use super::state::PreviewBody;
 
 const READ_LIMIT: u64 = 16 * 1024 * 1024;
 const OUTPUT_LIMIT: usize = 512 * 1024;
+const BLOCKS_MAX: usize = 4000;
 const MAX_DEPTH: usize = 256;
 const PENDING_FLUSH_THRESHOLD: usize = 4096;
 const PENDING_HARD_LIMIT: usize = 64 * 1024;
@@ -205,10 +206,30 @@ fn trim_spans(mut spans: Vec<MdSpan>) -> Vec<MdSpan> {
     spans
 }
 
-fn paragraph_spans(spans: &mut Vec<MdSpan>, blocks: &mut Vec<MdBlock>) {
+fn push_pending_byte(
+    byte: u8,
+    pending: &mut Vec<u8>,
+    state: State,
+    spans: &mut Vec<MdSpan>,
+    budget: &mut usize,
+    truncated: &mut bool,
+) {
+    pending.push(byte);
+    if pending.len() >= PENDING_HARD_LIMIT
+        || (pending.len() >= PENDING_FLUSH_THRESHOLD && byte < 0x80)
+    {
+        flush_pending(pending, state, spans, budget, truncated);
+    }
+}
+
+fn paragraph_spans(spans: &mut Vec<MdSpan>, blocks: &mut Vec<MdBlock>, truncated: &mut bool) {
     let spans = trim_spans(std::mem::take(spans));
     if !spans.is_empty() {
-        blocks.push(MdBlock::Paragraph(spans));
+        if blocks.len() >= BLOCKS_MAX {
+            *truncated = true;
+        } else {
+            blocks.push(MdBlock::Paragraph(spans));
+        }
     }
 }
 
@@ -225,7 +246,7 @@ fn parse_rtf(bytes: &[u8], mut truncated: bool) -> (Vec<MdBlock>, bool) {
     let mut i = 0usize;
 
     while i < n {
-        if budget == 0 {
+        if budget == 0 || blocks.len() >= BLOCKS_MAX {
             truncated = true;
             break;
         }
@@ -386,7 +407,7 @@ fn parse_rtf(bytes: &[u8], mut truncated: bool) -> (Vec<MdBlock>, bool) {
                                 &mut budget,
                                 &mut truncated,
                             );
-                            paragraph_spans(&mut spans, &mut blocks);
+                            paragraph_spans(&mut spans, &mut blocks, &mut truncated);
                         }
                         "line" => emit_char(
                             '\n',
@@ -540,7 +561,14 @@ fn parse_rtf(bytes: &[u8], mut truncated: bool) -> (Vec<MdBlock>, bool) {
                                     if skip_fallback > 0 {
                                         skip_fallback -= 1;
                                     } else {
-                                        pending.push(byte);
+                                        push_pending_byte(
+                                            byte,
+                                            &mut pending,
+                                            state,
+                                            &mut spans,
+                                            &mut budget,
+                                            &mut truncated,
+                                        );
                                     }
                                 }
                             } else {
@@ -568,7 +596,14 @@ fn parse_rtf(bytes: &[u8], mut truncated: bool) -> (Vec<MdBlock>, bool) {
                             if skip_fallback > 0 {
                                 skip_fallback -= 1;
                             } else {
-                                pending.push(control);
+                                push_pending_byte(
+                                    control,
+                                    &mut pending,
+                                    state,
+                                    &mut spans,
+                                    &mut budget,
+                                    &mut truncated,
+                                );
                             }
                         }
                         _ => {}
@@ -589,21 +624,17 @@ fn parse_rtf(bytes: &[u8], mut truncated: bool) -> (Vec<MdBlock>, bool) {
                     if skip_fallback > 0 {
                         skip_fallback -= 1;
                     } else {
-                        pending.push(byte);
-                        if pending.len() >= PENDING_HARD_LIMIT
-                            || (pending.len() >= PENDING_FLUSH_THRESHOLD && byte < 0x80)
-                        {
-                            flush_pending(
-                                &mut pending,
-                                state,
-                                &mut spans,
-                                &mut budget,
-                                &mut truncated,
-                            );
-                            if budget == 0 {
-                                truncated = true;
-                                break;
-                            }
+                        push_pending_byte(
+                            byte,
+                            &mut pending,
+                            state,
+                            &mut spans,
+                            &mut budget,
+                            &mut truncated,
+                        );
+                        if budget == 0 {
+                            truncated = true;
+                            break;
                         }
                     }
                 }
@@ -612,7 +643,7 @@ fn parse_rtf(bytes: &[u8], mut truncated: bool) -> (Vec<MdBlock>, bool) {
     }
     let state = *stack.last().unwrap();
     flush_pending(&mut pending, state, &mut spans, &mut budget, &mut truncated);
-    paragraph_spans(&mut spans, &mut blocks);
+    paragraph_spans(&mut spans, &mut blocks, &mut truncated);
     (blocks, truncated)
 }
 
@@ -724,5 +755,33 @@ mod tests {
             })
             .sum();
         assert!(total_chars <= OUTPUT_LIMIT, "输出字符数超限：{total_chars}");
+    }
+
+    #[test]
+    fn many_paragraphs_and_hex_escapes_are_bounded() {
+        let mut many = b"{\\rtf1\\ansi ".to_vec();
+        for _ in 0..BLOCKS_MAX + 1000 {
+            many.extend_from_slice(br"a\par ");
+        }
+        many.push(b'}');
+        let (blocks, truncated) = parse_rtf(&many, false);
+        assert!(truncated);
+        assert_eq!(blocks.len(), BLOCKS_MAX);
+
+        let mut hex = b"{\\rtf1\\ansi ".to_vec();
+        hex.extend(std::iter::repeat_n(b"\\'41", 600_000).flatten().copied());
+        hex.push(b'}');
+        let (blocks, truncated) = parse_rtf(&hex, false);
+        assert!(truncated);
+        let total_chars: usize = blocks
+            .iter()
+            .map(|block| match block {
+                MdBlock::Paragraph(spans) => {
+                    spans.iter().map(|span| span.text.chars().count()).sum()
+                }
+                _ => 0,
+            })
+            .sum();
+        assert!(total_chars <= OUTPUT_LIMIT, "十六进制转义输出超限：{total_chars}");
     }
 }

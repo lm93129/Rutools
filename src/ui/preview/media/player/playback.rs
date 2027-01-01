@@ -57,7 +57,10 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn new(media: Media, sink: Box<dyn AudioSink>) -> Player {
+    pub fn new(
+        media: Media,
+        make_sink: impl FnOnce() -> Box<dyn AudioSink> + Send + 'static,
+    ) -> Player {
         let info = media.info();
         let fps = info
             .video
@@ -89,7 +92,7 @@ impl Player {
         let s = shared.clone();
         if let Ok(handle) = std::thread::Builder::new()
             .name("rutools-media-clock".into())
-            .spawn(move || clock_loop(&s, &media, sink))
+            .spawn(move || clock_loop(&s, &media, make_sink))
         {
             threads.push(handle);
         }
@@ -218,7 +221,10 @@ fn map_channels(src: &[f32], from: usize, to: usize) -> Vec<f32> {
             .collect();
     }
     let frames = src.len() / from;
-    let mut out = Vec::with_capacity(frames * to);
+    let Some(cap) = frames.checked_mul(to) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(cap);
     for f in src.chunks_exact(from) {
         if from == 1 {
             out.extend(std::iter::repeat_n(f[0], to));
@@ -249,9 +255,10 @@ fn map_channels(src: &[f32], from: usize, to: usize) -> Vec<f32> {
     out
 }
 
-fn clock_loop(s: &Shared, media: &Media, mut sink: Box<dyn AudioSink>) {
-    // 独立时钟线程初始化 COM MTA，并确保 sink 在 CoUninitialize 前释放。
+fn clock_loop(s: &Shared, media: &Media, make_sink: impl FnOnce() -> Box<dyn AudioSink>) {
+    // 独立时钟线程初始化 COM MTA 并在其内创建/释放 sink，保证即使 unwind 也严格先 drop sink 再 CoUninitialize。
     let _com = ComGuard::init_mta();
+    let mut sink = make_sink();
     let audio_channels = media.info().audio().map(|a| a.channels as usize);
     let rate = sink.sample_rate();
     let out_ch = sink.channels() as usize;
@@ -360,4 +367,35 @@ fn clock_loop(s: &Shared, media: &Media, mut sink: Box<dyn AudioSink>) {
         }));
     }
     drop(sink);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::preview::media::player::NullSink;
+    use crate::ui::preview::media::player::open_abortable;
+    use crate::ui::preview::test_util::write_tone_wav;
+
+    #[test]
+    fn map_channels_handles_common_and_degenerate_layouts() {
+        assert_eq!(map_channels(&[0.5, -0.5], 0, 2), vec![0.5, -0.5]);
+        assert_eq!(map_channels(&[0.25, 0.75], 2, 2), vec![0.25, 0.75]);
+        assert_eq!(map_channels(&[0.5, -0.25], 1, 2), vec![0.5, 0.5, -0.25, -0.25]);
+        assert_eq!(map_channels(&[0.2, 0.8], 2, 1), vec![0.5]);
+        assert!(map_channels(&[1.0, 2.0], 1, 0).is_empty());
+    }
+
+    #[test]
+    fn player_drop_immediately_after_new_is_safe() {
+        let dir = std::env::temp_dir().join(format!("rt-media-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tone.wav");
+        write_tone_wav(&path, 1);
+        let media = open_abortable(&path, Arc::new(AtomicBool::new(false))).unwrap();
+        let player = Player::new(media, || Box::new(NullSink::new(48_000, 2)));
+        drop(player);
+        std::thread::sleep(Duration::from_millis(20));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
